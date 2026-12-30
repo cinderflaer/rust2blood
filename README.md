@@ -74,12 +74,12 @@ large_numeric (2,201 LOC)    █                        8.11 ms          (ba.py:
 
 ## Quick Start
 
-### Install Prebuilt Release (`v0.1.11`)
+### Install Prebuilt Release (`v0.1.12`)
 
 Download the SHA-256-verified Linux `x86_64` tarball from [GitHub Releases](https://github.com/cinderflaer/rust2blood/releases):
 
 ```sh
-ver=v0.1.11
+ver=v0.1.12
 base="https://github.com/cinderflaer/rust2blood/releases/download/${ver}"
 curl -fsSLO "${base}/rust2blood-${ver}-linux-x86_64.tar.gz"
 curl -fsSLO "${base}/SHA256SUMS.txt"
@@ -220,7 +220,7 @@ blood build --release --opt 3 -o rust2blood
 ## Contributing & Security
 
 - Read [`/CONTRIBUTING.md`](/CONTRIBUTING.md) for the `vsection` workflow and regression-test guidelines.
-- Follow [`/CODE_OF_CONDUCT.md`](/CODE_OF_CONDUCT.md) and report security issues via [`/SECURITY.md`](/SECURITY.md).
+- Report security issues via [`/SECURITY.md`](/SECURITY.md).
 - Release history lives in [`/CHANGELOG.md`](/CHANGELOG.md).
 
 ## License
