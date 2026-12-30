@@ -5822,3 +5822,44 @@ test "issue 104 naga cfg deserialize impl with lifetimes and where clause strips
         assert rep.check_ok
     }
 }
+
+test "professor 43-4 ws_rewrite_cg_type_args ignores arrow in fn type" {
+    let cg = Set.new<str>()
+    let _ = cg.insert("Holder")
+    let rw = ws_rewrite_cg_type_args("let x: Holder<fn(i32) -> i32, 16>", cg)
+    assert rw == "let x: Holder<fn(i32) -> i32>"
+}
+
+test "professor 43-6 workspace propagates cross-module wide_field metadata for u128 structs" {
+    let ast_p = parse_rust("pub struct Params { pub p: u128 }\npub struct Signed { pub q: i128 }\n")
+    let ast_c = parse_rust("pub const FP128: Params = Params { p: 340282366920938462946865773367900766209 };\npub const SN128: Signed = Signed { q: -340282366920938462946865773367900766209 };\n")
+    let wtf = Map.new<str, str>()
+    let wi = Set.new<str>()
+    ws_collect_wide_struct_fields_from_ast(ast_p, mut wtf, mut wi)
+    ws_collect_wide_struct_fields_from_ast(ast_c, mut wtf, mut wi)
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    ws_emit_wide_field_entries(wtf, wi, mut seen, mut out)
+    assert ws_contains(out, "@wide_field:Params.p=u128")
+    assert ws_contains(out, "@wide_field:Signed.q=i128")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_prof43_6_wide_field"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"wf107\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod params;\npub mod consts;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/params.rs", "pub struct Params { pub p: u128 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/consts.rs", "use crate::params::Params;\npub const FP128: Params = Params { p: 340282366920938462946865773367900766209 };\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "wf107",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        for fi in 0..rep.files.len() {
+            assert rep.files[fi].parse_error_count == 0
+        }
+        assert rep.check_ok
+    }
+}
