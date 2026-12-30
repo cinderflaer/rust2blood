@@ -650,7 +650,8 @@ pub fn f() -> u32 {
         strict: false
     })
     assert out.parse_errors.is_empty()
-    assert out.code.contains("b =>")
+    assert out.code.contains("b.x = 1")
+    assert !out.code.contains("b =>")
     assert !out.code.contains("}(b)")
     let mdef_opt = parse_macro_rules_def(src, Span { start: 0, end: src.len().to_u32() }, "e2e", false)
     assert mdef_opt is .Some(_)

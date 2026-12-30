@@ -7538,7 +7538,9 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     let fk = "${ret_elem}.from"
                     if sema.method_sigs.get_view(fk) is .Some(fsig) && fsig.param_types.len() == 1 {
                         let p0 = fsig.param_types[0]
-                        if (!rty.is_empty() && rty == p0) || (rty.is_empty() && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && (ast.exprs[receiver.to_u64()].kind is .Field { .. } || ast.exprs[receiver.to_u64()].kind is .Path { .. })) {
+                        let tuple_i_to_u32 = (rty == "(i64, i64)" || rty == "(i32, i32)") && p0 == "(u32, u32)"
+                        let int_coerce_from = is_int_blood_type(rty) && is_int_blood_type(p0)
+                        if (!rty.is_empty() && (rty == p0 || int_coerce_from || tuple_i_to_u32)) || (rty.is_empty() && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && (ast.exprs[receiver.to_u64()].kind is .Field { .. } || ast.exprs[receiver.to_u64()].kind is .Path { .. })) {
                             if ctx.builtin_impl_members.contains("${ret_elem}_from") {
                                 ctx.out.push_str(ret_elem)
                                 ctx.out.push_str("_from(")
@@ -7546,7 +7548,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                                 ctx.out.push_str(ret_elem)
                                 ctx.out.push_str(".r#from(")
                             }
-                            if rty.is_empty() && p0 == "(u32, u32)" {
+                            if (rty.is_empty() && p0 == "(u32, u32)") || tuple_i_to_u32 {
                                 let te = ctx.fresh_tmp("te")
                                 ctx.out.push_str("{ let ")
                                 ctx.out.push_str(te)

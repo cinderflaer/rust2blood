@@ -9326,6 +9326,27 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ""
                 }
                 if body_id != NO_ID {
+                    let (pn, _) = unpack_closure1(ast, closure)
+                    let saved_has_pn = false
+                    let saved_pn_ty = ""
+                    let map_in_ty = infer_chain_elem_ty_upto(ast, sema, ctx.locals, chain, si)
+                    if ctx.fn_bound_substs.get_view(map_in_ty) is .Some(sub_fb) && !sub_fb.is_empty() {
+                        map_in_ty = sub_fb.to_owned()
+                    }
+                    let bound_pn = !pn.is_empty() && pn != "_" && !map_in_ty.is_empty() && !has_infer_placeholder(map_in_ty)
+                    if bound_pn {
+                        if ctx.locals.lookup(pn) is .Some(old_t) {
+                            saved_has_pn = true
+                            saved_pn_ty = old_t
+                        }
+                        ctx.locals.insert(pn.clone(), map_in_ty)
+                    }
+                    let override_ret = si.to_i64() == last_transform_idx && !collect_elem_ty.is_empty() && !has_infer_placeholder(collect_elem_ty)
+                    let saved_ret = ""
+                    if override_ret {
+                        saved_ret = ctx.current_fn_ret.clone()
+                        ctx.current_fn_ret = "Vec<${collect_elem_ty}>"
+                    }
                     emit_closure_param_pat(mut ctx, ast, sema, closure, 0, cur_elem)
                     ctx.write_indent()
                     ctx.out.push_str("let ")
@@ -9334,6 +9355,16 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_str(" = ")
                     emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
                     ctx.out.push_byte('\n')
+                    if override_ret {
+                        ctx.current_fn_ret = saved_ret
+                    }
+                    if bound_pn {
+                        if saved_has_pn {
+                            ctx.locals.insert(pn, saved_pn_ty)
+                        } else {
+                            let _ = ctx.locals.remove(pn)
+                        }
+                    }
                     cur_elem = next_el
                 } else {
                     let map_in_ty = infer_chain_elem_ty_upto(ast, sema, ctx.locals, chain, si)
