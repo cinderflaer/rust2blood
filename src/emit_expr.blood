@@ -631,12 +631,12 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                 if !float_body.is_empty() {
                     emit_float_lit(mut ctx, float_body)
                 } else if is_wild_let {
-                    if !target_bty.is_empty() && try_emit_iter_chain_typed(mut ctx, ast, sema, init, target_bty) {
+                    if !target_bty.is_empty() && (try_emit_byte_strip_affix(mut ctx, ast, sema, init, target_bty) || try_emit_iter_chain_typed(mut ctx, ast, sema, init, target_bty)) {
                         ()
                     } else {
                         emit_expr(mut ctx, ast, sema, init)
                     }
-                } else if try_emit_iter_let_init(mut ctx, ast, sema, init, target_bty) {
+                } else if try_emit_byte_strip_affix(mut ctx, ast, sema, init, target_bty) || try_emit_iter_let_init(mut ctx, ast, sema, init, target_bty) {
                     ()
                 } else if !rendered_ty.is_empty() && init != NO_ID && init.to_u64() < ast.exprs.len() && ast.exprs[init.to_u64()].kind is .MethodCall { receiver: ir, method: im, args: ia, .. } && ia.len == 0 && span_str(ast.src, im) == "into" && infer_expr_type(ast, sema, ctx.locals, ir) == rendered_ty {
                     emit_expr(mut ctx, ast, sema, ir)
@@ -1411,6 +1411,11 @@ priv fn record_pat_local(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u
 }
 
 pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
+    let dummy_guards: Vec<str> = []
+    emit_pat_inner(mut ctx, ast, sema, pat_id, false, mut dummy_guards)
+}
+
+priv fn emit_pat_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32, collect_ranges: bool, mut range_guards: Vec<str>) {
     if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
         ctx.out.push_byte('_')
         return
@@ -1421,7 +1426,18 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
         .Rest => ctx.out.push_str("..")
         .Ident { is_mut: _, is_ref: _, name, subpat } => {
             if subpat != NO_ID {
-                emit_pat(mut ctx, ast, sema, subpat)
+                if collect_ranges && pat_has_range(ast, subpat) {
+                    let raw = span_str(ast.src, name)
+                    let bname = if raw == "_" { ctx.fresh_tmp("rg") } else { escape_blood_ident(raw) }
+                    ctx.out.push_str(bname)
+                    let gbuf = std.bytes.Bytes.with_capacity(32)
+                    let saved_g = std.mem.replace(mut ctx.out, gbuf)
+                    emit_pat_guard_cond(mut ctx, ast, sema, bname, subpat, false)
+                    let gstr = std.mem.replace(mut ctx.out, saved_g).to_str() catch { std.Malformed => "true" }
+                    range_guards.push(gstr)
+                } else {
+                    emit_pat_inner(mut ctx, ast, sema, subpat, collect_ranges, mut range_guards)
+                }
             } else {
                 let raw = span_str(ast.src, name)
                 if raw == "None" {
@@ -1451,7 +1467,17 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
             emit_expr(mut ctx, ast, sema, expr)
         }
         .Range { lo: _, hi: _, inclusive: _ } => {
-            ctx.out.push_byte('_')
+            if collect_ranges {
+                let tmp = ctx.fresh_tmp("rg")
+                ctx.out.push_str(tmp)
+                let gbuf = std.bytes.Bytes.with_capacity(32)
+                let saved_g = std.mem.replace(mut ctx.out, gbuf)
+                emit_pat_guard_cond(mut ctx, ast, sema, tmp, pat_id, false)
+                let gstr = std.mem.replace(mut ctx.out, saved_g).to_str() catch { std.Malformed => "true" }
+                range_guards.push(gstr)
+            } else {
+                ctx.out.push_byte('_')
+            }
         }
         .Tuple { elems } => {
             ctx.out.push_byte('(')
@@ -1465,7 +1491,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                     if pid.to_u64() < ast.pats.len() && ast.pats[pid.to_u64()].kind is .Rest {
                         ctx.out.push_byte('_')
                     } else {
-                        emit_pat(mut ctx, ast, sema, pid)
+                        emit_pat_inner(mut ctx, ast, sema, pid, collect_ranges, mut range_guards)
                     }
                 }
             }
@@ -1475,7 +1501,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
             let praw = strip_generic_args(span_str(ast.src, path))
             if praw == "Cow::Borrowed" || praw == "Cow::Owned" || praw == "std::borrow::Cow::Borrowed" || praw == "std::borrow::Cow::Owned" || praw == "alloc::borrow::Cow::Borrowed" || praw == "alloc::borrow::Cow::Owned" {
                 if elems.len == 1 && elems.start.to_u64() < ast.id_pool.len() {
-                    emit_pat(mut ctx, ast, sema, ast.id_pool[elems.start.to_u64()])
+                    emit_pat_inner(mut ctx, ast, sema, ast.id_pool[elems.start.to_u64()], collect_ranges, mut range_guards)
                 } else {
                     ctx.out.push_byte('_')
                 }
@@ -1528,7 +1554,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                     if emitted_elems > 0 {
                         ctx.out.push_str(", ")
                     }
-                    emit_pat(mut ctx, ast, sema, pid)
+                    emit_pat_inner(mut ctx, ast, sema, pid, collect_ranges, mut range_guards)
                     emitted_elems += 1
                 }
             }
@@ -1658,7 +1684,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 if (is_range_pat || is_range_inc_pat) && fname == "start" {
                     ctx.out.push_str("cur: ")
                     if !fi.shorthand && fi.value != NO_ID {
-                        emit_pat(mut ctx, ast, sema, fi.value)
+                        emit_pat_inner(mut ctx, ast, sema, fi.value, collect_ranges, mut range_guards)
                     } else {
                         ctx.out.push_str(fname)
                     }
@@ -1666,7 +1692,7 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                     ctx.out.push_str(fname)
                     if !fi.shorthand && fi.value != NO_ID {
                         ctx.out.push_str(": ")
-                        emit_pat(mut ctx, ast, sema, fi.value)
+                        emit_pat_inner(mut ctx, ast, sema, fi.value, collect_ranges, mut range_guards)
                     }
                 }
             }
@@ -1695,14 +1721,14 @@ pub fn emit_pat(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32) {
                 }
                 let idx = alts.start + i
                 if idx.to_u64() < ast.id_pool.len() {
-                    emit_pat(mut ctx, ast, sema, ast.id_pool[idx.to_u64()])
+                    emit_pat_inner(mut ctx, ast, sema, ast.id_pool[idx.to_u64()], collect_ranges, mut range_guards)
                 }
             }
         }
         .Slice { elems: _ } => {
             ctx.out.push_byte('_')
         }
-        .Ref { is_mut: _, inner } => emit_pat(mut ctx, ast, sema, inner)
+        .Ref { is_mut: _, inner } => emit_pat_inner(mut ctx, ast, sema, inner, collect_ranges, mut range_guards)
     }
 }
 
@@ -3820,6 +3846,10 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
                 return
             }
         }
+    }
+    // Lower `*slice.get_mut(i).ok_or(e)? = y` (and ok_or_else / unwrap / expect / bare `?`)
+    if is_assign_wb && try_emit_deref_get_mut_assign(mut ctx, ast, sema, op_str, lhs, rhs) {
+        return
     }
     // Lower compound assignment on call/method-call or call-rooted places (`x.get_mut().f += 1`)
     if is_compound && place_contains_call(ast, lhs) {
@@ -6556,6 +6586,257 @@ priv fn emit_option_pred_apply(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, aid
     ctx.out.push_byte(')')
 }
 
+priv fn is_byte_seq_type(ty: str) -> bool {
+    ty == "[u8]" || ty.starts_with("[u8;") || ty == "Vec<u8>" || ty == "std.bytes.Bytes"
+}
+
+priv fn expr_is_byte_seq_lit(ast: Ast, expr_id: u32) -> bool {
+    let eid = unwrap_ref_and_parens(ast, expr_id)
+    if eid == NO_ID || eid.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[eid.to_u64()].kind {
+        .ByteStrLit { .. } => true
+        .Array { elems } => {
+            if elems.len > 0 && elems.start.to_u64() < ast.id_pool.len() {
+                let first = unwrap_parens_id(ast, ast.id_pool[elems.start.to_u64()])
+                if first != NO_ID && first.to_u64() < ast.exprs.len() {
+                    match ast.exprs[first.to_u64()].kind {
+                        .ByteLit { .. } => true
+                        .IntLit { span } => span_str(ast.src, span).ends_with("u8")
+                        _ => false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn try_emit_byte_strip_affix(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, target_ty: str) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let .MethodCall { receiver, method, args, .. } = ast.exprs[expr_id.to_u64()].kind else {
+        return false
+    }
+    let mname = span_str(ast.src, method)
+    let is_suffix = mname == "strip_suffix"
+    if !is_suffix && mname != "strip_prefix" {
+        return false
+    }
+    if args.len != 1 || args.start.to_u64() >= ast.id_pool.len() {
+        return false
+    }
+    let arg_id = ast.id_pool[args.start.to_u64()]
+    let rty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
+    if rty.is_empty() {
+        rty = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, receiver, 0)
+    }
+    if rty == "str" {
+        return false
+    }
+    let aty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, arg_id)
+    if aty.is_empty() {
+        aty = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, arg_id, 0)
+    }
+    let recv_is_bytes = is_byte_seq_type(rty) || expr_is_byte_seq_lit(ast, receiver)
+    let arg_is_bytes = is_byte_seq_type(aty) || expr_is_byte_seq_lit(ast, arg_id)
+    if !recv_is_bytes && !arg_is_bytes {
+        return false
+    }
+    let want_vec = target_ty == "Option<Vec<u8>>"
+    let res_ty = if want_vec { "Option<Vec<u8>>" } else { "Option<[u8]>" }
+    let s_v = ctx.fresh_tmp("sa_s")
+    let p_v = ctx.fresh_tmp("sa_p")
+    let ok_v = ctx.fresh_tmp("sa_ok")
+    let i_v = ctx.fresh_tmp("sa_i")
+    let res_v = ctx.fresh_tmp("sa_res")
+    ctx.out.push_str("{\n")
+    ctx.indent += 1
+    ctx.write_indent()
+    ctx.out.push_str("let ${s_v} = ")
+    emit_expr(mut ctx, ast, sema, receiver)
+    if rty == "Vec<u8>" || rty == "std.bytes.Bytes" {
+        ctx.out.push_str(".view_of()")
+    }
+    ctx.out.push_byte('\n')
+    ctx.write_indent()
+    ctx.out.push_str("let ${p_v} = ")
+    emit_expr(mut ctx, ast, sema, arg_id)
+    if aty == "std.bytes.Bytes" {
+        ctx.out.push_str(".view_of()")
+    }
+    ctx.out.push_byte('\n')
+    ctx.push_line("let ${ok_v} = ${s_v}.len() >= ${p_v}.len()")
+    ctx.push_line("if ${ok_v} {")
+    ctx.indent += 1
+    if is_suffix {
+        let off_v = ctx.fresh_tmp("sa_off")
+        ctx.push_line("let ${off_v} = ${s_v}.len() - ${p_v}.len()")
+        ctx.push_line("for ${i_v} in 0..${p_v}.len() { if ${s_v}[${off_v} + ${i_v}] != ${p_v}[${i_v}] { ${ok_v} = false; break } }")
+    } else {
+        ctx.push_line("for ${i_v} in 0..${p_v}.len() { if ${s_v}[${i_v}] != ${p_v}[${i_v}] { ${ok_v} = false; break } }")
+    }
+    ctx.indent -= 1
+    ctx.push_line("}")
+    let slice_expr = if is_suffix {
+        "${s_v}[0..(${s_v}.len() - ${p_v}.len())]"
+    } else {
+        "${s_v}[${p_v}.len()..${s_v}.len()]"
+    }
+    let val_expr = if want_vec { "${slice_expr}.to_vec()" } else { slice_expr }
+    ctx.push_line("let ${res_v}: ${res_ty} = if ${ok_v} { .Some(${val_expr}) } else { .None }")
+    ctx.push_line(res_v)
+    ctx.indent -= 1
+    ctx.write_indent()
+    ctx.out.push_byte('}')
+    true
+}
+
+priv fn try_emit_deref_get_mut_assign(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op_str: str, lhs: u32, rhs: u32) -> bool {
+    let l_un = unwrap_parens_id(ast, lhs)
+    if l_un == NO_ID || l_un.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let .Unary { op: .Deref, operand } = ast.exprs[l_un.to_u64()].kind else {
+        return false
+    }
+    let inner = unwrap_parens_id(ast, operand)
+    if inner == NO_ID || inner.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    let gm_r = NO_ID
+    let gm_idx = NO_ID
+    let mode = 0u8
+    let err_expr = NO_ID
+    let err_call_fn = false
+    match ast.exprs[inner.to_u64()].kind {
+        .TryOp { expr: te } => {
+            let te_un = unwrap_parens_id(ast, te)
+            if te_un == NO_ID || te_un.to_u64() >= ast.exprs.len() {
+                return false
+            }
+            let .MethodCall { receiver: tr, method: tm, args: ta, .. } = ast.exprs[te_un.to_u64()].kind else {
+                return false
+            }
+            let tmn = span_str(ast.src, tm)
+            if tmn == "get_mut" && ta.len == 1 && ta.start.to_u64() < ast.id_pool.len() {
+                if !(!ctx.in_test_fn && ctx.current_fn_ret.starts_with("Option<")) {
+                    return false
+                }
+                gm_r = tr
+                gm_idx = ast.id_pool[ta.start.to_u64()]
+                mode = 1u8
+            } else if (tmn == "ok_or" || tmn == "ok_or_else") && ta.len == 1 && ta.start.to_u64() < ast.id_pool.len() {
+                if !(!ctx.in_test_fn && ctx.current_fn_ret.starts_with("Result<")) {
+                    return false
+                }
+                let tr_un = unwrap_parens_id(ast, tr)
+                if tr_un == NO_ID || tr_un.to_u64() >= ast.exprs.len() {
+                    return false
+                }
+                let .MethodCall { receiver: gr, method: gm, args: ga, .. } = ast.exprs[tr_un.to_u64()].kind else {
+                    return false
+                }
+                if span_str(ast.src, gm) != "get_mut" || ga.len != 1 || ga.start.to_u64() >= ast.id_pool.len() {
+                    return false
+                }
+                gm_r = gr
+                gm_idx = ast.id_pool[ga.start.to_u64()]
+                let a0 = ast.id_pool[ta.start.to_u64()]
+                err_expr = a0
+                if tmn == "ok_or_else" && a0 != NO_ID && a0.to_u64() < ast.exprs.len() {
+                    if ast.exprs[a0.to_u64()].kind is .Closure { body: cb, .. } {
+                        err_expr = cb
+                    } else {
+                        err_call_fn = true
+                    }
+                }
+                mode = 2u8
+            } else {
+                return false
+            }
+        }
+        .MethodCall { receiver: ur, method: um, args: ua, .. } => {
+            let umn = span_str(ast.src, um)
+            if !((umn == "unwrap" && ua.len == 0) || (umn == "expect" && ua.len == 1)) {
+                return false
+            }
+            let ur_un = unwrap_parens_id(ast, ur)
+            if ur_un == NO_ID || ur_un.to_u64() >= ast.exprs.len() {
+                return false
+            }
+            let .MethodCall { receiver: gr, method: gm, args: ga, .. } = ast.exprs[ur_un.to_u64()].kind else {
+                return false
+            }
+            if span_str(ast.src, gm) != "get_mut" || ga.len != 1 || ga.start.to_u64() >= ast.id_pool.len() {
+                return false
+            }
+            gm_r = gr
+            gm_idx = ast.id_pool[ga.start.to_u64()]
+            mode = 3u8
+        }
+        _ => {
+            return false
+        }
+    }
+    let idx_un = unwrap_parens_id(ast, gm_idx)
+    if idx_un != NO_ID && idx_un.to_u64() < ast.exprs.len() && ast.exprs[idx_un.to_u64()].kind is .Range { .. } {
+        return false
+    }
+    let rty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, gm_r)
+    if !rty.starts_with("[") && !rty.starts_with("Vec<") {
+        return false
+    }
+    let idx_v = ctx.fresh_tmp("idx")
+    ctx.out.push_str("{ let ")
+    ctx.out.push_str(idx_v)
+    ctx.out.push_str(" = ")
+    emit_expr(mut ctx, ast, sema, gm_idx)
+    ctx.out.push_str("; ")
+    if mode == 3u8 {
+        ctx.out.push_str("assert(")
+        ctx.out.push_str(idx_v)
+        ctx.out.push_str(" < ")
+        emit_expr(mut ctx, ast, sema, gm_r)
+        ctx.out.push_str(".len())")
+    } else {
+        ctx.out.push_str("if ")
+        ctx.out.push_str(idx_v)
+        ctx.out.push_str(" >= ")
+        emit_expr(mut ctx, ast, sema, gm_r)
+        ctx.out.push_str(".len() { ")
+        if mode == 1u8 {
+            ctx.out.push_str("return .None")
+        } else {
+            ctx.out.push_str("return .Err(")
+            if err_call_fn {
+                ctx.out.push_byte('(')
+                emit_expr(mut ctx, ast, sema, err_expr)
+                ctx.out.push_str(")()")
+            } else {
+                emit_expr(mut ctx, ast, sema, err_expr)
+            }
+            ctx.out.push_byte(')')
+        }
+        ctx.out.push_str(" }")
+    }
+    ctx.out.push_str("; ")
+    emit_expr(mut ctx, ast, sema, gm_r)
+    ctx.out.push_byte('[')
+    ctx.out.push_str(idx_v)
+    ctx.out.push_byte(']')
+    ctx.out.push_str(op_str)
+    emit_expr(mut ctx, ast, sema, rhs)
+    ctx.out.push_str(" }")
+    true
+}
+
 priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, receiver: u32, method_sp: Span, turbofish: IdRange, args: IdRange) {
     let mraw = span_str(ast.src, method_sp)
     if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
@@ -6570,6 +6851,9 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 return
             }
         }
+    }
+    if try_emit_byte_strip_affix(mut ctx, ast, sema, expr_id, "") {
+        return
     }
     if try_emit_iter_chain(mut ctx, ast, sema, expr_id) {
         return
@@ -11312,6 +11596,42 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
     ctx.out.push_byte('}')
 }
 
+priv fn pat_has_arm_nested_range(ast: Ast, pat_id: u32) -> bool {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return false
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .Range { .. } => true
+        .Ident { subpat, .. } => subpat != NO_ID && (pat_has_range(ast, subpat) || pat_has_arm_nested_range(ast, subpat))
+        .Ref { inner, .. } => pat_has_arm_nested_range(ast, inner)
+        .Tuple { elems } | .TupleStruct { elems, .. } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_has_arm_nested_range(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Struct { fields, .. } => {
+            for i in 0..fields.len {
+                let idx = (fields.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let fid = ast.id_pool[idx]
+                    if fid.to_u64() < ast.field_inits.len() {
+                        let fi = ast.field_inits[fid.to_u64()]
+                        if !fi.shorthand && fi.value != NO_ID && pat_has_arm_nested_range(ast, fi.value) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn pat_has_range(ast: Ast, pat_id: u32) -> bool {
     if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
         return false
@@ -11329,6 +11649,9 @@ priv fn pat_has_range(ast: Ast, pat_id: u32) -> bool {
                 }
             }
             false
+        }
+        .Tuple { elems } if elems.len == 1 && elems.start.to_u64() < ast.id_pool.len() => {
+            pat_has_range(ast, ast.id_pool[elems.start.to_u64()])
         }
         _ => false
     }
@@ -11459,6 +11782,13 @@ pub fn emit_pat_guard_cond(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, tmp: st
             emit_pat(mut ctx, ast, sema, pat_id)
         }
         .Tuple { elems } => {
+            if elems.len == 1 && elems.start.to_u64() < ast.id_pool.len() {
+                let inner_p = ast.id_pool[elems.start.to_u64()]
+                if pat_has_range(ast, inner_p) {
+                    emit_pat_guard_cond(mut ctx, ast, sema, tmp, inner_p, in_or)
+                    return
+                }
+            }
             let emitted = 0u32
             if in_or && elems.len > 0 {
                 ctx.out.push_byte('(')
@@ -12033,6 +12363,33 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
                     ctx.out.push_str(" && (")
                     emit_expr(mut ctx, ast, sema, arm.guard)
                     ctx.out.push_byte(')')
+                }
+            } else if pat_has_arm_nested_range(ast, arm.pat) {
+                let rguards: Vec<str> = []
+                emit_pat_inner(mut ctx, ast, sema, arm.pat, true, mut rguards)
+                if rguards.len() > 0 || arm.guard != NO_ID {
+                    ctx.out.push_str(" if ")
+                    for gi in 0..rguards.len() {
+                        if gi > 0 {
+                            ctx.out.push_str(" && ")
+                        }
+                        if rguards.len() > 1 || arm.guard != NO_ID {
+                            ctx.out.push_byte('(')
+                            ctx.out.push_str(rguards[gi])
+                            ctx.out.push_byte(')')
+                        } else {
+                            ctx.out.push_str(rguards[gi])
+                        }
+                    }
+                    if arm.guard != NO_ID {
+                        if rguards.len() > 0 {
+                            ctx.out.push_str(" && (")
+                        }
+                        emit_expr(mut ctx, ast, sema, arm.guard)
+                        if rguards.len() > 0 {
+                            ctx.out.push_byte(')')
+                        }
+                    }
                 }
             } else {
                 emit_pat(mut ctx, ast, sema, arm.pat)

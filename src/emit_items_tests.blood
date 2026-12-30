@@ -580,3 +580,118 @@ test "review #4 #5 #6 arrow in const generic, word-boundary crate prefix, and pr
     assert out6.parse_errors.is_empty()
     assert out6.code.contains("pub p: (u64, u64)")
 }
+
+test "issue 112 impl where-clause trait bounds preserved and merged" {
+    let src = """
+    pub trait FloatConst {
+        fn PI() -> Self;
+    }
+
+    pub trait Trig {
+        fn sin(self) -> Self;
+    }
+
+    pub trait Base {}
+
+    pub struct Angle<T> { pub radians: T }
+
+    impl<T> Angle<T> where T: FloatConst {
+        pub fn pi() -> Self {
+            Angle { radians: T::PI() }
+        }
+    }
+
+    impl<T: Copy> Angle<T> where T: FloatConst {
+        pub fn pi_inline_copy() -> Self {
+            Angle { radians: T::PI() }
+        }
+    }
+
+    impl<T: Base> Angle<T> where T: FloatConst {
+        pub fn pi_inline_base() -> Self {
+            Angle { radians: T::PI() }
+        }
+    }
+
+    impl<T> Angle<T> where T: Mul<Output = T> + FloatConst {
+        pub fn pi_with_assoc_eq() -> Self {
+            Angle { radians: T::PI() }
+        }
+    }
+
+    impl<T> Angle<T> where T: FloatConst, T: Trig {
+        pub fn sin_pi() -> T {
+            T::PI().sin()
+        }
+    }
+
+    /// Returns pi {approx}
+    impl<T> Angle<T> // { comment }
+    where
+        // note: needs pi, trig, and copy
+        T: FloatConst + Clone + Debug + Send + Sync + Sized + 'static,
+    {
+        pub fn pi_doc_comment() -> Self {
+            Angle { radians: T::PI() }
+        }
+    }
+
+    impl<T> Angle<T> where T: FloatConst {
+        pub fn pi_with_method_where(self) -> T where T: Trig {
+            let _ = T::PI();
+            self.radians.sin()
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("pub fn Angle.pi<T: FloatConst>() -> Angle<T>")
+    assert out.code.contains("FloatConst.PI<T>()")
+    assert out.code.contains("pub fn Angle.pi_inline_copy<T: Copy + FloatConst>() -> Angle<T>")
+    assert out.code.contains("pub fn Angle.pi_inline_base<T: Base + FloatConst>() -> Angle<T>")
+    assert out.code.contains("pub fn Angle.pi_with_assoc_eq<T: FloatConst>() -> Angle<T>")
+    assert out.code.contains("pub fn Angle.sin_pi<T: FloatConst + Trig>() -> T")
+    assert out.code.contains("pub fn Angle.pi_doc_comment<T: FloatConst>() -> Angle<T>")
+    assert out.code.contains("pub fn Angle.pi_with_method_where<T: FloatConst + Trig>(move val: Angle<T>) -> T")
+    assert !out.code.contains("Clone")
+    assert !out.code.contains("Debug")
+    assert !out.code.contains("Send")
+    assert !out.code.contains("Sync")
+    assert !out.code.contains("Sized")
+    assert !out.code.contains("'static")
+    let rt = """
+    @derive(Copy, Eq)
+    pub struct Rad { pub v: i64 }
+
+    impl Base for Rad {}
+
+    impl FloatConst for Rad {
+        fn PI() -> Rad { Rad { v: 314 } }
+    }
+
+    impl Trig for Rad {
+        fn sin(val: Rad) -> Rad { Rad { v: val.v - 314 } }
+    }
+
+    test "issue 112 Angle.pi runtime" {
+        let a = Angle.pi<Rad>()
+        assert(a.radians.v == 314)
+        let b = Angle.pi_inline_copy<Rad>()
+        assert(b.radians.v == 314)
+        let c = Angle.pi_inline_base<Rad>()
+        assert(c.radians.v == 314)
+        let d = Angle.pi_with_assoc_eq<Rad>()
+        assert(d.radians.v == 314)
+        let e = Angle.sin_pi<Rad>()
+        assert(e.v == 0)
+        let f = Angle.pi_doc_comment<Rad>()
+        assert(f.radians.v == 314)
+        let g = Angle.pi_with_method_where<Rad>(a)
+        assert(g.v == 0)
+    }
+    """
+    provide { std.sys.Host } {
+        run_items_emitted_test("issue112_impl_where", src, rt)?
+    }
+}

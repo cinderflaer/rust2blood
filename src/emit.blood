@@ -4159,20 +4159,241 @@ priv fn is_clean_blood_trait_bound(raw: str) -> bool {
     angle == 0
 }
 
+priv fn skip_rust_trivia_at(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n {
+        return i
+    }
+    let b = s.byte(i)
+    // Line comment: `// ... \n`
+    if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+        let j = i + 2
+        while j < n && s.byte(j) != '\n' {
+            j += 1
+        }
+        return j
+    }
+    // Nested block comment: `/* ... */`
+    if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+        let j = i + 2
+        let depth: u64 = 1
+        while j < n && depth > 0 {
+            if j + 1 < n && s.byte(j) == '/' && s.byte(j + 1) == '*' {
+                depth += 1
+                j += 2
+            } else if j + 1 < n && s.byte(j) == '*' && s.byte(j + 1) == '/' {
+                depth -= 1
+                j += 2
+            } else {
+                j += 1
+            }
+        }
+        return j
+    }
+    // Raw string literal: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`
+    let raw_start: u64 = n
+    if b == 'r' && (i == 0 || !is_ident_byte(s.byte(i - 1))) {
+        raw_start = i + 1
+    } else if b == 'b' && i + 1 < n && s.byte(i + 1) == 'r' && (i == 0 || !is_ident_byte(s.byte(i - 1))) {
+        raw_start = i + 2
+    }
+    if raw_start < n {
+        let hashes: u64 = 0
+        let k = raw_start
+        while k < n && s.byte(k) == '#' {
+            hashes += 1
+            k += 1
+        }
+        if k < n && s.byte(k) == '"' {
+            let j = k + 1
+            while j < n {
+                if s.byte(j) == '"' {
+                    let ok = for h in 0..hashes {
+                        if j + 1 + h >= n || s.byte(j + 1 + h) != '#' {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        return j + 1 + hashes
+                    }
+                }
+                j += 1
+            }
+            return n
+        }
+    }
+    // Normal string literal: `"..."`
+    if b == '"' {
+        let j = i + 1
+        while j < n {
+            if s.byte(j) == '\\' && j + 1 < n {
+                j += 2
+            } else if s.byte(j) == '"' {
+                return j + 1
+            } else {
+                j += 1
+            }
+        }
+        return n
+    }
+    // Char literal: `'x'` or `'\x'` (leave lifetimes like `'a` / `'static` untouched)
+    if b == '\'' && i + 1 < n {
+        if s.byte(i + 1) == '\\' {
+            let j = i + 2
+            while j < n && s.byte(j) != '\'' && s.byte(j) != '\n' {
+                j += 1
+            }
+            if j < n && s.byte(j) == '\'' {
+                return j + 1
+            }
+        } else if i + 2 < n && s.byte(i + 2) == '\'' {
+            return i + 3
+        }
+    }
+    i
+}
+
+priv fn find_header_brace(full: str) -> u64 {
+    let n = full.len()
+    let i: u64 = 0
+    let depth_angle: i64 = 0
+    let depth_paren: i64 = 0
+    let depth_brack: i64 = 0
+    while i < n {
+        let next = skip_rust_trivia_at(full, i)
+        if next > i {
+            i = next
+            continue
+        }
+        let c = full.byte(i)
+        if c == '<' {
+            depth_angle += 1
+        } else if c == '>' {
+            if depth_angle > 0 && !(i > 0 && full.byte(i - 1) == '-') {
+                depth_angle -= 1
+            }
+        } else if c == '(' {
+            depth_paren += 1
+        } else if c == ')' {
+            if depth_paren > 0 {
+                depth_paren -= 1
+            }
+        } else if c == '[' {
+            depth_brack += 1
+        } else if c == ']' {
+            if depth_brack > 0 {
+                depth_brack -= 1
+            }
+        } else if c == '{' && depth_angle == 0 && depth_paren == 0 && depth_brack == 0 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn strip_rust_comments(s: str) -> str {
+    if !s.contains("//") && !s.contains("/*") {
+        return s.clone()
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '/' && i + 1 < n && (s.byte(i + 1) == '/' || s.byte(i + 1) == '*') {
+            let next = skip_rust_trivia_at(s, i)
+            out.push_byte(' ')
+            i = next
+            continue
+        }
+        let next = skip_rust_trivia_at(s, i)
+        if next > i {
+            let lit_v: view str = s[i..next]
+            out.push_str(lit_v.to_owned())
+            i = next
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+priv fn split_top_level_plus(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let depth_angle: i64 = 0
+    let depth_paren: i64 = 0
+    let depth_brack: i64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '<' {
+            depth_angle += 1
+        } else if b == '>' {
+            if depth_angle > 0 && !(i > 0 && s.byte(i - 1) == '-') {
+                depth_angle -= 1
+            }
+        } else if b == '(' {
+            depth_paren += 1
+        } else if b == ')' {
+            if depth_paren > 0 {
+                depth_paren -= 1
+            }
+        } else if b == '[' {
+            depth_brack += 1
+        } else if b == ']' {
+            if depth_brack > 0 {
+                depth_brack -= 1
+            }
+        } else if b == '+' && depth_angle == 0 && depth_paren == 0 && depth_brack == 0 {
+            let seg_v: view str = s[start..i]
+            out.push(seg_v.trim())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let seg_v: view str = s[start..n]
+        let seg = seg_v.trim()
+        if seg.len() > 0 {
+            out.push(seg)
+        }
+    }
+    out
+}
+
 priv fn extract_impl_where_bounds(ast: Ast, span: Span) -> Map<str, str> {
     if span.end <= span.start {
         return Map.new<str, str>()
     }
     let full = span_str(ast.src, span)
-    let brace = full.find("{") catch { NotFound => full.len() }
+    let brace = find_header_brace(full)
     if brace == 0 {
         return Map.new<str, str>()
     }
     extract_where_bounds(ast.src, Span { start: span.start, end: span.start + brace.to_u32() }, NO_ID, ast)
 }
 
+priv fn merged_fn_where_bounds(ctx: EmitCtx, ast: Ast, fn_d: FnDecl) -> Map<str, str> {
+    let wb = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
+    for (wk, wv) in ctx.impl_where_bounds.entries() {
+        if wb.get_view(wk) is .Some(cur_w) {
+            let merged_w = clean_blood_where_bounds("${wv} + ${cur_w}")
+            if !merged_w.is_empty() {
+                wb.insert(wk.clone(), merged_w)
+            }
+        } else {
+            wb.insert(wk.clone(), wv.clone())
+        }
+    }
+    wb
+}
+
 priv fn clean_blood_where_bounds(raw: str) -> str {
-    let parts = raw.split("+")
+    let parts = split_top_level_plus(raw)
     let out: Vec<str> = []
     let seen = Set.new<str>()
     for pi in 0..parts.len() {
@@ -4243,10 +4464,15 @@ priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Ma
         return out
     }
     let tail_v: view str = header[(wpos + 5)..header.len()]
-    let clauses = split_top_level_commas(tail_v.trim())
+    let tail_clean = strip_rust_comments(tail_v.to_owned()).trim()
+    if body_id == NO_ID && tail_clean.ends_with(";") {
+        let trimmed_v: view str = tail_clean[0..(tail_clean.len() - 1)]
+        tail_clean = trimmed_v.trim()
+    }
+    let clauses = split_top_level_commas(tail_clean)
     for ci in 0..clauses.len() {
         let cl = clauses[ci].trim()
-        if cl.is_empty() || cl.starts_with("'") || cl.starts_with("for<") || cl.starts_with("for <") || cl.contains("=") || cl.contains("::") && (cl.contains("Item") || cl.contains("Output")) {
+        if cl.is_empty() || cl.starts_with("'") || cl.starts_with("for<") || cl.starts_with("for <") {
             continue
         }
         let colon = cl.len()
@@ -4273,7 +4499,15 @@ priv fn extract_where_bounds(src: str, span: Span, body_id: u32, ast: Ast) -> Ma
         let rhs_v: view str = cl[(colon + 1)..cl.len()]
         let cleaned = clean_blood_where_bounds(rhs_v.trim())
         if !cleaned.is_empty() {
-            out.insert(escape_blood_ident(lhs), cleaned)
+            let key = escape_blood_ident(lhs)
+            if out.get_view(key) is .Some(prev) {
+                let merged = clean_blood_where_bounds("${prev} + ${cleaned}")
+                if !merged.is_empty() {
+                    out.insert(key, merged)
+                }
+            } else {
+                out.insert(key, cleaned)
+            }
         }
     }
     out
@@ -4283,8 +4517,9 @@ priv fn find_where_keyword(header: str) -> u64 {
     let n = header.len()
     let i: u64 = 0
     while i + 5 <= n {
-        if header.byte(i) == '/' && i + 1 < n && header.byte(i + 1) == '/' {
-            while i < n && header.byte(i) != '\n' { i += 1 }
+        let next = skip_rust_trivia_at(header, i)
+        if next > i {
+            i = next
             continue
         }
         if header.byte(i) == 'w' && header.byte(i + 1) == 'h' && header.byte(i + 2) == 'e' && header.byte(i + 3) == 'r' && header.byte(i + 4) == 'e' {
@@ -5011,9 +5246,12 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
                     bound = strip_lifetime_bounds(btrim)
                 }
             }
-            if bound.is_empty() {
-                if where_bounds.get_view(ename) is .Some(wb) {
-                    bound = wb.to_owned()
+            if where_bounds.get_view(ename) is .Some(wb) {
+                let wbs = wb.to_owned()
+                if bound.is_empty() {
+                    bound = wbs
+                } else if !wbs.is_empty() {
+                    bound = "${bound} + ${wbs}"
                 }
             }
             items.push((ename, bound))
@@ -5491,17 +5729,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     }
     ctx.current_fn_ret = ret_str.clone()
     // Populate parameterized trait bounds before rendering the body (needed before emit_merged_generics).
-    let pre_where = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
-    for (wk, wv) in ctx.impl_where_bounds.entries() {
-        if !pre_where.contains_str(wk) {
-            pre_where.insert(wk.clone(), wv.clone())
-        } else if pre_where.get_view(wk) is .Some(cur_w) {
-            let merged_w = clean_blood_where_bounds("${wv} + ${cur_w}")
-            if !merged_w.is_empty() {
-                pre_where.insert(wk.clone(), merged_w)
-            }
-        }
-    }
+    let pre_where = merged_fn_where_bounds(ctx, ast, fn_d)
     let granges: Vec<IdRange> = [owner_generics, fn_d.generics]
     for gri in 0..granges.len() {
         let gr = granges[gri]
@@ -5522,25 +5750,29 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                 continue
             }
             let gname = escape_blood_ident(span_str(ast.src, gp.name))
-            let gb = if gp.bounds.start < gp.bounds.end {
-                first_clean_trait_bound(span_str(ast.src, gp.bounds))
-            } else if pre_where.get_view(gname) is .Some(wb) {
-                first_clean_trait_bound(wb.to_owned())
+            let raw_inline = if gp.bounds.start < gp.bounds.end { span_str(ast.src, gp.bounds) } else { "" }
+            let raw_where = if pre_where.get_view(gname) is .Some(wb) { wb.to_owned() } else { "" }
+            let combined_raw = if !raw_inline.is_empty() && !raw_where.is_empty() {
+                "${raw_inline} + ${raw_where}"
+            } else if !raw_inline.is_empty() {
+                raw_inline
             } else {
-                ""
+                raw_where
             }
-            if !gb.is_empty() && is_clean_blood_trait_bound(gb) {
-                let no_self_b = replace_self_ty(gb, strip_self_crate_prefix(ctx, owner_ty))
-                let flat_b = flatten_bound_paths(ctx, no_self_b)
-                let qbound_raw = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
-            let qbound = qbound_raw.replace("<usize>", "<u64>").replace("<usize,", "<u64,").replace(", usize>", ", u64>").replace(", usize,", ", u64,").replace("<isize>", "<i64>").replace("<isize,", "<i64,").replace(", isize>", ", i64>").replace(", isize,", ", i64,")
-                if is_clean_blood_trait_bound(qbound) && qbound.contains("<") && !qbound.contains("+") {
-                    ctx.fn_param_bounds.insert(gname.clone(), strip_generic_args(qbound.clone()))
-                }
-                let blist: Vec<str> = []
-                let bseen = Set.new<str>()
-                for bp in qbound.split("+") {
-                    let bbase = strip_generic_args(bp.trim())
+            let blist: Vec<str> = []
+            let bseen = Set.new<str>()
+            let cparts = split_top_level_plus(combined_raw)
+            for cpi in 0..cparts.len() {
+                let gb = first_clean_trait_bound(cparts[cpi])
+                if !gb.is_empty() && is_clean_blood_trait_bound(gb) {
+                    let no_self_b = replace_self_ty(gb, strip_self_crate_prefix(ctx, owner_ty))
+                    let flat_b = flatten_bound_paths(ctx, no_self_b)
+                    let qbound_raw = strip_self_crate_prefix(ctx, qualify_dep_ident(ctx, flat_b).replace(" <", "<"))
+                    let qbound = qbound_raw.replace("<usize>", "<u64>").replace("<usize,", "<u64,").replace(", usize>", ", u64>").replace(", usize,", ", u64,").replace("<isize>", "<i64>").replace("<isize,", "<i64,").replace(", isize>", ", i64>").replace(", isize,", ", i64,")
+                    if is_clean_blood_trait_bound(qbound) && qbound.contains("<") && !qbound.contains("+") && !ctx.fn_param_bounds.contains_str(gname) {
+                        ctx.fn_param_bounds.insert(gname.clone(), strip_generic_args(qbound.clone()))
+                    }
+                    let bbase = strip_generic_args(qbound.trim())
                     if !bbase.is_empty() && !bseen.contains(bbase) {
                         let _ = bseen.insert(bbase.clone())
                         blist.push(bbase.clone())
@@ -5555,9 +5787,9 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                         }
                     }
                 }
-                if !blist.is_empty() {
-                    ctx.fn_generic_bounds.insert(gname, blist)
-                }
+            }
+            if !blist.is_empty() {
+                ctx.fn_generic_bounds.insert(gname, blist)
             }
         }
     }
@@ -5663,17 +5895,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     } else {
         let hdr_gen_buf = std.bytes.Bytes.with_capacity(64)
         let saved_hdr_gen = std.mem.replace(mut ctx.out, hdr_gen_buf)
-        let where_bounds = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
-        for (wk, wv) in ctx.impl_where_bounds.entries() {
-            if !where_bounds.contains_str(wk) {
-                where_bounds.insert(wk.clone(), wv.clone())
-            } else if where_bounds.get_view(wk) is .Some(cur_w) {
-                let merged_w = clean_blood_where_bounds("${wv} + ${cur_w}")
-                if !merged_w.is_empty() {
-                    where_bounds.insert(wk.clone(), merged_w)
-                }
-            }
-        }
+        let where_bounds = merged_fn_where_bounds(ctx, ast, fn_d)
         emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, where_bounds)
         let hdr_generics = std.mem.replace(mut ctx.out, saved_hdr_gen).to_str() catch { std.Malformed => "" }
 
@@ -6076,7 +6298,7 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
         ctx.out.push_str("priv fn ")
         ctx.out.push_str(blood_name)
     }
-    let stub_where = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
+    let stub_where = merged_fn_where_bounds(ctx, ast, fn_d)
     emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, stub_where)
     ctx.out.push_byte('(')
     emit_param_list(mut ctx, ast, sema, fn_d.params, owner_ty)

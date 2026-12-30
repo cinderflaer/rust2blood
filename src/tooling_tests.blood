@@ -5863,3 +5863,48 @@ test "professor 43-6 workspace propagates cross-module wide_field metadata for u
         assert rep.check_ok
     }
 }
+
+test "issue 120 workspace skips non-rs files in src, path overrides, and cargo targets" {
+    assert ws_is_rs_file("lib.rs")
+    assert ws_is_rs_file("sub/foo.rs")
+    assert !ws_is_rs_file("notes.md")
+    assert !ws_is_rs_file("notes.rs.md")
+    assert !ws_is_rs_file(".rs")
+    assert !ws_is_rs_file("sub/.rs")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue_120_non_rs"
+        let in_dir = "${base}/crate"
+        let out_dir = "${base}/out"
+        let ok = try {
+            std.sys.Fs.make_dir_all("${in_dir}/src/bin")?
+            std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"demo120\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"bad_md\"\npath = \"src/notes.md\"\n")?
+            std.sys.write_text("${in_dir}/src/lib.rs", "#[doc = include_str!(\"notes.md\")]\npub fn ok() -> u8 { 1 }\n#[path = \"notes.md\"]\nmod notes;\n")?
+            std.sys.write_text("${in_dir}/src/notes.md", "")?
+            std.sys.write_text("${in_dir}/src/notes.rs.md", "# not rust\n")?
+            std.sys.write_text("${in_dir}/src/.rs", "")?
+            std.sys.write_text("${in_dir}/src/bin/readme.md", "# bin notes\n")?
+
+            let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+                namespace_name: "baport",
+                check: true,
+            })?
+            let notes_exists = std.sys.Fs.exists("${out_dir}/src/notes_md.blood")?
+            let dot_rs_exists = std.sys.Fs.exists("${out_dir}/src/_rs.blood")?
+            let rs_md_exists = std.sys.Fs.exists("${out_dir}/src/notes_rs_md.blood")?
+            let bin_md_exists = std.sys.Fs.exists("${out_dir}/src/bin_readme_md.blood")?
+            !notes_exists
+                && !dot_rs_exists
+                && !rs_md_exists
+                && !bin_md_exists
+                && rep.total_files == 1
+                && rep.files.len() == 1
+                && rep.files[0].rel_path == "lib.rs"
+                && rep.check_ok
+        } catch {
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert ok
+    }
+}
