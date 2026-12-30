@@ -2353,6 +2353,33 @@ pub fn strip_generic_args(s: str) -> str {
     }
 }
 
+pub fn is_interior_mut_ty(raw: str) -> bool {
+    let base = strip_generic_args(raw.trim())
+    while base.starts_with("&") {
+        let after: view str = base[1..base.len()]
+        base = after.trim()
+        if base.starts_with("'") {
+            let sp = base.find(" ") catch { NotFound => base.len() }
+            if sp < base.len() {
+                let a2: view str = base[sp..base.len()]
+                base = a2.trim()
+            }
+        }
+        if base.starts_with("mut ") {
+            let a2: view str = base[4..base.len()]
+            base = a2.trim()
+        }
+    }
+    let seg = last_path_segment(base.replace(".", "::"))
+    match seg {
+        "AtomicBool" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicIsize"
+        | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicUsize" | "AtomicPtr"
+        | "Atomic" | "Mutex" | "RwLock" | "Once" | "Cell" | "RefCell" | "UnsafeCell"
+        | "LazyLock" | "OnceLock" | "OnceCell" => true
+        _ => false
+    }
+}
+
 pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) {
     if c_id.to_u64() >= ast.consts.len() {
         return

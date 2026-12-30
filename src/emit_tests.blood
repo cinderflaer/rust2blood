@@ -7551,3 +7551,69 @@ test "emit regression #56 turbofish in struct lit and enum struct variant" {
         check_emitted_pkg("issue56_struct_lit_turbofish", src)?
     }
 }
+
+test "emit regression #57 local static hoisted const vs rejected interior mut" {
+    let src_imm = """
+    pub fn get_magic() -> u64 {
+        static MAGIC: u64 = 0xCAFE;
+        MAGIC
+    }
+    """
+    let out_imm = transpile_source(src_imm.clone(), TranspileOptions {})
+    assert out_imm.parse_errors.is_empty()
+    assert out_imm.blocked_count == 0
+    assert out_imm.code.contains("const get_magic_MAGIC: u64 = 0xCAFE")
+    assert out_imm.code.contains("get_magic_MAGIC")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue57_local_static_imm", src_imm)?
+    }
+
+    let src_mut = """
+    use std::sync::atomic::AtomicUsize;
+
+    pub fn next_id() -> usize {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn bump_mut() -> u32 {
+        static mut COUNT: u32 = 0;
+        unsafe {
+            COUNT += 1;
+            COUNT
+        }
+    }
+    """
+    let out_mut = transpile_source(src_mut.clone(), TranspileOptions {})
+    assert out_mut.parse_errors.is_empty()
+    assert out_mut.blocked_count >= 2
+    assert !out_mut.code.contains("let COUNTER")
+    assert !out_mut.code.contains("let COUNT")
+    assert out_mut.code.contains("unsupported local static")
+}
+
+test "emit regression #55 unknown stmt macro inside trait impl does not poison method" {
+    let src = """
+    pub trait Check {
+        fn run(&self, x: u32) -> u32;
+    }
+
+    pub struct Impl {}
+
+    impl Check for Impl {
+        fn run(&self, x: u32) -> u32 {
+            custom_verify_macro!(x > 0);
+            x + 1
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("assert(false)")
+    assert out.code.contains("omitted unknown stmt macro custom_verify_macro!")
+    assert out.code.contains("x + 1")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue55_unknown_stmt_macro", src)?
+    }
+}

@@ -1019,7 +1019,30 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
             }
             ctx.out.push_byte('\n')
         }
-        .Expr { expr, has_semi: _ } => {
+        .Expr { expr, has_semi } => {
+            if has_semi && expr != NO_ID && expr.to_u64() < ast.exprs.len() {
+                if ast.exprs[expr.to_u64()].kind is .MacroCall { name: m_sp, .. } {
+                    let saved_br = ctx.blocked_reason.clone()
+                    let mbuf = std.bytes.Bytes.with_capacity(64)
+                    let saved_out = std.mem.replace(mut ctx.out, mbuf)
+                    emit_expr(mut ctx, ast, sema, expr)
+                    let rendered = std.mem.replace(mut ctx.out, saved_out).to_str() catch { std.Malformed => "" }
+                    if saved_br.is_empty() && ctx.blocked_reason.starts_with("unsupported macro: ") {
+                        let mname = span_str(ast.src, m_sp)
+                        ctx.blocked_reason = saved_br
+                        ctx.diag("omitted unknown statement macro '${mname}!'")
+                        ctx.write_indent()
+                        ctx.out.push_str("// omitted unknown stmt macro ")
+                        ctx.out.push_str(mname)
+                        ctx.out.push_str("!\n")
+                        return
+                    }
+                    ctx.write_indent()
+                    ctx.out.push_str(rendered)
+                    ctx.out.push_byte('\n')
+                    return
+                }
+            }
             ctx.write_indent()
             emit_expr(mut ctx, ast, sema, expr)
             ctx.out.push_byte('\n')
@@ -1031,6 +1054,65 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     if cid.to_u64() < ast.consts.len() {
                         let cd = ast.consts[cid.to_u64()]
                         let raw_name = span_str(ast.src, cd.name)
+                        if cd.is_static {
+                            let raw_ty = if cd.ty != NO_ID && cd.ty.to_u64() < ast.tys.len() {
+                                span_str(ast.src, ast.tys[cd.ty.to_u64()].span)
+                            } else { "" }
+                            let mapped_ty = if cd.ty != NO_ID { map_rust_type(ast, sema, cd.ty) } else { "" }
+                            if cd.is_mut || is_interior_mut_ty(raw_ty) || is_interior_mut_ty(mapped_ty) {
+                                ctx.mark_unsupported("unsupported local static '${raw_name}': Blood v0.0.26 has no persistent global storage for mutable or interior-mutable values")
+                                ctx.diag("unsupported local static '${raw_name}': mutable or interior-mutable static has no persistent global storage in Blood v0.0.26")
+                                ctx.write_indent()
+                                ctx.out.push_str("// unsupported local static ")
+                                ctx.out.push_str(raw_name)
+                                ctx.out.push_str(" (no persistent global storage in Blood v0.0.26)\n")
+                                return
+                            }
+                            let base_h = if !ctx.current_fn_name.is_empty() {
+                                "${escape_blood_ident(ctx.current_fn_name)}_${escape_blood_ident(raw_name)}"
+                            } else {
+                                escape_blood_ident(raw_name)
+                            }
+                            let hname = base_h.clone()
+                            let hidx: u32 = 2
+                            while ctx.emitted_consts.contains(hname) || ctx.emitted_fns.contains(hname) || ctx.emitted_types.contains(hname) {
+                                hname = "${base_h}_${hidx}"
+                                hidx += 1
+                            }
+                            ctx.emitted_consts.insert(hname.clone())
+                            if !raw_name.is_empty() && raw_name != "_" {
+                                let _ = ctx.local_consts.insert(raw_name.clone())
+                                ctx.local_fn_renames.insert(raw_name.clone(), hname.clone())
+                            }
+                            let saved_out = std.mem.replace(mut ctx.out, std.bytes.Bytes.with_capacity(64))
+                            let saved_indent = ctx.indent
+                            ctx.indent = 0
+                            ctx.out.push_str("const ")
+                            ctx.out.push_str(hname)
+                            if cd.ty != NO_ID {
+                                ctx.out.push_str(": ")
+                                ctx.emit_type(ast, sema, cd.ty)
+                            }
+                            ctx.out.push_str(" = ")
+                            if cd.value != NO_ID {
+                                emit_expr(mut ctx, ast, sema, cd.value)
+                            } else {
+                                ctx.out.push_str(default_expr_for_blood_type(mapped_ty))
+                            }
+                            ctx.out.push_byte('\n')
+                            let hoisted = std.mem.replace(mut ctx.out, saved_out).to_str() catch { std.Malformed => "" }
+                            ctx.indent = saved_indent
+                            if !hoisted.is_empty() {
+                                ctx.hoisted_fns.push(hoisted)
+                            }
+                            ctx.write_indent()
+                            ctx.out.push_str("// local static ")
+                            ctx.out.push_str(raw_name)
+                            ctx.out.push_str(" hoisted to const ")
+                            ctx.out.push_str(hname)
+                            ctx.out.push_byte('\n')
+                            return
+                        }
                         if !raw_name.is_empty() && raw_name != "_" {
                             let _ = ctx.local_consts.insert(raw_name.clone())
                         }
@@ -8999,7 +9081,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
             let tidx = (turbofish.start + ti).to_u64()
             if tidx < ast.id_pool.len() {
                 let t_str = map_rust_type(ast, sema, ast.id_pool[tidx])
-                if t_str == "_" || t_str.is_empty() || t_str.contains("[_]") {
+                if t_str == "_" || t_str.is_empty() || has_standalone_underscore(t_str) {
                     has_wild = true
                     break
                 }
