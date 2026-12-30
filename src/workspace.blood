@@ -1114,17 +1114,39 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
                     || (!saw_brace && pdepth <= 0 && ws_code_has_char(inline_tail, ';'))
                     || (!is_block_item && !saw_where && !saw_brace && pdepth <= 0 && inline_tail.ends_with(","))
                 if !done_inline {
+                    let prev_end_cont = inline_tail.ends_with(".") || inline_tail.ends_with("+")
+                        || inline_tail.ends_with("-") || inline_tail.ends_with("*")
+                        || inline_tail.ends_with("/") || inline_tail.ends_with("&&")
+                        || inline_tail.ends_with("||") || inline_tail.ends_with("=")
+                        || inline_tail.ends_with(",") || inline_tail.ends_with("?")
                     while k < lines.len() {
                         let lk = lines[k]
+                        let tk = lk.trim()
+                        let d = ws_brace_delta(lk)
+                        if !saw_brace && pdepth <= 0 && !is_block_item && !saw_where && d < 0 && depth + d < 0 {
+                            if !tk.starts_with("}") {
+                                let unm = -(depth + d)
+                                for _ in 0..unm {
+                                    out.push_str("}\n")
+                                }
+                                k += 1
+                            }
+                            break
+                        }
+                        if !saw_brace && pdepth <= 0 && !is_block_item && !saw_where && depth == 0 && !prev_end_cont && tk.starts_with("#[cfg(") {
+                            break
+                        }
                         if ws_code_has_char(lk, '{') { saw_brace = true }
                         if ws_line_has_where_kw(lk) { saw_where = true }
-                        depth += ws_brace_delta(lk)
+                        depth += d
                         pdepth += ws_paren_delta(lk)
                         k += 1
                         if saw_brace && depth <= 0 { break }
-                        let tk = lines[k - 1].trim()
                         if !saw_brace && pdepth <= 0 && ws_code_has_char(lines[k - 1], ';') { break }
                         if !is_block_item && !saw_where && !saw_brace && pdepth <= 0 && tk.ends_with(",") { break }
+                        prev_end_cont = tk.ends_with(".") || tk.ends_with("+") || tk.ends_with("-")
+                            || tk.ends_with("*") || tk.ends_with("/") || tk.ends_with("&&")
+                            || tk.ends_with("||") || tk.ends_with("=") || tk.ends_with(",") || tk.ends_with("?")
                     }
                 }
                 i = k
@@ -1147,11 +1169,27 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
                 let depth: i64 = 0
                 let pdepth: i64 = 0
                 let saw_brace = false
+                let prev_end_cont = false
                 let k = j
                 while k < lines.len() {
                     let lk = lines[k]
+                    let tk = lk.trim()
                     let d = ws_brace_delta(lk)
                     let pd = ws_paren_delta(lk)
+                    // Do not swallow the enclosing block's closing `}` or a sibling `#[cfg(...)]` branch after a tail expression with no `;`.
+                    if k > j && !saw_brace && pdepth <= 0 && !is_block_item && !saw_where && d < 0 && depth + d < 0 {
+                        if !tk.starts_with("}") {
+                            let unm = -(depth + d)
+                            for _ in 0..unm {
+                                out.push_str("}\n")
+                            }
+                            k += 1
+                        }
+                        break
+                    }
+                    if k > j && !saw_brace && pdepth <= 0 && !is_block_item && !saw_where && depth == 0 && !prev_end_cont && tk.starts_with("#[cfg(") {
+                        break
+                    }
                     if ws_code_has_char(lk, '{') { saw_brace = true }
                     if ws_line_has_where_kw(lk) { saw_where = true }
                     depth += d
@@ -1167,9 +1205,11 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
                         }
                         break
                     }
-                    let tk = lines[k - 1].trim()
                     if !saw_brace && pdepth <= 0 && ws_code_has_char(lines[k - 1], ';') { break }
                     if !is_block_item && !saw_where && !saw_brace && pdepth <= 0 && tk.ends_with(",") { break }
+                    prev_end_cont = tk.ends_with(".") || tk.ends_with("+") || tk.ends_with("-")
+                        || tk.ends_with("*") || tk.ends_with("/") || tk.ends_with("&&")
+                        || tk.ends_with("||") || tk.ends_with("=") || tk.ends_with(",") || tk.ends_with("?")
                 }
                 i = k
                 continue
