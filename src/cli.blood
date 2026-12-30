@@ -292,7 +292,24 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             strict: cfg.strict,
         }
         let src_copy = src.clone()
-        let out = transpile_source(move src, t_opts)
+        let src_dir = std.path.parent(cfg.src) catch { NotFound { .. } => "." }
+        let file_disabled = Set.new<str>()
+        if cfg.no_tests {
+            let _ = file_disabled.insert("__r2b_no_tests__")
+        }
+        let enabled_feats = Set.new<str>()
+        if !cfg.features.is_empty() {
+            for fp in cfg.features.split(",") {
+                let ft = fp.trim()
+                if !ft.is_empty() {
+                    let _ = enabled_feats.insert(ft)
+                }
+            }
+        }
+        ws_collect_toggled_off_features(src, enabled_feats, mut file_disabled)
+        let src_pre = ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(src), file_disabled)
+        let src_exp = ws_expand_include_bytes(src_pre, cfg.src, src_dir)
+        let out = transpile_source(move src_exp, t_opts)
         if cfg.stdout_only || cfg.out_dir.len() == 0 {
             if cfg.json {
                 cli_write_out(format_translate_json(out, cfg.namespace_name)) catch {

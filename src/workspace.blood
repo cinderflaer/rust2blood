@@ -365,13 +365,66 @@ priv fn ws_cfg_has_env_pred(cfg_inner: str) -> bool {
         || cfg_inner.contains("doctest")
 }
 
+priv fn ws_cfg_close_pos(line: str) -> u64 {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i + 6 > n || !ws_bytes_eq_at(line, i, "#[cfg(") {
+        return 0
+    }
+    let d: i64 = 1
+    let j = i + 6
+    let in_str = false
+    while j < n && d > 0 {
+        let ch = line.byte(j)
+        if in_str {
+            if ch == '\\' && j + 1 < n { j += 2; continue }
+            if ch == '"' { in_str = false }
+            j += 1
+            continue
+        }
+        if ch == '"' { in_str = true }
+        else if ch == '(' { d += 1 }
+        else if ch == ')' { d -= 1 }
+        j += 1
+    }
+    if d != 0 { return 0 }
+    while j < n && (line.byte(j) == ' ' || line.byte(j) == '\t') { j += 1 }
+    if j >= n || line.byte(j) != ']' { return 0 }
+    j + 1
+}
+
 priv fn ws_extract_cfg_inner(line: str) -> str {
     let t = line.trim()
-    if !t.starts_with("#[cfg(") || !t.ends_with(")]") || t.len() < 8 {
+    if !t.starts_with("#[cfg(") {
         return ""
     }
-    let inner_v: view str = t[6..(t.len() - 2)]
+    let close_end = ws_cfg_close_pos(t)
+    if close_end < 8 {
+        return ""
+    }
+    let rbr = close_end - 1
+    let rp = rbr
+    while rp > 6 && (t.byte(rp - 1) == ' ' || t.byte(rp - 1) == '\t') { rp -= 1 }
+    if rp <= 6 || t.byte(rp - 1) != ')' {
+        return ""
+    }
+    let inner_v: view str = t[6..(rp - 1)]
     inner_v.trim()
+}
+
+priv fn ws_cfg_inline_tail(line: str) -> str {
+    let t = line.trim()
+    let close_end = ws_cfg_close_pos(t)
+    if close_end == 0 || close_end >= t.len() {
+        return ""
+    }
+    let tail_v: view str = t[close_end..t.len()]
+    let tail = tail_v.trim()
+    if tail.is_empty() || tail.starts_with("//") {
+        return ""
+    }
+    tail.clone()
 }
 
 priv fn ws_cfg_refs_any_feature(expr: str) -> bool {
@@ -869,24 +922,166 @@ priv fn ws_collect_cfg_feature_names(expr: str, mut pos_feats: Set<str>, mut neg
     }
 }
 
-priv fn ws_collect_toggled_off_features(src: str, defaults: Set<str>, mut disabled: Set<str>) {
+pub fn ws_collect_toggled_off_features(src: str, defaults: Set<str>, mut disabled: Set<str>) {
     if !src.contains("#[cfg(") || !src.contains("feature") {
         return
     }
     let pos_feats = Set.new<str>()
     let neg_feats = Set.new<str>()
     let lines = src.lines()
-    for i in 0..lines.len() {
-        let cfg_inner = ws_extract_cfg_inner(lines[i])
+    let i: u64 = 0
+    while i < lines.len() {
+        let (cfg_line, next_i) = ws_accumulate_cfg_line(lines, i)
+        let cfg_inner = ws_extract_cfg_inner(cfg_line)
         if !cfg_inner.is_empty() && cfg_inner.contains("feature") {
             ws_collect_cfg_feature_names(cfg_inner, mut pos_feats, mut neg_feats, false)
         }
+        i = next_i
     }
     for f in pos_feats.items_view() {
         if neg_feats.contains(f) && f != "default" && f != "std" && f != "alloc" && !defaults.contains(f) {
             let _ = disabled.insert(f.clone())
         }
     }
+}
+
+priv fn ws_code_has_char(line: str, target: u8) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    let in_str = false
+    let in_char = false
+    while i < n {
+        let ch = line.byte(i)
+        if in_str {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_char {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '\'' { in_char = false }
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' { break }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(line.byte(i) == '*' && line.byte(i + 1) == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        if ch == '"' { in_str = true; i += 1; continue }
+        if ch == '\'' {
+            if i + 2 < n && (line.byte(i + 2) == '\'' || (line.byte(i + 1) == '\\' && i + 3 < n && line.byte(i + 3) == '\'')) {
+                in_char = true
+            }
+            i += 1
+            continue
+        }
+        if ch == target { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn ws_line_has_where_kw(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    let in_str = false
+    let in_char = false
+    while i < n {
+        let ch = line.byte(i)
+        if in_str {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_char {
+            if ch == '\\' && i + 1 < n { i += 2; continue }
+            if ch == '\'' { in_char = false }
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' { break }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(line.byte(i) == '*' && line.byte(i + 1) == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        if ch == '"' { in_str = true; i += 1; continue }
+        if ch == '\'' {
+            if i + 2 < n && (line.byte(i + 2) == '\'' || (line.byte(i + 1) == '\\' && i + 3 < n && line.byte(i + 3) == '\'')) {
+                in_char = true
+            }
+            i += 1
+            continue
+        }
+        if ch == 'w' && i + 5 <= n && ws_bytes_eq_at(line, i, "where") {
+            let prev_ok = i == 0 || !ws_is_ident_char(line.byte(i - 1))
+            let next_ok = i + 5 == n || !ws_is_ident_char(line.byte(i + 5))
+            if prev_ok && next_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ws_is_block_item_head(head: str) -> bool {
+    let s = head.trim()
+    let n = s.len()
+    let i: u64 = 0
+    for _ in 0..8 {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        if i + 3 <= n && ws_bytes_eq_at(s, i, "pub") && (i + 3 == n || s.byte(i + 3) == ' ' || s.byte(i + 3) == '(') {
+            i += 3
+            if i < n && s.byte(i) == '(' {
+                let pd: i64 = 1
+                i += 1
+                while i < n && pd > 0 {
+                    if s.byte(i) == '(' { pd += 1 }
+                    else if s.byte(i) == ')' { pd -= 1 }
+                    i += 1
+                }
+            }
+            continue
+        }
+        if i + 6 < n && ws_bytes_eq_at(s, i, "unsafe") && s.byte(i + 6) == ' ' { i += 6; continue }
+        if i + 5 < n && ws_bytes_eq_at(s, i, "const") && s.byte(i + 5) == ' ' { i += 5; continue }
+        if i + 5 < n && ws_bytes_eq_at(s, i, "async") && s.byte(i + 5) == ' ' { i += 5; continue }
+        if i + 7 < n && ws_bytes_eq_at(s, i, "default") && s.byte(i + 7) == ' ' { i += 7; continue }
+        if i + 6 < n && ws_bytes_eq_at(s, i, "extern") && (s.byte(i + 6) == ' ' || s.byte(i + 6) == '"') {
+            i += 6
+            while i < n && s.byte(i) == ' ' { i += 1 }
+            if i < n && s.byte(i) == '"' {
+                i += 1
+                while i < n && s.byte(i) != '"' { i += 1 }
+                if i < n { i += 1 }
+            }
+            continue
+        }
+        break
+    }
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    if i >= n { return false }
+    let rem_v: view str = s[i..n]
+    let k = 0
+    while k < rem_v.len() && (ws_is_ident_char(rem_v.byte(k)) || rem_v.byte(k) == '!') {
+        k += 1
+    }
+    if k == 0 { return false }
+    let kw_v: view str = rem_v[0..k]
+    let kw = kw_v.to_owned()
+    if kw == "fn" || kw == "impl" || kw == "trait" || kw == "struct" || kw == "enum" || kw == "mod" || kw == "macro_rules!" {
+        if k >= rem_v.len() { return true }
+        let nxt = rem_v.byte(k)
+        return nxt == ' ' || nxt == '\t' || nxt == '<' || nxt == '(' || nxt == '{' || nxt == ';'
+    }
+    false
 }
 
 pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
@@ -907,6 +1102,34 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
             }
         }
         if drop_item {
+            let inline_tail = ws_cfg_inline_tail(cfg_line)
+            if !inline_tail.is_empty() {
+                let is_block_item = ws_is_block_item_head(inline_tail)
+                let saw_where = ws_line_has_where_kw(inline_tail)
+                let saw_brace = ws_code_has_char(inline_tail, '{')
+                let depth = ws_brace_delta(inline_tail)
+                let pdepth = ws_paren_delta(inline_tail)
+                let k = next_i
+                let done_inline = (saw_brace && depth <= 0)
+                    || (!saw_brace && pdepth <= 0 && ws_code_has_char(inline_tail, ';'))
+                    || (!is_block_item && !saw_where && !saw_brace && pdepth <= 0 && inline_tail.ends_with(","))
+                if !done_inline {
+                    while k < lines.len() {
+                        let lk = lines[k]
+                        if ws_code_has_char(lk, '{') { saw_brace = true }
+                        if ws_line_has_where_kw(lk) { saw_where = true }
+                        depth += ws_brace_delta(lk)
+                        pdepth += ws_paren_delta(lk)
+                        k += 1
+                        if saw_brace && depth <= 0 { break }
+                        let tk = lines[k - 1].trim()
+                        if !saw_brace && pdepth <= 0 && ws_code_has_char(lines[k - 1], ';') { break }
+                        if !is_block_item && !saw_where && !saw_brace && pdepth <= 0 && tk.ends_with(",") { break }
+                    }
+                }
+                i = k
+                continue
+            }
             let j = next_i
             while j < lines.len() {
                 let tj = lines[j].trim()
@@ -917,6 +1140,10 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
                 break
             }
             if j < lines.len() {
+                let head_j = lines[j].trim()
+                let is_block_item = ws_is_block_item_head(head_j)
+                let is_bind_stmt = head_j.starts_with("let ") || head_j.starts_with("const ") || head_j.starts_with("static ")
+                let saw_where = false
                 let depth: i64 = 0
                 let pdepth: i64 = 0
                 let saw_brace = false
@@ -925,13 +1152,24 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
                     let lk = lines[k]
                     let d = ws_brace_delta(lk)
                     let pd = ws_paren_delta(lk)
-                    if lk.contains("{") { saw_brace = true }
+                    if ws_code_has_char(lk, '{') { saw_brace = true }
+                    if ws_line_has_where_kw(lk) { saw_where = true }
                     depth += d
                     pdepth += pd
                     k += 1
-                    if saw_brace && depth <= 0 { break }
+                    if saw_brace && depth <= 0 {
+                        if is_bind_stmt && !ws_code_has_char(lines[k - 1], ';') {
+                            let peek = k
+                            while peek < lines.len() && lines[peek].trim().is_empty() { peek += 1 }
+                            if peek < lines.len() && lines[peek].trim() == ";" {
+                                k = peek + 1
+                            }
+                        }
+                        break
+                    }
                     let tk = lines[k - 1].trim()
-                    if !saw_brace && pdepth <= 0 && (lines[k - 1].contains(";") || tk.ends_with(",")) { break }
+                    if !saw_brace && pdepth <= 0 && ws_code_has_char(lines[k - 1], ';') { break }
+                    if !is_block_item && !saw_where && !saw_brace && pdepth <= 0 && tk.ends_with(",") { break }
                 }
                 i = k
                 continue
@@ -1419,6 +1657,314 @@ priv fn ws_collect_included_rel_paths(
     }
 }
 
+priv fn ws_parse_rs_str_lit_at(s: str, start: u64) -> (bool, str, u64) {
+    let n = s.len()
+    let i = start
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') { i += 1 }
+    if i >= n { return (false, "", i) }
+    if s.byte(i) == 'r' {
+        let hashes: u64 = 0
+        let j = i + 1
+        while j < n && s.byte(j) == '#' { hashes += 1; j += 1 }
+        if j >= n || s.byte(j) != '"' { return (false, "", start) }
+        j += 1
+        let out = std.bytes.Bytes.with_capacity(32)
+        while j < n {
+            let ch = s.byte(j)
+            if ch == '"' {
+                let ok = for h in 0..hashes {
+                    if j + 1 + h >= n || s.byte(j + 1 + h) != '#' { break false }
+                } else {
+                    true
+                }
+                if ok {
+                    return (true, ws_bytes_str(move out), j + 1 + hashes)
+                }
+            }
+            out.push_byte(ch)
+            j += 1
+        }
+        return (false, "", start)
+    }
+    if s.byte(i) != '"' { return (false, "", start) }
+    i += 1
+    let out = std.bytes.Bytes.with_capacity(32)
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let nx = s.byte(i + 1)
+            if nx == 'n' { out.push_byte('\n') }
+            else if nx == 'r' { out.push_byte('\r') }
+            else if nx == 't' { out.push_byte('\t') }
+            else { out.push_byte(nx) }
+            i += 2
+            continue
+        }
+        if ch == '"' {
+            return (true, ws_bytes_str(move out), i + 1)
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    (false, "", start)
+}
+
+priv fn ws_resolve_include_bytes_arg(arg_raw: str, file_dir: str, manifest_dir: str) -> str {
+    let a = arg_raw.trim()
+    if a.is_empty() { return "" }
+    let (ok_lit, lit_path, after_lit) = ws_parse_rs_str_lit_at(a, 0)
+    if ok_lit {
+        let rem_v: view str = a[after_lit..a.len()]
+        let rem = rem_v.trim()
+        if rem.is_empty() || rem == "," {
+            return std.path.normalize(std.path.join(file_dir, lit_path))
+        }
+        return ""
+    }
+    // Support `concat!(env!("CARGO_MANIFEST_DIR"), "/rel/path", ...)` and `concat!("a", "b")`.
+    let cpos: u64 = 0
+    if a.starts_with("::core::concat!") { cpos = 15 }
+    else if a.starts_with("::std::concat!") { cpos = 14 }
+    else if a.starts_with("core::concat!") { cpos = 13 }
+    else if a.starts_with("std::concat!") { cpos = 12 }
+    else if a.starts_with("concat!") { cpos = 7 }
+    if cpos == 0 { return "" }
+    let n = a.len()
+    let i = cpos
+    while i < n && (a.byte(i) == ' ' || a.byte(i) == '\t' || a.byte(i) == '\n' || a.byte(i) == '\r') { i += 1 }
+    if i >= n || (a.byte(i) != '(' && a.byte(i) != '[' && a.byte(i) != '{') { return "" }
+    let open = a.byte(i)
+    let close: u8 = if open == '(' { ')' } else if open == '[' { ']' } else { '}' }
+    let end_p = n
+    let d: i64 = 1
+    let j = i + 1
+    let in_s = false
+    while j < n && d > 0 {
+        let ch = a.byte(j)
+        if in_s {
+            if ch == '\\' && j + 1 < n { j += 2; continue }
+            if ch == '"' { in_s = false }
+            j += 1
+            continue
+        }
+        if ch == '"' { in_s = true }
+        else if ch == open { d += 1 }
+        else if ch == close {
+            d -= 1
+            if d == 0 { end_p = j; break }
+        }
+        j += 1
+    }
+    if end_p >= n { return "" }
+    let inner_v: view str = a[(i + 1)..end_p]
+    let inner = inner_v.to_owned()
+    let parts_out = std.bytes.Bytes.with_capacity(64)
+    let used_manifest = false
+    let p: u64 = 0
+    let in_len = inner.len()
+    while p < in_len {
+        while p < in_len && (inner.byte(p) == ' ' || inner.byte(p) == '\t' || inner.byte(p) == '\n' || inner.byte(p) == '\r' || inner.byte(p) == ',') { p += 1 }
+        if p >= in_len { break }
+        let (ok_p, seg, np) = ws_parse_rs_str_lit_at(inner, p)
+        if ok_p {
+            parts_out.push_str(seg)
+            p = np
+            continue
+        }
+        let rem_v: view str = inner[p..in_len]
+        let ep: u64 = 0
+        if rem_v.starts_with("::core::env!") { ep = 12 }
+        else if rem_v.starts_with("::std::env!") { ep = 11 }
+        else if rem_v.starts_with("core::env!") { ep = 10 }
+        else if rem_v.starts_with("std::env!") { ep = 9 }
+        else if rem_v.starts_with("env!") { ep = 4 }
+        if ep > 0 {
+            let k = p + ep
+            while k < in_len && (inner.byte(k) == ' ' || inner.byte(k) == '\t') { k += 1 }
+            if k < in_len && inner.byte(k) == '(' {
+                let (ok_ev, ev_name, after_ev) = ws_parse_rs_str_lit_at(inner, k + 1)
+                if ok_ev && ev_name == "CARGO_MANIFEST_DIR" {
+                    let q = after_ev
+                    while q < in_len && (inner.byte(q) == ' ' || inner.byte(q) == '\t' || inner.byte(q) == ',') { q += 1 }
+                    if q < in_len && inner.byte(q) == ')' {
+                        let base_m = if !manifest_dir.is_empty() { manifest_dir } else { file_dir }
+                        parts_out.push_str(base_m)
+                        used_manifest = true
+                        p = q + 1
+                        continue
+                    }
+                }
+            }
+        }
+        return ""
+    }
+    let joined = ws_bytes_str(move parts_out)
+    if joined.is_empty() { return "" }
+    if used_manifest || joined.starts_with("/") {
+        return std.path.normalize(joined)
+    }
+    std.path.normalize(std.path.join(file_dir, joined))
+}
+
+priv fn ws_format_byte_slice_lit(raw: Vec<u8>) -> str {
+    if raw.is_empty() {
+        return "&[]"
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 8 + 4)
+    out.push_str("&[")
+    for i in 0..raw.len() {
+        if i > 0 { out.push_str(", ") }
+        let b = raw[i].to_u64()
+        out.push_str("0x")
+        out.push_byte(hex.byte((b >> 4) & 15))
+        out.push_byte(hex.byte(b & 15))
+        out.push_str("u8")
+    }
+    out.push_byte(']')
+    ws_bytes_str(move out)
+}
+
+pub fn ws_expand_include_bytes(src: str, file_abs: str, manifest_dir: str) -> str needs { std.sys.Fs } {
+    if !src.contains("include_bytes!") {
+        return src.clone()
+    }
+    let file_dir = std.path.parent(file_abs) catch { NotFound { .. } => "." }
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let i: u64 = 0
+    let changed = false
+    let in_str = false
+    let in_char = false
+    let in_line = false
+    let in_block = false
+    while i < n {
+        let ch = src.byte(i)
+        if in_line {
+            out.push_byte(ch)
+            if ch == '\n' { in_line = false }
+            i += 1
+            continue
+        }
+        if in_block {
+            out.push_byte(ch)
+            if ch == '*' && i + 1 < n && src.byte(i + 1) == '/' {
+                out.push_byte('/')
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(src.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_char {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(src.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == '\'' { in_char = false }
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            in_line = true
+            out.push_str("//")
+            i += 2
+            continue
+        }
+        if ch == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            in_block = true
+            out.push_str("/*")
+            i += 2
+            continue
+        }
+        if ch == '"' {
+            in_str = true
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == '\'' {
+            if i + 2 < n && (src.byte(i + 2) == '\'' || (src.byte(i + 1) == '\\' && i + 3 < n && src.byte(i + 3) == '\'')) {
+                in_char = true
+            }
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        let mlen: u64 = 0
+        let prev_ok = i == 0 || (!ws_is_ident_char(src.byte(i - 1)) && src.byte(i - 1) != ':')
+        if prev_ok {
+            if i + 22 <= n && ws_bytes_eq_at(src, i, "::core::include_bytes!") { mlen = 22 }
+            else if i + 21 <= n && ws_bytes_eq_at(src, i, "::std::include_bytes!") { mlen = 21 }
+            else if i + 20 <= n && ws_bytes_eq_at(src, i, "core::include_bytes!") { mlen = 20 }
+            else if i + 19 <= n && ws_bytes_eq_at(src, i, "std::include_bytes!") { mlen = 19 }
+            else if i + 14 <= n && ws_bytes_eq_at(src, i, "include_bytes!") { mlen = 14 }
+        }
+        if mlen > 0 {
+            let j = i + mlen
+            while j < n && (src.byte(j) == ' ' || src.byte(j) == '\t' || src.byte(j) == '\n' || src.byte(j) == '\r') { j += 1 }
+            if j < n && (src.byte(j) == '(' || src.byte(j) == '[' || src.byte(j) == '{') {
+                let open = src.byte(j)
+                let close: u8 = if open == '(' { ')' } else if open == '[' { ']' } else { '}' }
+                let d: i64 = 1
+                let k = j + 1
+                let arg_str = false
+                while k < n && d > 0 {
+                    let c2 = src.byte(k)
+                    if arg_str {
+                        if c2 == '\\' && k + 1 < n { k += 2; continue }
+                        if c2 == '"' { arg_str = false }
+                        k += 1
+                        continue
+                    }
+                    if c2 == '"' { arg_str = true }
+                    else if c2 == open { d += 1 }
+                    else if c2 == close { d -= 1 }
+                    k += 1
+                }
+                if d == 0 {
+                    let arg_v: view str = src[(j + 1)..(k - 1)]
+                    let resolved = ws_resolve_include_bytes_arg(arg_v.to_owned(), file_dir, manifest_dir)
+                    if !resolved.is_empty() {
+                        let exists = std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
+                        if exists {
+                            let read_ok = true
+                            let raw_bytes = std.sys.Fs.read(resolved) catch { std.sys.IoError { .. } => { read_ok = false; [] } }
+                            if read_ok && raw_bytes.len() <= 16777216 {
+                                out.push_str(ws_format_byte_slice_lit(raw_bytes))
+                                i = k
+                                changed = true
+                                continue
+                            }
+                        }
+                    }
+                    let orig_v: view str = src[i..k]
+                    out.push_str(orig_v)
+                    i = k
+                    continue
+                }
+            }
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    if changed { ws_bytes_str(move out) } else { src.clone() }
+}
+
 pub fn ws_expand_includes_ex(
     src: str,
     file_abs: str,
@@ -1464,10 +2010,11 @@ pub fn ws_expand_includes_ex(
                     )
                     let _ = visiting.insert(inc_abs.clone())
                     let inc_exp = ws_expand_includes_ex(inc_clean, inc_abs, disabled, is_no_std, missing_dev_deps, mut visiting, depth + 1)?
+                    let inc_exp_b = ws_expand_include_bytes(inc_exp, inc_abs, "")
                     let _ = visiting.remove(inc_abs)
-                    if !inc_exp.is_empty() {
-                        out.push_str(inc_exp)
-                        if !inc_exp.ends_with("\n") {
+                    if !inc_exp_b.is_empty() {
+                        out.push_str(inc_exp_b)
+                        if !inc_exp_b.ends_with("\n") {
                             out.push_byte('\n')
                         }
                     }
@@ -1902,6 +2449,12 @@ priv fn ws_brace_delta(line: str) -> i64 {
             continue
         }
         if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' { break }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(line.byte(i) == '*' && line.byte(i + 1) == '/') { i += 1 }
+            i += 2
+            continue
+        }
         if ch == '"' { in_str = true }
         else if ch == '\'' {
             if i + 2 < n && (line.byte(i + 2) == '\'' || (line.byte(i + 1) == '\\' && i + 3 < n && line.byte(i + 3) == '\'')) {
@@ -1935,6 +2488,12 @@ priv fn ws_paren_delta(line: str) -> i64 {
             continue
         }
         if ch == '/' && i + 1 < n && line.byte(i + 1) == '/' { break }
+        if ch == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(line.byte(i) == '*' && line.byte(i + 1) == '/') { i += 1 }
+            i += 2
+            continue
+        }
         if ch == '"' { in_str = true }
         else if ch == '\'' {
             if i + 2 < n && (line.byte(i + 2) == '\'' || (line.byte(i + 1) == '\\' && i + 3 < n && line.byte(i + 3) == '\'')) {
@@ -2050,6 +2609,312 @@ priv fn ws_propagate_noncopy_structs(mut seen: Set<str>, mut out: Vec<str>) {
                     out.push("${nkey}=1")
                 }
                 changed = true
+            }
+        }
+    }
+}
+
+priv fn ws_is_const_arg_str(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    if t == "true" || t == "false" || t == "_" { return true }
+    let i: u64 = 0
+    if t.byte(0) == '-' {
+        if t.len() == 1 { return false }
+        i = 1
+    }
+    let saw_digit = false
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+            i += 1
+        } else if b == '_' && saw_digit {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if !saw_digit { return false }
+    if i >= t.len() { return true }
+    let suf_v: view str = t[i..t.len()]
+    let suf = suf_v.to_owned()
+    suf == "usize" || suf == "isize" || suf == "u8" || suf == "u16" || suf == "u32" || suf == "u64"
+        || suf == "u128" || suf == "i8" || suf == "i16" || suf == "i32" || suf == "i64" || suf == "i128"
+}
+
+priv fn ws_is_prim_ty_name(s: str) -> bool {
+    s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "u128" || s == "usize"
+        || s == "i8" || s == "i16" || s == "i32" || s == "i64" || s == "i128" || s == "isize"
+        || s == "f32" || s == "f64" || s == "bool" || s == "char" || s == "str"
+}
+
+priv fn ws_rewrite_cg_type_args(code: str, cg_structs: Set<str>) -> str {
+    if cg_structs.is_empty() || !code.contains("<") {
+        return code.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    let n = code.len()
+    let i: u64 = 0
+    let changed = false
+    let in_str = false
+    let in_char = false
+    let in_line = false
+    let in_block = false
+    while i < n {
+        let ch = code.byte(i)
+        if in_line {
+            out.push_byte(ch)
+            if ch == '\n' { in_line = false }
+            i += 1
+            continue
+        }
+        if in_block {
+            out.push_byte(ch)
+            if ch == '*' && i + 1 < n && code.byte(i + 1) == '/' {
+                out.push_byte('/')
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(code.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_char {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(code.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == '\'' { in_char = false }
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && code.byte(i + 1) == '/' {
+            in_line = true
+            out.push_str("//")
+            i += 2
+            continue
+        }
+        if ch == '/' && i + 1 < n && code.byte(i + 1) == '*' {
+            in_block = true
+            out.push_str("/*")
+            i += 2
+            continue
+        }
+        if ch == '"' { in_str = true; out.push_byte(ch); i += 1; continue }
+        if ch == '\'' {
+            if i + 2 < n && (code.byte(i + 2) == '\'' || (code.byte(i + 1) == '\\' && i + 3 < n && code.byte(i + 3) == '\'')) {
+                in_char = true
+            }
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+            let j = i + 1
+            while j < n && ws_is_ident_char(code.byte(j)) { j += 1 }
+            let tok_v: view str = code[i..j]
+            let tok = tok_v.to_owned()
+            if j < n && code.byte(j) == '<' && cg_structs.contains(tok) {
+                let d: i64 = 1
+                let k = j + 1
+                let br: i64 = 0
+                while k < n && d > 0 {
+                    let c2 = code.byte(k)
+                    if c2 == '[' { br += 1 }
+                    else if c2 == ']' && br > 0 { br -= 1 }
+                    else if c2 == '<' && br == 0 { d += 1 }
+                    else if c2 == '>' && br == 0 { d -= 1 }
+                    else if c2 == '\n' { break }
+                    k += 1
+                }
+                if d == 0 {
+                    let inner_v: view str = code[(j + 1)..(k - 1)]
+                    let inner = inner_v.to_owned()
+                    let parts = split_top_level_commas(inner)
+                    let kept: Vec<str> = []
+                    let dropped = false
+                    for pi in 0..parts.len() {
+                        let pt = parts[pi].trim()
+                        if ws_is_const_arg_str(pt) {
+                            dropped = true
+                        } else if !pt.is_empty() {
+                            kept.push(ws_rewrite_cg_type_args(pt, cg_structs))
+                        }
+                    }
+                    if dropped {
+                        out.push_str(tok)
+                        if !kept.is_empty() {
+                            out.push_byte('<')
+                            for ki in 0..kept.len() {
+                                if ki > 0 { out.push_str(", ") }
+                                out.push_str(kept[ki])
+                            }
+                            out.push_byte('>')
+                        }
+                        i = k
+                        changed = true
+                        continue
+                    }
+                }
+            }
+            out.push_str(tok)
+            i = j
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    if changed { ws_bytes_str(move out) } else { code.clone() }
+}
+
+priv fn ws_rewrite_qualified_type_aliases(code: str, qual_aliases: Map<str, str>, mod_names: Set<str>) -> str {
+    if (qual_aliases.is_empty() && mod_names.is_empty()) || !code.contains(".") {
+        return code.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    let n = code.len()
+    let i: u64 = 0
+    let changed = false
+    let in_str = false
+    let in_char = false
+    let in_line = false
+    let in_block = false
+    while i < n {
+        let ch = code.byte(i)
+        if in_line {
+            out.push_byte(ch)
+            if ch == '\n' { in_line = false }
+            i += 1
+            continue
+        }
+        if in_block {
+            out.push_byte(ch)
+            if ch == '*' && i + 1 < n && code.byte(i + 1) == '/' {
+                out.push_byte('/')
+                in_block = false
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(code.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if in_char {
+            out.push_byte(ch)
+            if ch == '\\' && i + 1 < n {
+                out.push_byte(code.byte(i + 1))
+                i += 2
+                continue
+            }
+            if ch == '\'' { in_char = false }
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n && code.byte(i + 1) == '/' {
+            in_line = true
+            out.push_str("//")
+            i += 2
+            continue
+        }
+        if ch == '/' && i + 1 < n && code.byte(i + 1) == '*' {
+            in_block = true
+            out.push_str("/*")
+            i += 2
+            continue
+        }
+        if ch == '"' { in_str = true; out.push_byte(ch); i += 1; continue }
+        if ch == '\'' {
+            if i + 2 < n && (code.byte(i + 2) == '\'' || (code.byte(i + 1) == '\\' && i + 3 < n && code.byte(i + 3) == '\'')) {
+                in_char = true
+            }
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+            let prev_ok = i == 0 || (!ws_is_ident_char(code.byte(i - 1)) && code.byte(i - 1) != '.')
+            let j = i + 1
+            while j < n && ws_is_ident_char(code.byte(j)) { j += 1 }
+            if prev_ok && j + 1 < n && code.byte(j) == '.' && ws_is_ident_char(code.byte(j + 1)) {
+                let k = j + 1
+                while k < n && ws_is_ident_char(code.byte(k)) { k += 1 }
+                let mod_v: view str = code[i..j]
+                let sym_v: view str = code[(j + 1)..k]
+                let mod_s = mod_v.to_owned()
+                let sym_s = sym_v.to_owned()
+                let next_ok = k >= n || (code.byte(k) != '.' && code.byte(k) != '(')
+                if next_ok {
+                    if qual_aliases.get_view("${mod_s}.${sym_s}") is .Some(repl_v) {
+                        out.push_str(repl_v)
+                        i = k
+                        changed = true
+                        continue
+                    }
+                    if mod_names.contains(mod_s) && ws_is_prim_ty_name(sym_s) {
+                        out.push_str(sym_s)
+                        i = k
+                        changed = true
+                        continue
+                    }
+                }
+            }
+            let tok_v: view str = code[i..j]
+            out.push_str(tok_v)
+            i = j
+            continue
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    if changed { ws_bytes_str(move out) } else { code.clone() }
+}
+
+priv fn ws_collect_cg_structs(ast: Ast, mut seen: Set<str>, mut out: Vec<str>) {
+    for si in 0..ast.structs.len() {
+        let sd = ast.structs[si]
+        let sbname = escape_blood_ident(span_str(ast.src, sd.name))
+        if sbname.is_empty() {
+            continue
+        }
+        for gi in 0..sd.generics.len {
+            let gidx = (sd.generics.start + gi).to_u64()
+            if gidx < ast.id_pool.len() {
+                let gid = ast.id_pool[gidx]
+                if gid.to_u64() < ast.generic_params.len() && ast.generic_params[gid.to_u64()].is_const {
+                    let cgn = escape_blood_ident(span_str(ast.src, ast.generic_params[gid.to_u64()].name))
+                    if !cgn.is_empty() {
+                        let ckey = "@cg:${sbname}"
+                        if !seen.contains(ckey) {
+                            let _ = seen.insert(ckey.clone())
+                            out.push("${ckey}=${cgn}")
+                        }
+                        break
+                    }
+                }
             }
         }
     }
@@ -3069,6 +3934,7 @@ priv fn dedup_workspace_code(
     let out_lines: Vec<str> = []
     let in_trait = false
     let trait_depth: i64 = 0
+    let brace_depth: i64 = 0
     let trait_methods = Set.new<str>()
     let skip_dup_method = false
     let skip_method_depth: i64 = 0
@@ -3076,7 +3942,9 @@ priv fn dedup_workspace_code(
         let trim = line.trim()
         // Inside a `trait { ... }` block, drop duplicate `#[cfg(...)]`-gated method declarations.
         if skip_dup_method {
-            skip_method_depth += ws_brace_delta(line)
+            let sd = ws_brace_delta(line)
+            skip_method_depth += sd
+            brace_depth += sd
             if skip_method_depth <= trait_depth {
                 skip_dup_method = false
             }
@@ -3093,6 +3961,7 @@ priv fn dedup_workspace_code(
                         skip_dup_method = true
                         skip_method_depth = trait_depth + delta
                     }
+                    brace_depth += delta
                     continue
                 }
                 if !mname.is_empty() {
@@ -3100,6 +3969,7 @@ priv fn dedup_workspace_code(
                 }
             }
             trait_depth += delta
+            brace_depth += delta
             if trait_depth <= 0 {
                 in_trait = false
                 trait_depth = 0
@@ -3108,6 +3978,7 @@ priv fn dedup_workspace_code(
             out_lines.push(line.clone())
             continue
         }
+        let line_bd = ws_brace_delta(line)
         // Check top-level `test "..."` declarations for cross-file collisions.
         if trim.starts_with("test \"") && trim.len() > 6 {
             let rest_t: view str = trim[6..trim.len()]
@@ -3162,8 +4033,12 @@ priv fn dedup_workspace_code(
             let tstr = extract_decl_name(after)
             if !tstr.is_empty() && seen_types.contains(tstr) {
                 let renamed = "${strip_r_hash(tstr)}_${unit}"
-                let idx = line.find(tstr) catch { NotFound => line.len() }
-                if idx < line.len() {
+                let pfx_pos = line.find(ty_prefix) catch { NotFound => 0 }
+                let search_from = pfx_pos + ty_prefix.len()
+                let tail_s: view str = if search_from <= line.len() { line[search_from..line.len()] } else { "" }
+                let rel_idx = tail_s.find(tstr) catch { NotFound => tail_s.len() }
+                if rel_idx < tail_s.len() {
+                    let idx = search_from + rel_idx
                     let pre: view str = line[0..idx]
                     let post: view str = line[(idx + tstr.len())..line.len()]
                     out_lines.push("${pre}${renamed}${post}")
@@ -3192,8 +4067,12 @@ priv fn dedup_workspace_code(
             let cstr = extract_decl_name(after)
             if !cstr.is_empty() && seen_consts.contains(cstr) {
                 let renamed = "${strip_r_hash(cstr)}_${unit}"
-                let idx = line.find(cstr) catch { NotFound => line.len() }
-                if idx < line.len() {
+                let pfx_pos = line.find(c_prefix) catch { NotFound => 0 }
+                let search_from = pfx_pos + c_prefix.len()
+                let tail_s: view str = if search_from <= line.len() { line[search_from..line.len()] } else { "" }
+                let rel_idx = tail_s.find(cstr) catch { NotFound => tail_s.len() }
+                if rel_idx < tail_s.len() {
+                    let idx = search_from + rel_idx
                     let pre: view str = line[0..idx]
                     let post: view str = line[(idx + cstr.len())..line.len()]
                     out_lines.push("${pre}${renamed}${post}")
@@ -3208,15 +4087,20 @@ priv fn dedup_workspace_code(
             out_lines.push(line.clone())
             continue
         }
-        // Check top-level fn and Owner.method declarations
+        // Check top-level fn, hoisted bare column-0 fn, and Owner.method declarations
         let fn_prefix = if trim.starts_with("pub fn ") {
             "pub fn "
         } else if trim.starts_with("priv fn ") {
             "priv fn "
+        } else if brace_depth == 0 && line.starts_with("fn ") {
+            "fn "
         } else {
             ""
         }
-        if !fn_prefix.is_empty() {
+        let prev_bd = brace_depth
+        brace_depth += line_bd
+        if brace_depth < 0 { brace_depth = 0 }
+        if !fn_prefix.is_empty() && prev_bd == 0 {
             let after: view str = trim[fn_prefix.len()..trim.len()]
             let fstr = extract_decl_name(after)
             let effective = fstr.clone()
@@ -3227,8 +4111,12 @@ priv fn dedup_workspace_code(
                 let method_v: view str = fstr[dot_pos..fstr.len()]
                 if renamed_types.get_view(owner_v.to_owned()) is .Some(new_owner) {
                     let new_eff = "${new_owner}${method_v}"
-                    let idx = updated_line.find(fstr) catch { NotFound => updated_line.len() }
-                    if idx < updated_line.len() {
+                    let pfx_pos = updated_line.find(fn_prefix) catch { NotFound => 0 }
+                    let search_from = pfx_pos + fn_prefix.len()
+                    let tail_s: view str = if search_from <= updated_line.len() { updated_line[search_from..updated_line.len()] } else { "" }
+                    let rel_idx = tail_s.find(fstr) catch { NotFound => tail_s.len() }
+                    if rel_idx < tail_s.len() {
+                        let idx = search_from + rel_idx
                         let pre: view str = updated_line[0..idx]
                         let post: view str = updated_line[(idx + fstr.len())..updated_line.len()]
                         updated_line = "${pre}${new_eff}${post}"
@@ -3238,13 +4126,23 @@ priv fn dedup_workspace_code(
             }
             if !effective.is_empty() && seen_fns.contains(effective) {
                 let clean_fn = strip_r_hash(effective)
-                let renamed = if clean_fn.contains(".") {
+                let base_ren = if clean_fn.contains(".") {
                     clean_fn.replace(".", "_${unit}_")
                 } else {
                     "${unit}_${clean_fn}"
                 }
-                let idx = updated_line.find(effective) catch { NotFound => updated_line.len() }
-                if idx < updated_line.len() {
+                let renamed = base_ren.clone()
+                let suff: u32 = 2
+                while seen_fns.contains(renamed) {
+                    renamed = "${base_ren}_${suff}"
+                    suff += 1
+                }
+                let pfx_pos = updated_line.find(fn_prefix) catch { NotFound => 0 }
+                let search_from = pfx_pos + fn_prefix.len()
+                let tail_s: view str = if search_from <= updated_line.len() { updated_line[search_from..updated_line.len()] } else { "" }
+                let rel_idx = tail_s.find(effective) catch { NotFound => tail_s.len() }
+                if rel_idx < tail_s.len() {
+                    let idx = search_from + rel_idx
                     let pre: view str = updated_line[0..idx]
                     let post: view str = updated_line[(idx + effective.len())..updated_line.len()]
                     out_lines.push("${pre}${renamed}${post}")
@@ -3269,6 +4167,7 @@ priv fn dedup_workspace_code(
         let ln = out_lines[i]
         let lt = ln.trim()
         let is_decl = lt.starts_with("pub fn ") || lt.starts_with("priv fn ")
+            || ln.starts_with("fn ")
             || lt.starts_with("pub const ") || lt.starts_with("priv const ")
             || lt.starts_with("pub struct ") || lt.starts_with("priv struct ")
             || lt.starts_with("pub enum ") || lt.starts_with("priv enum ")
@@ -5220,12 +6119,14 @@ priv fn run_single_crate_into(
         let src0 = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), file_disabled), is_no_std_crate), missing_dev_deps)
         let inc_visit = Set.new<str>()
         let _ = inc_visit.insert(ws_normalize_rel_path(abs))
-        let src = ws_expand_includes_ex(src0, abs, file_disabled, is_no_std_crate, missing_dev_deps, mut inc_visit, 0)?
+        let src1 = ws_expand_includes_ex(src0, abs, file_disabled, is_no_std_crate, missing_dev_deps, mut inc_visit, 0)?
+        let src = ws_expand_include_bytes(src1, abs, cargo_dir)
         let kept_src = src.clone()
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
         ws_collect_fn_ret_types(sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
         ws_collect_type_aliases(ast, sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
+        ws_collect_cg_structs(ast, mut sc_fn_ret_seen, mut sc_fn_ret_types)
         let sl: u64 = 0
         for ci in 0..rel.len() {
             if rel.byte(ci) == '/' { sl = ci + 1 }
@@ -5500,6 +6401,45 @@ priv fn run_single_crate_into(
     let tuple_structs = Map.new<str, u64>()
     let u8_table_consts = Set.new<str>()
     let fn_mut_params = Map.new<str, Vec<u64>>()
+    let sc_cg_structs = Set.new<str>()
+    let sc_qual_aliases = Map.new<str, str>()
+    for fri in 0..crate_t_opts.fn_ret_types.len() {
+        let entry = crate_t_opts.fn_ret_types[fri]
+        let eq_p = entry.find("=") catch { NotFound => entry.len() }
+        if eq_p > 4 && entry.starts_with("@cg:") {
+            let sname_v: view str = entry[4..eq_p]
+            let _ = sc_cg_structs.insert(sname_v.to_owned())
+        }
+    }
+    for ki in 0..kept_units.len() {
+        let ku = kept_units[ki]
+        let ast_a = parsed_asts[ki]
+        let sema_a = parsed_semas[ki]
+        for (tk, ty_id) in sema_a.type_aliases.entries() {
+            if tk.is_empty() || ty_id == NO_ID { continue }
+            let bty = map_rust_type(ast_a, sema_a, ty_id).trim()
+            if !bty.is_empty() {
+                sc_qual_aliases.insert("${ku}.${tk}", bty.clone())
+                if ku.contains("_") {
+                    let leaf_i: u64 = 0
+                    for ci in 0..ku.len() {
+                        if ku.byte(ci) == '_' { leaf_i = ci + 1 }
+                    }
+                    if leaf_i < ku.len() {
+                        let leaf_v: view str = ku[leaf_i..ku.len()]
+                        let leaf_s = leaf_v.to_owned()
+                        if !sc_qual_aliases.contains("${leaf_s}.${tk}") {
+                            sc_qual_aliases.insert("${leaf_s}.${tk}", bty.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sc_mod_set = Set.new<str>()
+    for lmi in 0..crate_t_opts.local_mods.len() {
+        let _ = sc_mod_set.insert(crate_t_opts.local_mods[lmi].clone())
+    }
     for i in 0..kept_rels.len() {
         let rel = kept_rels[i]
         let unit = kept_units[i]
@@ -5546,7 +6486,7 @@ priv fn run_single_crate_into(
         })
     }
     for pi in 0..pending_paths.len() {
-        let resolved_code = ws_rewrite_fn_mut_call_args(ws_rewrite_u8_table_shifts(ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs), u8_table_consts), fn_mut_params)
+        let resolved_code = ws_rewrite_qualified_type_aliases(ws_rewrite_cg_type_args(ws_rewrite_fn_mut_call_args(ws_rewrite_u8_table_shifts(ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs), u8_table_consts), fn_mut_params), sc_cg_structs), sc_qual_aliases, sc_mod_set)
         std.sys.write_text(pending_paths[pi], resolved_code)?
     }
     (kept_rels.len(), total_translated, total_blocked)
@@ -5760,7 +6700,8 @@ pub fn run_workspace(
                 let fsrc0 = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), mf_disabled), m_no_std), m_missing_devs)
                 let inc_visit = Set.new<str>()
                 let _ = inc_visit.insert(ws_normalize_rel_path(fabs))
-                let fsrc = ws_expand_includes_ex(fsrc0, fabs, mf_disabled, m_no_std, m_missing_devs, mut inc_visit, 0)?
+                let fsrc1 = ws_expand_includes_ex(fsrc0, fabs, mf_disabled, m_no_std, m_missing_devs, mut inc_visit, 0)?
+                let fsrc = ws_expand_include_bytes(fsrc1, fabs, mabs)
                 total_src_bytes += fsrc.len()
                 let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
                 let unit = ws_sanitize_unit_name(raw_unit)
@@ -6703,6 +7644,7 @@ pub fn run_workspace(
             for fi in 0..parsed_by_idx[i].files.len() {
                 ws_collect_fn_ret_types(parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
                 ws_collect_type_aliases(parsed_by_idx[i].files[fi].ast, parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
+                ws_collect_cg_structs(parsed_by_idx[i].files[fi].ast, mut r_seen, mut r_list)
             }
             crate_fn_rets.insert(mpkg, r_list)
         }
@@ -7231,6 +8173,42 @@ pub fn run_workspace(
             let mout = std.path.join(out_dir, member_pkgs[i])
             std.sys.Fs.make_dir_all(std.path.join(mout, "src"))?
         }
+        // Build workspace-wide const-generic struct set & qualified alias map for post-emit passes.
+        let ws_cg_structs = Set.new<str>()
+        let ws_qual_aliases = Map.new<str, str>()
+        let ws_mod_set = Set.new<str>()
+        for mi in 0..member_pkgs.len() {
+            let mp = member_pkgs[mi]
+            let _ = ws_mod_set.insert(mp.clone())
+            if crate_local_mods.get_view(mp) is .Some(lms) {
+                for li in 0..lms.len() { let _ = ws_mod_set.insert(lms[li].clone()) }
+            }
+            if crate_fn_rets.get_view(mp) is .Some(frs) {
+                for fi2 in 0..frs.len() {
+                    let fe = frs[fi2]
+                    let eq_p = fe.find("=") catch { NotFound => fe.len() }
+                    if eq_p > 4 && fe.starts_with("@cg:") {
+                        let sv: view str = fe[4..eq_p]
+                        let _ = ws_cg_structs.insert(sv.to_owned())
+                    }
+                }
+            }
+            if crate_aliases.get_view(mp) is .Some(alist) {
+                for ai in 0..alist.len() {
+                    let ae = alist[ai]
+                    let p1 = ae.find("|") catch { NotFound => ae.len() }
+                    if p1 > 0 && p1 + 1 < ae.len() {
+                        let rest_v: view str = ae[(p1 + 1)..ae.len()]
+                        let p2 = rest_v.find("|") catch { NotFound => rest_v.len() }
+                        if p2 == 0 && p2 + 1 < rest_v.len() {
+                            let kv: view str = ae[0..p1]
+                            let rv: view str = rest_v[1..rest_v.len()]
+                            ws_qual_aliases.insert(kv.to_owned(), rv.to_owned())
+                        }
+                    }
+                }
+            }
+        }
         for ei in 0..ef_slots.len() {
             let fslots = std.mem.replace(mut ef_slots[ei], [])
             let seen_fns = Set.new<str>()
@@ -7260,7 +8238,7 @@ pub fn run_workspace(
                 }
             }
             for pi in 0..pending_paths.len() {
-                let resolved_code = ws_rewrite_fn_mut_call_args(ws_rewrite_u8_table_shifts(ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs), u8_table_consts), fn_mut_params)
+                let resolved_code = ws_rewrite_qualified_type_aliases(ws_rewrite_cg_type_args(ws_rewrite_fn_mut_call_args(ws_rewrite_u8_table_shifts(ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs), u8_table_consts), fn_mut_params), ws_cg_structs), ws_qual_aliases, ws_mod_set)
                 ws_write_text_fast(pending_paths[pi], move resolved_code)?
             }
         }
