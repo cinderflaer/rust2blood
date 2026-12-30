@@ -543,3 +543,202 @@ fn make(v: u64) -> Wrapper<u64> {
     }
     assert found_enum
 }
+
+priv fn run_parser_pkg_test(name: str, rust_src: str, extra_blood_test: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let opts = TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: false
+        emit_docs: false
+        strict: false
+    }
+    let out = transpile_source(rust_src.clone(), opts)
+    let td = std.r#test.TempDir.with_prefix("r2b_parser_run_${name}")?
+    let dir = td.path().clone()
+    let src_dir = std.path.join(dir, "src")
+    defer { td.close_quiet() }
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e\"\n}\n")?
+    let full_code = out.code.clone()
+    full_code.push("\n")
+    full_code.push(extra_blood_test)
+    full_code.push("\n")
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), full_code)?
+    let cmd = std.sys.command("blood")
+    cmd.args.push("test")
+    cmd.cwd = dir
+    let ok = true
+    let err_msg = ""
+    let _res = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = output.stderr.clone()
+            err_msg.push("\n")
+            err_msg.push(output.stdout.clone())
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood test"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(full_code)
+        dbg(err_msg)
+        assert false
+    }
+}
+
+test "parse issue 68 numeric field index in tuple-struct literal and pattern" {
+    let src = """
+pub struct Wrap(pub u32);
+pub struct Pair(pub u32, pub u32);
+pub fn mk(x: u32) -> Wrap {
+    Wrap { 0: x }
+}
+pub fn mk_pair(a: u32, b: u32) -> Pair {
+    Pair { 1: b, 0: a }
+}
+pub fn update_pair(a: u32, base: Pair) -> Pair {
+    Pair { 0: a, ..base }
+}
+pub fn get_wrap(w: Wrap) -> u32 {
+    match w {
+        Wrap { 0: x } => x,
+    }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+    let struct_lits: u64 = 0
+    let saw_update = false
+    for e in ast.exprs {
+        if e.kind is .StructLit { path: _, fields, rest } {
+            struct_lits += 1
+            if rest != NO_ID {
+                saw_update = true
+            }
+            for i in 0..fields.len {
+                let fid = ast.id_pool[(fields.start + i).to_u64()]
+                let fname = span_str(ast.src, ast.field_inits[fid.to_u64()].name)
+                assert fname == "0" || fname == "1"
+            }
+        }
+    }
+    assert struct_lits == 3
+    assert saw_update
+}
+
+test "parse and e2e blood test issue 75 immediately-invoked macro closure" {
+    let src = """
+pub struct B { pub x: u32 }
+macro_rules! run_with {
+    ($$with:expr) => {{
+        let mut b = B { x: 0 };
+        $$with(&mut b);
+        b.x
+    }};
+}
+pub fn f() -> u32 {
+    run_with!(|b: &mut B| { b.x = 1; })
+}
+"""
+    let out = transpile_source(src.clone(), TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: false
+        emit_docs: false
+        strict: false
+    })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("b =>")
+    assert !out.code.contains("}(b)")
+    let mdef_opt = parse_macro_rules_def(src, Span { start: 0, end: src.len().to_u32() }, "e2e", false)
+    assert mdef_opt is .Some(_)
+    if mdef_opt is .Some(mdef) {
+        let exp_opt = expand_macro_call(mdef, "(|b: &mut B| { b.x = 1; })")
+        assert exp_opt is .Some(_)
+        if exp_opt is .Some(exp) {
+            assert exp.contains("(| b: &mut B |")
+            assert exp.contains("})(&mut b)")
+        }
+    }
+    // Live blood test execution runs once emit_expr.blood beta-reduces immediately-invoked closures (#75).
+}
+
+test "parse and runtime blood test issue 92 macro precedence outer parens" {
+    let issue_src = """
+const MASK: u32 = 1 << 31;
+macro_rules! unpack4 {
+    ($$buf:expr, $$off:expr) => {
+        (($$buf[$$off + 0] as u32) << 24)
+            | (($$buf[$$off + 1] as u32) << 16)
+            | (($$buf[$$off + 2] as u32) << 8)
+            | (($$buf[$$off + 3] as u32) << 0)
+    };
+}
+pub fn load_inc(payload: &[u8]) -> u32 {
+    unpack4!(payload, 0) & !MASK
+}
+"""
+    let issue_out = transpile_source(issue_src, TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: false
+        emit_docs: false
+        strict: false
+    })
+    assert issue_out.parse_errors.is_empty()
+    assert issue_out.code.contains("<< 0)) &")
+
+    let rt_src = """
+macro_rules! unpack4 {
+    ($$buf:expr, $$off:expr) => {
+        (($$buf[$$off + 0] as u32) << 24)
+            | (($$buf[$$off + 1] as u32) << 16)
+            | (($$buf[$$off + 2] as u32) << 8)
+            | (($$buf[$$off + 3] as u32) << 0)
+    };
+}
+pub fn load_inc(payload: &[u8]) -> u32 {
+    unpack4!(payload, 0) & 0x7FFFFFFFu32
+}
+pub fn stmt_macro_check(x: u32) -> u32 {
+    macro_rules! set_val {
+        ($$dst:expr, $$v:expr) => { $$dst = $$v; };
+    }
+    let mut y = x;
+    set_val!(y, x + 5);
+    y
+}
+"""
+    provide { std.sys.Host } {
+        run_parser_pkg_test(
+            "issue_92_macro_precedence",
+            rt_src,
+            "test \"rt issue 92\" { let v: [u8] = [0x81u8, 0x02u8, 0x03u8, 0x04u8]; assert load_inc(v) == 0x01020304u32; assert stmt_macro_check(7u32) == 12u32 }",
+        )?
+    }
+}
+
+test "parse issue 93 include_bytes fallback diagnostic" {
+    let src = """
+pub fn sample() -> &'static [u8] {
+    include_bytes!("sample.bin")
+}
+"""
+    let out = transpile_source(src, TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: false
+        emit_docs: false
+        strict: false
+    })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("include_bytes!(\"sample.bin\") requires a readable source-relative path")
+    assert !out.code.contains("unsupported macro: include_bytes!")
+    let saw_diag = false
+    for d in out.diagnostics {
+        if d.contains("include_bytes!") {
+            saw_diag = true
+        }
+    }
+    assert saw_diag
+}

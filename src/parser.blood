@@ -1055,10 +1055,19 @@ pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
                 let fs = p.peek().start
                 let is_ref = p.eat(.KwRef)
                 let is_mut = p.eat(.KwMut)
-                let fname = p.parse_ident_span()
+                let is_num_field = false
+                let fname = if !is_ref && !is_mut && p.peek_kind() is .IntLit {
+                    is_num_field = true
+                    tok_span(p.bump())
+                } else {
+                    p.parse_ident_span()
+                }
                 let fpat = NO_ID
                 let shorthand = false
-                if p.eat(.Colon) {
+                if is_num_field {
+                    p.expect(.Colon, "expected `:` after numeric field index")
+                    fpat = p.parse_pat()
+                } else if p.eat(.Colon) {
                     fpat = p.parse_pat()
                 } else {
                     shorthand = true

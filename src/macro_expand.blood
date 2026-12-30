@@ -848,6 +848,67 @@ priv fn me_find_rep_len_nested_only(template: Vec<str>, lo: u64, hi: u64, nested
     0
 }
 
+priv fn me_collect_expr_vars(matcher: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let i: u64 = 0
+    while i + 3 < matcher.len() {
+        if matcher[i] == "$" && me_is_ident_tok(matcher[i + 1]) && matcher[i + 2] == ":" && (matcher[i + 3] == "expr" || matcher[i + 3] == "expr_2021") {
+            out.insert(matcher[i + 1].clone())
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn me_is_closure_expr_toks(toks: Vec<str>) -> bool {
+    let n = toks.len()
+    let i: u64 = 0
+    if i < n && (toks[i] == "const" || toks[i] == "async") {
+        i += 1
+    }
+    if i < n && toks[i] == "move" {
+        i += 1
+    }
+    if i >= n {
+        return false
+    }
+    if toks[i] == "||" {
+        return i + 1 < n
+    }
+    if toks[i] != "|" {
+        return false
+    }
+    let j = i + 1
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    while j < n {
+        let t = toks[j]
+        if t == "(" { paren += 1 }
+        else if t == ")" && paren > 0 { paren -= 1 }
+        else if t == "[" { bracket += 1 }
+        else if t == "]" && bracket > 0 { bracket -= 1 }
+        else if t == "{" { brace += 1 }
+        else if t == "}" && brace > 0 { brace -= 1 }
+        else if (t == "|" || t == "||") && paren == 0 && bracket == 0 && brace == 0 {
+            return j + 1 < n
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn me_in_raw_macro_arg(out_toks: Vec<str>) -> bool {
+    let n = out_toks.len()
+    if n >= 3 && out_toks[n - 1] == "(" && out_toks[n - 2] == "!" {
+        let mname = out_toks[n - 3]
+        return mname == "stringify" || mname == "concat"
+    }
+    false
+}
+
 priv fn me_transcribe_seq(
     template: Vec<str>,
     lo: u64,
@@ -855,6 +916,7 @@ priv fn me_transcribe_seq(
     singles: Map<str, str>,
     reps: Map<str, Vec<str>>,
     nested_reps: Map<str, Vec<Vec<str>>>,
+    expr_vars: Set<str>,
     defining_crate: str,
     mut out_toks: Vec<str>,
     mut byte_budget: u64,
@@ -907,7 +969,7 @@ priv fn me_transcribe_seq(
                                 }
                             }
                             let empty_nested = Map.new<str, Vec<Vec<str>>>()
-                            me_transcribe_seq(template, i + 2, sub_end, iter_singles, iter_reps, empty_nested, defining_crate, mut out_toks, mut byte_budget)
+                            me_transcribe_seq(template, i + 2, sub_end, iter_singles, iter_reps, empty_nested, expr_vars, defining_crate, mut out_toks, mut byte_budget)
                         }
                         i = after
                         continue
@@ -934,10 +996,19 @@ priv fn me_transcribe_seq(
             } else if singles.get_view(nxt) is .Some(sv) {
                 if !sv.is_empty() {
                     let sub_toks = me_lex_strs(sv.to_owned())
+                    let wrap_closure = expr_vars.contains(nxt) && !me_in_raw_macro_arg(out_toks) && me_is_closure_expr_toks(sub_toks)
+                    if wrap_closure {
+                        out_toks.push("(")
+                        if byte_budget >= 1 { byte_budget -= 1 } else { byte_budget = 0 }
+                    }
                     for si in 0..sub_toks.len() {
                         let st = sub_toks[si]
                         out_toks.push(st.clone())
                         if byte_budget >= st.len() { byte_budget -= st.len() } else { byte_budget = 0 }
+                    }
+                    if wrap_closure {
+                        out_toks.push(")")
+                        if byte_budget >= 1 { byte_budget -= 1 } else { byte_budget = 0 }
                     }
                 }
                 i += 2
@@ -1205,7 +1276,8 @@ pub fn expand_macro_call(def: MacroRuleDef, args_src: str) -> Option<str> {
         if res.ok && res.i_pos == input.len() {
             let out_toks: Vec<str> = []
             let budget: u64 = 524288
-            me_transcribe_seq(arm.template, 0, arm.template.len(), res.singles, res.reps, res.nested_reps, def.defining_crate, mut out_toks, mut budget)
+            let expr_vars = me_collect_expr_vars(arm.matcher)
+            me_transcribe_seq(arm.template, 0, arm.template.len(), res.singles, res.reps, res.nested_reps, expr_vars, def.defining_crate, mut out_toks, mut budget)
             if budget == 0 {
                 return .None
             }

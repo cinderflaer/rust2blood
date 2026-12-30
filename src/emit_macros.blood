@@ -25,6 +25,21 @@ priv fn resolve_macro_use_alias(ast: Ast, name: str) -> str {
     ""
 }
 
+priv fn macro_expr_needs_parens(ast: Ast, expr_id: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Binary { op, .. } => match op {
+            .Assign | .AddAssign | .SubAssign | .MulAssign | .DivAssign | .RemAssign
+            | .BitAndAssign | .BitOrAssign | .BitXorAssign | .ShlAssign | .ShrAssign => false
+            _ => true
+        }
+        .Unary { .. } | .Cast { .. } | .Range { .. } | .Closure { .. } => true
+        _ => false
+    }
+}
+
 priv fn byte_offset_to_line_col(src: str, off: u32) -> (u64, u64) {
     let lim = off.to_u64()
     if lim > src.len() { lim = src.len() }
@@ -92,6 +107,14 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                 "\"CARGO_MANIFEST_DIR\"" => ctx.out.push_str("\".\"")
                 _ => ctx.out.push_str("\"\"")
             }
+            return
+        }
+        "include_bytes" => {
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
+            let msg = "include_bytes!(${inner_raw}) requires a readable source-relative path (use workspace or CLI mode)"
+            ctx.diag(msg)
+            ctx.mark_unsupported(msg)
+            ctx.out.push_str("Vec.new<u8>()")
             return
         }
         "offset_of" => {
@@ -388,18 +411,27 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                             if body_id != NO_ID && body_id.to_u64() < sub_ast.exprs.len() {
                                 if sub_ast.exprs[body_id.to_u64()].kind is .Block { stmts, tail, is_unsafe: _ } {
                                     let expr_id = tail
+                                    let from_semi_stmt = false
                                     if expr_id == NO_ID && stmts.len == 1 && stmts.start.to_u64() < sub_ast.id_pool.len() {
                                         let sid = sub_ast.id_pool[stmts.start.to_u64()]
                                         if sid.to_u64() < sub_ast.stmts.len() {
-                                            if sub_ast.stmts[sid.to_u64()].kind is .Expr { expr: se, has_semi: _ } {
+                                            if sub_ast.stmts[sid.to_u64()].kind is .Expr { expr: se, has_semi } {
                                                 expr_id = se
+                                                from_semi_stmt = has_semi
                                             }
                                         }
                                     }
                                     if expr_id != NO_ID && stmts.len <= 1 {
                                         let sub_sema = analyze_ast(sub_ast)
+                                        let wrap_parens = !from_semi_stmt && macro_expr_needs_parens(sub_ast, expr_id)
                                         ctx.macro_expand_depth += 1
+                                        if wrap_parens {
+                                            ctx.out.push_byte('(')
+                                        }
                                         emit_expr(mut ctx, sub_ast, sub_sema, expr_id)
+                                        if wrap_parens {
+                                            ctx.out.push_byte(')')
+                                        }
                                         ctx.macro_expand_depth -= 1
                                         return
                                     }
