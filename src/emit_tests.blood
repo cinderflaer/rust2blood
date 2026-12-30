@@ -4393,7 +4393,8 @@ test "emit and e2e blood check wave 6a endian bytes try_into bitnot bool from ra
     assert out.parse_errors.is_empty()
     assert out.blocked_count == 0
     assert out.code.contains("std.bytes.load_u64_le(bytes[i..i + 8], 0)")
-    assert out.code.contains("~prev")
+    assert out.code.contains("prev) ^ ")
+    assert !out.code.contains("~prev")
     assert out.code.contains("ring[(8 * w) + _ci_")
     assert !out.code.contains("io.Write")
     assert !out.code.contains("FromIterator")
@@ -4902,7 +4903,8 @@ test "emit and e2e blood check wave 16b const generic turbofish try_into int and
     assert out.blocked_count == 0
     assert out.code.contains("inner(USE_FLAG, n, n)")
     assert !out.code.contains("999.to_vec()")
-    assert out.code.contains("~ext_hash(x)")
+    assert out.code.contains("ext_hash(x)) ^ ")
+    assert !out.code.contains("~ext_hash(x)")
     let e2e_src = """
     fn inner<T, const FLAG: bool>(x: T, n: u64) -> u64 {
         if FLAG { n + 1 } else { n }
@@ -5109,8 +5111,10 @@ test "emit wave 22a bitwise int not fn_ret_types map_err shl_assign fnmut" {
     })
     assert out.parse_errors.is_empty()
     assert out.blocked_count == 0
-    assert out.code.contains("~EXT_MASK_A")
-    assert out.code.contains("~EXT_MASK_B")
+    assert out.code.contains("EXT_MASK_A) ^ ")
+    assert out.code.contains("EXT_MASK_B) ^ ")
+    assert !out.code.contains("~EXT_MASK_A")
+    assert !out.code.contains("~EXT_MASK_B")
     assert out.code.contains("lookup_width(c).0")
     assert out.code.contains("x.to_u64()")
     assert out.code.contains(") => _tv_")
@@ -5241,7 +5245,9 @@ test "emit and e2e blood check wave 25a iter bound vec chars arg wrapping_add_si
     assert out.code.contains("acc.0")
     assert !out.code.contains("acc.f0")
     assert !out.code.contains("(x).to_u64()")
-    assert out.code.contains("~std.u64.wrapping_mul")
+    assert out.code.contains("std.u64.wrapping_mul")
+    assert out.code.contains("^ 0xFFFFFFFFFFFFFFFFu64")
+    assert !out.code.contains("~std.u64.wrapping_mul")
     provide { std.sys.Host } {
         check_emitted_pkg("wave25a_iter_bound_wrapping_signed_tup", src)?
     }
@@ -5861,7 +5867,8 @@ test "emit and e2e blood test wave 40a signed wrapping_neg option u8 unwrap and 
     assert out.blocked_count == 0
     assert out.code.contains("std.i32.wrapping_neg(x)")
     assert out.code.contains("std.i64.wrapping_neg(x)")
-    assert out.code.contains("0u8")
+    assert out.code.contains("assert(false)")
+    assert !out.code.contains("Default.default()")
     assert out.code.contains("enc: val.clone()")
     provide { std.sys.Host } {
         test_emitted_pkg("wave40a_wrapping_neg_u8_self_clone", src)?
@@ -7771,5 +7778,454 @@ test "emit regression prof-5 #57 wrapped interior-mut statics and match const re
     assert out_match.code.contains("== check_tag_TARGET")
     provide { std.sys.Host } {
         check_emitted_pkg("prof5_local_static_match_rename", src_match)?
+    }
+}
+
+test "e2e #67 char from_u32 and try_from" {
+    let src = """
+    pub fn codepoint(v: u32) -> Option<char> {
+        char::from_u32(v)
+    }
+
+    pub fn byte_to_char(b: u8) -> Option<char> {
+        char::try_from(b).ok()
+    }
+
+    pub fn cp_core(v: u32) -> Option<char> {
+        core::char::from_u32(v)
+    }
+
+    #[test]
+    fn test_char_helpers() {
+        assert_eq!(codepoint(65), Some('A'));
+        assert_eq!(codepoint(0xD800), None);
+        assert_eq!(codepoint(0x110000), None);
+        assert_eq!(byte_to_char(66), Some('B'));
+        assert_eq!(cp_core(0x1F600), Some(char::from_u32_unchecked(0x1F600)));
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("char.from_u32")
+    assert !out.code.contains("char.try_from")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue67_char_from_u32", src)?
+    }
+}
+
+test "e2e #70 byte string literal escapes dollar sign" {
+    let src = """
+    pub fn esc_seq_mid() -> u8 {
+        let s = b"\x1B$$B";
+        s[1]
+    }
+
+    pub fn raw_dollar_at(i: usize) -> u8 {
+        let s = br"$$HOME/$$USER";
+        s[i]
+    }
+
+    #[test]
+    fn test_dollar_bytes() {
+        assert_eq!(esc_seq_mid(), b'$$');
+        assert_eq!(raw_dollar_at(0), b'$$');
+        assert_eq!(raw_dollar_at(6), b'$$');
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("$$$$B")
+    assert out.code.contains("$$$$HOME/$$$$USER")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue70_bstr_dollar", src)?
+    }
+}
+
+test "e2e #71 leading double colon path and #74 core primitive constants" {
+    let src = """
+    pub unsafe fn copy_stub(src: *const u8, dst: *mut u8) {
+        ::core::ptr::copy_nonoverlapping(src, dst, 2);
+    }
+
+    pub fn limits() -> usize {
+        core::u16::MAX as usize + core::i32::MAX as usize
+    }
+
+    pub fn limits_global() -> u64 {
+        ::core::u8::MAX as u64 + ::std::u16::MIN as u64
+    }
+
+    #[test]
+    fn test_limits() {
+        assert_eq!(limits(), 65535 + 2147483647);
+        assert_eq!(limits_global(), 255);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains(".core.")
+    assert !out.code.contains("core.u16.MAX")
+    assert !out.code.contains("core.i32.MAX")
+    assert out.code.contains("std.u16.MAX")
+    assert out.code.contains("std.i32.MAX")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue71_74_paths", src)?
+    }
+}
+
+test "e2e #75 immediately invoked closure with mut ref arg" {
+    let src = """
+    pub struct B { pub x: u32 }
+
+    pub fn f() -> u32 {
+        let mut b = B { x: 0 };
+        (|b: &mut B| { b.x = 7; })(&mut b);
+        b.x
+    }
+
+    #[test]
+    fn test_iife_closure() {
+        assert_eq!(f(), 7);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue75_iife_closure", src)?
+    }
+}
+
+test "e2e #79 Self Output struct literal in impl Add" {
+    let src = """
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Span { pub start: usize, pub end: usize }
+
+    impl core::ops::Add<usize> for Span {
+        type Output = Span;
+        fn add(self, offset: usize) -> Self::Output {
+            Self::Output { start: self.start + offset, end: self.end + offset }
+        }
+    }
+
+    impl core::ops::Add<Span> for usize {
+        type Output = Span;
+        fn add(self, span: Span) -> Self::Output {
+            Self::Output { start: span.start + self, end: span.end + self }
+        }
+    }
+
+    #[test]
+    fn test_self_output() {
+        let s = Span { start: 2, end: 5 };
+        let r = s.add(3);
+        assert_eq!(r.start, 5);
+        assert_eq!(r.end, 8);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Span.Output")
+    assert !out.code.contains("u64.Output")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue79_self_output", src)?
+    }
+}
+
+test "e2e #81 range typed u8 bounds cast to u64" {
+    let src = """
+    pub fn in_range(b: u8) -> bool {
+        (0x20u8..=0x7Eu8).contains(&b)
+    }
+
+    pub fn make_range(lo: u8, hi: u8) -> std.InclusiveRange {
+        lo..=hi
+    }
+    """
+    let src_check = """
+    pub fn in_range(b: u8) -> bool {
+        (0x20u8..=0x7Eu8).contains(&b)
+    }
+
+    pub fn sum_range(lo: u8, hi: u8) -> u64 {
+        let mut s: u64 = 0;
+        for i in lo..=hi {
+            s += i as u64;
+        }
+        s
+    }
+
+    #[test]
+    fn test_range_bounds() {
+        assert!(in_range(0x41));
+        assert!(!in_range(0x09));
+        assert_eq!(sum_range(1, 5), 15);
+    }
+    """
+    let _ = src
+    let out = transpile_source(src_check.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue81_range_bounds", src_check)?
+    }
+}
+
+test "e2e #82 match arm break and continue inside loop terminates" {
+    let src = """
+    pub fn scan_quote(bytes: &[u8]) -> usize {
+        let mut i: usize = 0;
+        loop {
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    break;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        i
+    }
+
+    #[test]
+    fn test_scan_terminates() {
+        assert_eq!(scan_quote(b"abc\\"def"), 4);
+        assert_eq!(scan_quote(b"xyz"), 3);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("=> loop {")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue82_match_break_loop", src)?
+    }
+}
+
+test "e2e #83 wrapping_shl and wrapping_shr" {
+    let src = """
+    pub fn shl1(x: u64) -> u64 {
+        x.wrapping_shl(1)
+    }
+
+    pub fn shl_wrap64(x: u64, n: u32) -> u64 {
+        x.wrapping_shl(n)
+    }
+
+    pub fn shr_wrap32(x: u32, n: u32) -> u32 {
+        x.wrapping_shr(n)
+    }
+
+    #[test]
+    fn test_wrapping_shifts() {
+        assert_eq!(shl1(3), 6);
+        assert_eq!(shl_wrap64(1, 64), 1);
+        assert_eq!(shl_wrap64(1, 65), 2);
+        assert_eq!(shr_wrap32(8, 33), 4);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains(".wrapping_shl(")
+    assert !out.code.contains(".wrapping_shr(")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue83_wrapping_shifts", src)?
+    }
+}
+
+test "e2e #84 is_some_and and is_none_or with fn path" {
+    let src = """
+    pub fn is_hex(b: Option<u8>) -> bool {
+        b.is_some_and(u8::is_ascii_hexdigit)
+    }
+
+    pub fn is_none_or_digit(b: Option<u8>) -> bool {
+        b.is_none_or(u8::is_ascii_digit)
+    }
+
+    pub fn is_pos(x: i32) -> bool { x > 0 }
+
+    pub fn opt_pos(o: Option<i32>) -> bool {
+        o.is_some_and(is_pos)
+    }
+
+    #[test]
+    fn test_option_pred_paths() {
+        assert!(is_hex(Some(b'a')));
+        assert!(!is_hex(Some(b'z')));
+        assert!(!is_hex(None));
+        assert!(is_none_or_digit(None));
+        assert!(is_none_or_digit(Some(b'5')));
+        assert!(!is_none_or_digit(Some(b'x')));
+        assert!(opt_pos(Some(3)));
+        assert!(!opt_pos(Some(-1)));
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("u8.is_ascii_hexdigit")
+    assert !out.code.contains("u8.is_ascii_digit")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue84_is_some_and", src)?
+    }
+}
+
+test "e2e #85 slice pattern rest binding and nested range at-binding" {
+    let src = """
+    pub fn is_bracketed(host: &[u8]) -> &[u8] {
+        match host {
+            [b'[', ip @ .., b']'] => ip,
+            _ => host,
+        }
+    }
+
+    pub fn is_interim(status: Option<&[u8]>) -> bool {
+        match status {
+            Some([d @ b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']) => *d == b'1',
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn test_slice_pats() {
+        assert_eq!(is_bracketed(b"[::1]"), b"::1");
+        assert_eq!(is_bracketed(b"host"), b"host");
+        assert!(is_interim(Some(b"100")));
+        assert!(!is_interim(Some(b"200")));
+        assert!(!is_interim(Some(b"900")));
+        assert!(!is_interim(None));
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("is ..")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue85_slice_pats", src)?
+    }
+}
+
+test "e2e #86 compound assign on try expression" {
+    let src = """
+    pub struct Pt { pub y: i32 }
+    pub struct Zone { pub pts: Vec<Pt> }
+    impl Zone {
+        pub fn point_mut(&mut self, i: usize) -> Result<&mut Pt, ()> {
+            if i < self.pts.len() {
+                Ok(&mut self.pts[i])
+            } else {
+                Err(())
+            }
+        }
+    }
+    pub fn bump(z: &mut Zone, i: usize, d: i32) -> Result<(), ()> {
+        z.point_mut(i)?.y += d;
+        Ok(())
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains(").y += ")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue86_try_compound_assign", src)?
+    }
+}
+
+test "e2e #90 BTreeMap turbofish new" {
+    let src = """
+    use std::collections::BTreeMap;
+
+    pub fn m() {
+        let fns = BTreeMap::<&str, fn(i32) -> i32>::new();
+        let _ = fns;
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("BTreeMap<")
+    assert out.code.contains("std.OrderedMap.new()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue90_btreemap_turbofish", src)?
+    }
+}
+
+test "e2e #91 integer bitwise NOT uses xor mask" {
+    let src = """
+    const MASK: u32 = 1 << 31;
+
+    pub fn clear_msb(x: u32) -> u32 {
+        x & !MASK
+    }
+
+    pub fn inv_u8(x: u8) -> u8 {
+        !x
+    }
+
+    pub fn inv_bool(b: bool) -> bool {
+        !b
+    }
+
+    #[test]
+    fn test_bitwise_not() {
+        assert_eq!(clear_msb(0x80000005), 5);
+        assert_eq!(clear_msb(0x00000005), 5);
+        assert_eq!(inv_u8(0x0F), 0xF0);
+        assert!(!inv_bool(true));
+        assert!(inv_bool(false));
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("~MASK")
+    assert !out.code.contains("~x")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue91_bitwise_not", src)?
+    }
+}
+
+test "e2e #97 core fmt Error value lowered to str" {
+    let src = """
+    pub fn fmt_err() -> Result<(), core::fmt::Error> {
+        Err(core::fmt::Error)
+    }
+
+    #[test]
+    fn test_fmt_err() {
+        assert!(fmt_err().is_err());
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("core.fmt.Error")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue97_fmt_error", src)?
+    }
+}
+
+test "e2e #98 Option and Result struct unwrap without Default.default" {
+    let src = """
+    pub struct Foo { pub x: i32 }
+
+    pub fn get_opt(o: Option<Foo>) -> Foo {
+        o.unwrap()
+    }
+
+    pub fn get_res(r: Result<Foo, str>) -> Foo {
+        r.unwrap()
+    }
+
+    #[test]
+    fn test_unwrap_struct() {
+        assert_eq!(get_opt(Some(Foo { x: 42 })).x, 42);
+        assert_eq!(get_res(Ok(Foo { x: 99 })).x, 99);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Default.default()")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue98_unwrap_struct", src)?
     }
 }
