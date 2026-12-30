@@ -847,7 +847,7 @@ priv fn is_const_generic_ast_ty(ast: Ast, ty_id: u32) -> bool {
     if ast.tys[ty_id.to_u64()].kind is .Path { path, args } {
         if args.len == 0 {
             let s = span_str(ast.src, path).trim()
-            if s == "true" || s == "false" || s.starts_with("{") || s.starts_with("'") || s.starts_with("b'") {
+            if s == "true" || s == "false" || (s.starts_with("{") && s.ends_with("}")) || s.starts_with("'") || s.starts_with("b'") {
                 return true
             }
             if !s.is_empty() {
@@ -1832,6 +1832,82 @@ priv fn emit_derive_attr(mut ctx: EmitCtx, copy: bool, eq: bool, hash: bool, def
     ctx.out.push_str(")\n")
 }
 
+priv fn struct_field_has_wide_const_lit(ast: Ast, struct_name: str, field_name: str) -> bool {
+    for ci in 0..ast.consts.len() {
+        let cd = ast.consts[ci]
+        if cd.value == NO_ID || cd.value.to_u64() >= ast.exprs.len() {
+            continue
+        }
+        if expr_has_wide_struct_field_lit(ast, cd.value, struct_name, field_name, 0) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expr_has_wide_struct_field_lit(ast: Ast, expr_id: u32, struct_name: str, field_name: str, depth: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 16 {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .StructLit { path, fields, rest } => {
+            let sname = escape_blood_ident(last_path_segment(span_str(ast.src, path)))
+            if sname == struct_name {
+                for fi in 0..fields.len {
+                    let fidx = (fields.start + fi).to_u64()
+                    if fidx >= ast.id_pool.len() { continue }
+                    let fid = ast.id_pool[fidx]
+                    if fid.to_u64() >= ast.field_inits.len() { continue }
+                    let init = ast.field_inits[fid.to_u64()]
+                    let fnm = span_str(ast.src, init.name)
+                    if fnm == field_name && init.value != NO_ID {
+                        if eval_const_wide_pair(ast, init.value, 1) is .Some(_) {
+                            return true
+                        }
+                        if eval_const_wide_pair(ast, init.value, 2) is .Some(_) {
+                            return true
+                        }
+                    }
+                }
+            }
+            for fi in 0..fields.len {
+                let fidx = (fields.start + fi).to_u64()
+                if fidx >= ast.id_pool.len() { continue }
+                let fid = ast.id_pool[fidx]
+                if fid.to_u64() >= ast.field_inits.len() { continue }
+                if expr_has_wide_struct_field_lit(ast, ast.field_inits[fid.to_u64()].value, struct_name, field_name, depth + 1) {
+                    return true
+                }
+            }
+            if rest != NO_ID && expr_has_wide_struct_field_lit(ast, rest, struct_name, field_name, depth + 1) {
+                return true
+            }
+            false
+        }
+        .Paren { inner } => expr_has_wide_struct_field_lit(ast, inner, struct_name, field_name, depth + 1)
+        .Block { stmts: _, tail, is_unsafe: _ } => expr_has_wide_struct_field_lit(ast, tail, struct_name, field_name, depth + 1)
+        .Array { elems } => {
+            for ei in 0..elems.len {
+                let eidx = (elems.start + ei).to_u64()
+                if eidx < ast.id_pool.len() && expr_has_wide_struct_field_lit(ast, ast.id_pool[eidx], struct_name, field_name, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Tuple { elems } => {
+            for ei in 0..elems.len {
+                let eidx = (elems.start + ei).to_u64()
+                if eidx < ast.id_pool.len() && expr_has_wide_struct_field_lit(ast, ast.id_pool[eidx], struct_name, field_name, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32) {
     if s_id.to_u64() >= ast.structs.len() {
         return
@@ -2015,7 +2091,13 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
         ctx.emit_type(ast, sema, f.ty)
         let fts = std.mem.replace(mut ctx.out, saved_ft).to_str() catch { std.Malformed => "" }
         let ft_trim = fts.trim()
-        if ft_trim.starts_with("[") && ft_trim.ends_with("]") && !ft_trim.contains(";") {
+        let f_wide_kind = const_wide_int_kind(ast, f.ty)
+        let f_raw_name = if !st.is_tuple { span_str(ast.src, f.name) } else { "f${i}" }
+        if f_wide_kind != 0 && struct_field_has_wide_const_lit(ast, bname, f_raw_name) {
+            ctx.out.push_str("(u64, u64)")
+            let wtag = if f_wide_kind == 1 { "u128" } else { "i128" }
+            let _ = ctx.ext_fn_ret_types.insert("@wide_field:${bname}.${cur_fname}", wtag)
+        } else if ft_trim.starts_with("[") && ft_trim.ends_with("]") && !ft_trim.contains(";") {
             let fv: view str = ft_trim[1..(ft_trim.len() - 1)]
             ctx.out.push_str("Vec<")
             ctx.out.push_str(fv)
@@ -3802,6 +3884,15 @@ priv fn trait_suffix_snake(trait_name: str) -> str {
     buf.to_str() catch { std.Malformed => "dup" }
 }
 
+priv fn strip_rel_path_prefixes_in_sig(raw: str) -> str {
+    raw.replace("crate::", "")
+        .replace("self::", "")
+        .replace("super::", "")
+        .replace("crate.", "")
+        .replace("self.", "")
+        .replace("super.", "")
+}
+
 priv fn strip_ref_in_sig(raw: str) -> str {
     let t = raw.trim()
     while t.starts_with("&") {
@@ -3819,7 +3910,36 @@ priv fn strip_ref_in_sig(raw: str) -> str {
             t = after.trim()
         }
     }
-    strip_lifetimes_in_bound(t)
+    let clean = strip_lifetimes_in_bound(t)
+    if !clean.contains("&") {
+        return clean
+    }
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    let n = clean.len()
+    let i: u64 = 0
+    while i < n {
+        if clean.byte(i) == '&' {
+            i += 1
+            while i < n && clean.byte(i) == ' ' { i += 1 }
+            if i < n && clean.byte(i) == '\'' {
+                while i < n && clean.byte(i) != ' ' && clean.byte(i) != ',' && clean.byte(i) != '>' && clean.byte(i) != ')' {
+                    i += 1
+                }
+                while i < n && clean.byte(i) == ' ' { i += 1 }
+            }
+            if i + 4 <= n {
+                let mv: view str = clean[i..(i + 4)]
+                if mv == "mut " {
+                    i += 4
+                    while i < n && clean.byte(i) == ' ' { i += 1 }
+                }
+            }
+            continue
+        }
+        out.push_byte(clean.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => clean }
 }
 
 priv fn extract_fn_bound_sig(bounds: str) -> str {
@@ -3878,11 +3998,11 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
                         pcount += 1
                     }
                 }
-                let pstr = (pbuf.to_str() catch { std.Malformed => "" }).replace("::", ".")
+                let pstr = strip_rel_path_prefixes_in_sig((pbuf.to_str() catch { std.Malformed => "" }).replace("::", "."))
                 let arrow_pos = t.find("->") catch { NotFound => t.len() }
                 let ret: str = if arrow_pos < t.len() {
                     let r: view str = t[(arrow_pos + 2)..t.len()]
-                    strip_ref_in_sig(r).replace("::", ".")
+                    strip_rel_path_prefixes_in_sig(strip_ref_in_sig(r).replace("::", "."))
                 } else {
                     "()"
                 }
