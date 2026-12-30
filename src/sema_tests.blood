@@ -43,6 +43,10 @@ test "numeric and abi type predicates" {
     assert(is_abi_numeric_type("bool"))
     assert(last_path_segment("std::collections::HashMap") == "HashMap")
     assert(last_path_segment("Vec") == "Vec")
+    let arrow_parts = split_top_level_commas("Inner<fn(i32) -> i32, 16>, u8")
+    assert(arrow_parts.len() == 2)
+    assert(arrow_parts[0] == "Inner<fn(i32) -> i32, 16>")
+    assert(arrow_parts[1] == "u8")
 }
 
 test "map_rust_type handles primitives, collections, refs, tuples, and aliases" {

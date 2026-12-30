@@ -372,7 +372,7 @@ pub fn split_top_level_commas(s: str) -> Vec<str> {
         if b == '<' {
             depth_angle += 1
         } else if b == '>' {
-            if depth_angle > 0 {
+            if depth_angle > 0 && !(i > 0 && s.byte(i - 1) == '-') {
                 depth_angle -= 1
             }
         } else if b == '(' {

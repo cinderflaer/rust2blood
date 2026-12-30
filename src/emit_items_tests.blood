@@ -536,3 +536,47 @@ test "issue 107 u128 struct field initialized with wide const literal lowers to 
     assert out.parse_errors.is_empty()
     assert out.code.contains("pub p: (u64, u64)")
 }
+
+test "review #4 #5 #6 arrow in const generic, word-boundary crate prefix, and pre-seeded @wide_field" {
+    // #4: `>` inside `->` must not close generic angle brackets early.
+    let src4 = """
+    pub struct Holder<F, const N: usize> {
+        pub f: F,
+    }
+    pub struct Wrap {
+        pub h: Holder<fn(i32) -> i32, 16>,
+    }
+    """
+    let out4 = transpile_source(src4.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out4.parse_errors.is_empty()
+    assert out4.code.contains("pub h: Holder<fn(i32) -> i32>")
+    assert !out4.code.contains("16")
+
+    // #5: `my_crate::Error` and `myself::Ctx` must not be mangled by relative prefix stripping.
+    let src5 = """
+    pub struct Error;
+    pub struct Ctx;
+    pub fn keep_names<T, F>(f: F, data: &[u8]) -> Result<T, Error>
+    where
+        F: FnMut(&[u8]) -> Result<T, my_crate::Error>,
+    {
+        let _ = (f, data);
+        Err(Error)
+    }
+    """
+    let out5 = transpile_source(src5.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out5.parse_errors.is_empty()
+    assert !out5.code.contains("my_Error")
+    assert out5.code.contains("my_crate.Error")
+
+    // #6: Pre-populated `@wide_field:Params.p=u128` lowers struct field to `(u64, u64)` without local const.
+    let src6 = """
+    pub struct Params { pub p: u128 }
+    """
+    let out6 = transpile_source(src6.clone(), TranspileOptions {
+        namespace_name: "e2e_items"
+        fn_ret_types: ["@wide_field:Params.p=u128"]
+    })
+    assert out6.parse_errors.is_empty()
+    assert out6.code.contains("pub p: (u64, u64)")
+}
