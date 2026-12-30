@@ -121,9 +121,68 @@ pub fn is_blood_keyword(name: str) -> bool {
     }
 }
 
-/// Escapes identifiers that collide with Blood reserved keywords.
+/// Encodes non-ASCII UTF-8 bytes as deterministic `_u<hex>_` escapes so identifiers stay valid ASCII in Blood.
+priv fn encode_non_ascii_ident(raw: str) -> str {
+    let has_non_ascii = false
+    for i in 0..raw.len() {
+        if raw.byte(i) >= 128 {
+            has_non_ascii = true
+            break
+        }
+    }
+    if !has_non_ascii {
+        return raw.clone()
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = raw.byte(i)
+        if b0 < 128 {
+            out.push_byte(b0)
+            i += 1
+        } else {
+            let cp: u64 = b0.to_u64()
+            if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+                let b1 = raw.byte(i + 1)
+                cp = (((b0 & 0x1F).to_u64()) << 6) | ((b1 & 0x3F).to_u64())
+                i += 2
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+                let b1 = raw.byte(i + 1)
+                let b2 = raw.byte(i + 2)
+                cp = (((b0 & 0x0F).to_u64()) << 12) | (((b1 & 0x3F).to_u64()) << 6) | ((b2 & 0x3F).to_u64())
+                i += 3
+            } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+                let b1 = raw.byte(i + 1)
+                let b2 = raw.byte(i + 2)
+                let b3 = raw.byte(i + 3)
+                cp = (((b0 & 0x07).to_u64()) << 18) | (((b1 & 0x3F).to_u64()) << 12) | (((b2 & 0x3F).to_u64()) << 6) | ((b3 & 0x3F).to_u64())
+                i += 4
+            } else {
+                i += 1
+            }
+            out.push_str("_u")
+            let digits: Vec<u8> = []
+            let v = cp
+            while v > 0 || digits.len() == 0 {
+                digits.push(hex.byte(v & 0xF))
+                v = v >> 4
+            }
+            let di = digits.len()
+            while di > 0 {
+                di -= 1
+                out.push_byte(digits[di])
+            }
+            out.push_byte('_')
+        }
+    }
+    out.to_str() catch { std.Malformed => raw.clone() }
+}
+
+/// Escapes identifiers that collide with Blood reserved keywords or contain non-ASCII bytes.
 pub fn escape_blood_ident(raw: str) -> str {
-    let clean = strip_raw_ident(raw)
+    let clean = encode_non_ascii_ident(strip_raw_ident(raw))
     if is_blood_keyword(clean) {
         let out = "r#"
         out.push(clean)
@@ -262,6 +321,7 @@ pub fn map_rust_prim(name: str) -> Option<str> {
         "c_void" => .Some("u8")
         "Formatter" => .Some("std.text.Builder")
         "Chars" => .Some("std.text.Chars")
+        "Infallible" => .Some("()")
         _ => .None
     }
 }
