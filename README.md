@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/cinderflaer/rust2blood.svg)](https://bloodpkg.org/pkg/cinderflaer/rust2blood/)
+
 <p align="center">
   <img src="docs/assets/rust2blood-header.svg" alt="rust2blood" width="100%">
 </p>
