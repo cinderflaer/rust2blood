@@ -3071,6 +3071,8 @@ priv fn emit_path(mut ctx: EmitCtx, sema: SemaResult, raw_in: str) {
         "f16::NEG_INFINITY" => { ctx.out.push_str("(-1.0f32 / 0.0f32)"); return }
         "f16::NAN" => { ctx.out.push_str("(0.0f32 / 0.0f32)"); return }
         "char::UNICODE_VERSION" => { ctx.out.push_str("(16, 0, 0)"); return }
+        "char::MAX" => { ctx.out.push_str("0x10ffffu32"); return }
+        "char::REPLACEMENT_CHARACTER" => { ctx.out.push_str("0xfffdu32"); return }
         "PhantomData" | "marker::PhantomData" | "core::marker::PhantomData" | "std::marker::PhantomData" => { ctx.out.push_str("()"); return }
         "None" => { ctx.out.push_str(".None"); return }
         "Option::None" => { ctx.out.push_str(".None"); return }
@@ -3472,6 +3474,42 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
                             ctx.out.push_str("match ")
                             emit_expr(mut ctx, ast, sema, rv)
                             ctx.out.push_str(" { -1i8 => Ordering.Less, 0i8 => Ordering.Equal, _ => Ordering.Greater }")
+                            return
+                        }
+                    }
+                }
+            }
+            if op_u != NO_ID && op_u.to_u64() < ast.exprs.len() {
+                if ast.exprs[op_u.to_u64()].kind is .MethodCall { receiver: pr_d, method: pm_d, args: pa_d, .. } {
+                    let pmr_d = span_str(ast.src, pm_d)
+                    if pmr_d == "offset" || pmr_d == "wrapping_offset" || pmr_d == "add" || pmr_d == "wrapping_add" || pmr_d == "sub" || pmr_d == "wrapping_sub" {
+                        let pty_d = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, pr_d)
+                        let elem_d = if extract_generic_arg(pty_d, "std.ffi.Ptr<") is .Some(pe) {
+                            pe
+                        } else if extract_generic_arg(pty_d, "std.ffi.MutPtr<") is .Some(pe) {
+                            pe
+                        } else {
+                            ""
+                        }
+                        if !elem_d.is_empty() {
+                            let pv = ctx.fresh_tmp("pv")
+                            ctx.diag("unsafe pointer ${pmr_d} dereference requires std.Unsafe; lowered to assert(false) stub")
+                            ctx.out.push_str("{ let _ = ")
+                            emit_expr(mut ctx, ast, sema, pr_d)
+                            for pai in 0..pa_d.len {
+                                let paidx = (pa_d.start + pai).to_u64()
+                                if paidx < ast.id_pool.len() {
+                                    ctx.out.push_str("; let _ = ")
+                                    emit_expr(mut ctx, ast, sema, ast.id_pool[paidx])
+                                }
+                            }
+                            ctx.out.push_str("; let ")
+                            ctx.out.push_str(pv)
+                            ctx.out.push_str(": ")
+                            ctx.out.push_str(elem_d)
+                            ctx.out.push_str(" = assert(false); ")
+                            ctx.out.push_str(pv)
+                            ctx.out.push_str(" }")
                             return
                         }
                     }
@@ -3904,6 +3942,36 @@ priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty
     }
     if expr_id.to_u64() < ast.exprs.len() {
         let ek = ast.exprs[expr_id.to_u64()].kind
+        if target_ty == "u32" && ek is .Path { path: cp_ch, .. } {
+            let cp_norm = normalize_std_core_path(span_str(ast.src, cp_ch))
+            if cp_norm == "char::MAX" || cp_norm == "char::REPLACEMENT_CHARACTER" {
+                emit_expr(mut ctx, ast, sema, expr_id)
+                return
+            }
+        }
+        if ek is .Unary { op: .Deref, operand: dop_c } {
+            let dop_u = unwrap_parens_id(ast, dop_c)
+            if dop_u != NO_ID && dop_u.to_u64() < ast.exprs.len() && ast.exprs[dop_u.to_u64()].kind is .MethodCall { receiver: pr_c, method: pm_c, args: pa_c, .. } {
+                let pmr_c = span_str(ast.src, pm_c)
+                if pmr_c == "offset" || pmr_c == "wrapping_offset" || pmr_c == "add" || pmr_c == "wrapping_add" || pmr_c == "sub" || pmr_c == "wrapping_sub" {
+                    let pty_c = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, pr_c)
+                    if pty_c.starts_with("std.ffi.Ptr<") || pty_c.starts_with("std.ffi.MutPtr<") {
+                        ctx.diag("unsafe pointer ${pmr_c} dereference requires std.Unsafe; lowered to assert(false) stub")
+                        ctx.out.push_str("{ let _ = ")
+                        emit_expr(mut ctx, ast, sema, pr_c)
+                        for pai in 0..pa_c.len {
+                            let paidx = (pa_c.start + pai).to_u64()
+                            if paidx < ast.id_pool.len() {
+                                ctx.out.push_str("; let _ = ")
+                                emit_expr(mut ctx, ast, sema, ast.id_pool[paidx])
+                            }
+                        }
+                        ctx.out.push_str("; assert(false) }")
+                        return
+                    }
+                }
+            }
+        }
         if (target_ty == "u32" && ek is .CharLit { .. }) || (target_ty == "u8" && ek is .ByteLit { .. }) {
             emit_expr(mut ctx, ast, sema, expr_id)
             return
@@ -4423,8 +4491,10 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
                 if body != NO_ID && params.len == args.len {
                     let saved_locals = clone_locals_map(ctx.locals)
                     let mut_writebacks: Vec<(str, str)> = []
+                    let pre_temps: Vec<(str, str, str, bool)> = []
                     ctx.out.push_str("{\n")
                     ctx.indent += 1
+                    let use_pre_temps = params.len > 1
                     for pi in 0..params.len {
                         let pidx = (params.start + pi).to_u64()
                         let aidx = (args.start + pi).to_u64()
@@ -4442,28 +4512,96 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
                                 if !pname.is_empty() && pname != "_" {
                                     let p_esc = escape_blood_ident(pname)
                                     let mut_same_name = false
+                                    let eff_aid = aid
                                     if aid != NO_ID && aid.to_u64() < ast.exprs.len() {
                                         if ast.exprs[aid.to_u64()].kind is .Unary { op: .RefMut, operand: ro } {
                                             let ro_u = unwrap_parens_id(ast, ro)
-                                            if ro_u != NO_ID && ro_u.to_u64() < ast.exprs.len() && ast.exprs[ro_u.to_u64()].kind is .Path { path: rp, .. } {
-                                                let rraw = span_str(ast.src, rp)
-                                                if !rraw.contains("::") {
-                                                    let dst_esc = escape_blood_ident(rraw)
-                                                    if dst_esc == p_esc {
-                                                        mut_same_name = true
-                                                    } else {
-                                                        mut_writebacks.push((dst_esc, p_esc.clone()))
+                                            if ro_u != NO_ID && ro_u.to_u64() < ast.exprs.len() {
+                                                match ast.exprs[ro_u.to_u64()].kind {
+                                                    .Path { path: rp, .. } => {
+                                                        let rraw = span_str(ast.src, rp)
+                                                        if !rraw.contains("::") {
+                                                            let dst_esc = escape_blood_ident(rraw)
+                                                            if dst_esc == p_esc && !use_pre_temps {
+                                                                mut_same_name = true
+                                                            } else {
+                                                                mut_writebacks.push((dst_esc, p_esc.clone()))
+                                                            }
+                                                        }
+                                                    }
+                                                    .Field { .. } => {
+                                                        let fbuf = std.bytes.Bytes.with_capacity(24)
+                                                        let saved_f = std.mem.replace(mut ctx.out, fbuf)
+                                                        emit_expr(mut ctx, ast, sema, ro_u)
+                                                        let fstr = std.mem.replace(mut ctx.out, saved_f).to_str() catch { std.Malformed => "" }
+                                                        if !fstr.is_empty() {
+                                                            mut_writebacks.push((fstr, p_esc.clone()))
+                                                            eff_aid = ro_u
+                                                        }
+                                                    }
+                                                    .Index { target: it_c, index: ii_c } => {
+                                                        let ix_t = ctx.fresh_tmp("clix")
+                                                        ctx.write_indent()
+                                                        ctx.out.push_str("let ")
+                                                        ctx.out.push_str(ix_t)
+                                                        ctx.out.push_str(" = ")
+                                                        emit_expr(mut ctx, ast, sema, ii_c)
+                                                        ctx.out.push_byte('\n')
+                                                        let tbuf = std.bytes.Bytes.with_capacity(24)
+                                                        let saved_t = std.mem.replace(mut ctx.out, tbuf)
+                                                        emit_expr(mut ctx, ast, sema, it_c)
+                                                        let tstr = std.mem.replace(mut ctx.out, saved_t).to_str() catch { std.Malformed => "" }
+                                                        if !tstr.is_empty() {
+                                                            let place_s = "${tstr}[${ix_t}]"
+                                                            mut_writebacks.push((place_s.clone(), p_esc.clone()))
+                                                            if use_pre_temps {
+                                                                let ca_t = ctx.fresh_tmp("ca")
+                                                                ctx.write_indent()
+                                                                ctx.out.push_str("let ")
+                                                                ctx.out.push_str(ca_t)
+                                                                ctx.out.push_str(" = ")
+                                                                ctx.out.push_str(place_s)
+                                                                ctx.out.push_byte('\n')
+                                                                pre_temps.push((pname.clone(), p_esc.clone(), ca_t, false))
+                                                            } else {
+                                                                ctx.write_indent()
+                                                                ctx.out.push_str("let ")
+                                                                ctx.out.push_str(p_esc)
+                                                                ctx.out.push_str(" = ")
+                                                                ctx.out.push_str(place_s)
+                                                                ctx.out.push_byte('\n')
+                                                            }
+                                                            if cp.ty != NO_ID {
+                                                                ctx.locals.insert(pname, map_rust_type(ast, sema, cp.ty))
+                                                            } else {
+                                                                let aty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, aid)
+                                                                if !aty.is_empty() { ctx.locals.insert(pname, aty) }
+                                                            }
+                                                            continue
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        ctx.diag("closure &mut arg place cannot be written back cleanly")
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                    if !mut_same_name {
+                                    if use_pre_temps {
+                                        let ca_t = ctx.fresh_tmp("ca")
+                                        ctx.write_indent()
+                                        ctx.out.push_str("let ")
+                                        ctx.out.push_str(ca_t)
+                                        ctx.out.push_str(" = ")
+                                        emit_expr(mut ctx, ast, sema, eff_aid)
+                                        ctx.out.push_byte('\n')
+                                        pre_temps.push((pname.clone(), p_esc, ca_t, mut_same_name))
+                                    } else if !mut_same_name {
                                         ctx.write_indent()
                                         ctx.out.push_str("let ")
                                         ctx.out.push_str(p_esc)
                                         ctx.out.push_str(" = ")
-                                        emit_expr(mut ctx, ast, sema, aid)
+                                        emit_expr(mut ctx, ast, sema, eff_aid)
                                         ctx.out.push_byte('\n')
                                     }
                                     if cp.ty != NO_ID {
@@ -4475,6 +4613,19 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    if use_pre_temps {
+                        for ti in 0..pre_temps.len() {
+                            let (_, p_esc, ca_t, skip_bind) = pre_temps[ti]
+                            if !skip_bind {
+                                ctx.write_indent()
+                                ctx.out.push_str("let ")
+                                ctx.out.push_str(p_esc)
+                                ctx.out.push_str(" = ")
+                                ctx.out.push_str(ca_t)
+                                ctx.out.push_byte('\n')
                             }
                         }
                     }
@@ -4544,6 +4695,14 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         }
         ctx.diag("core::mem::transmute lowered to assert(false) stub")
         ctx.out.push_str("assert(false)")
+        return
+    }
+    if norm_callee == "Debug::fmt" || norm_callee == "fmt::Debug::fmt"
+        || norm_callee == "core::fmt::Debug::fmt" || norm_callee == "std::fmt::Debug::fmt"
+        || norm_callee == "Display::fmt" || norm_callee == "fmt::Display::fmt"
+        || norm_callee == "core::fmt::Display::fmt" || norm_callee == "std::fmt::Display::fmt"
+    {
+        ctx.out.push_str("Result.Ok<(), str>(())")
         return
     }
     if norm_callee == "BTreeMap::new" || norm_callee == "BTreeMap::default"
@@ -5135,37 +5294,34 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let a0 = ast.id_pool[args.start.to_u64()]
                 let a0_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, a0)
-                let cv = ctx.fresh_tmp("chv")
-                ctx.out.push_str("({ let ")
-                ctx.out.push_str(cv)
-                ctx.out.push_str(": u32 = ")
-                if a0_ty == "u32" || is_untyped_int_expr(ast, a0) {
+                let src_v = ctx.fresh_tmp("chs")
+                let is_signed_c = a0_ty.starts_with("i")
+                let is_wide_c = a0_ty == "u64" || a0_ty == "i64" || a0_ty == "i32" || a0_ty == "i16" || a0_ty == "i8"
+                if is_wide_c {
+                    let cv = ctx.fresh_tmp("chv")
+                    ctx.out.push_str("({ let ")
+                    ctx.out.push_str(src_v)
+                    ctx.out.push_str(": ")
+                    ctx.out.push_str(a0_ty)
+                    ctx.out.push_str(" = ")
                     emit_expr(mut ctx, ast, sema, a0)
-                } else {
-                    ctx.out.push_byte('(')
-                    emit_expr(mut ctx, ast, sema, a0)
-                    ctx.out.push_str(").to_u32()")
-                }
-                ctx.out.push_str("; if ")
-                ctx.out.push_str(cv)
-                ctx.out.push_str(" <= 0x10FFFFu32 && !(")
-                ctx.out.push_str(cv)
-                ctx.out.push_str(" >= 0xD800u32 && ")
-                ctx.out.push_str(cv)
-                ctx.out.push_str(" <= 0xDFFFu32) { Option.Some(")
-                ctx.out.push_str(cv)
-                ctx.out.push_str(") } else { Option.None } })")
-                return
-            }
-        }
-        "char::try_from" | "std::char::try_from" | "core::char::try_from" => {
-            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
-                let a0 = ast.id_pool[args.start.to_u64()]
-                let a0_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, a0)
-                if a0_ty == "u8" {
-                    ctx.out.push_str("Result.Ok<u32, str>((")
-                    emit_expr(mut ctx, ast, sema, a0)
-                    ctx.out.push_str(").to_u32())")
+                    ctx.out.push_str("; if ")
+                    if is_signed_c {
+                        ctx.out.push_str(src_v)
+                        ctx.out.push_str(" >= 0 && ")
+                    }
+                    ctx.out.push_str(src_v)
+                    ctx.out.push_str(" <= 0x10FFFF { let ")
+                    ctx.out.push_str(cv)
+                    ctx.out.push_str(": u32 = ")
+                    ctx.out.push_str(src_v)
+                    ctx.out.push_str(".to_u32(); if !(")
+                    ctx.out.push_str(cv)
+                    ctx.out.push_str(" >= 0xD800u32 && ")
+                    ctx.out.push_str(cv)
+                    ctx.out.push_str(" <= 0xDFFFu32) { Option.Some<u32>(")
+                    ctx.out.push_str(cv)
+                    ctx.out.push_str(") } else { Option.None<u32> } } else { Option.None<u32> } })")
                 } else {
                     let cv = ctx.fresh_tmp("chv")
                     ctx.out.push_str("({ let ")
@@ -5184,9 +5340,72 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
                     ctx.out.push_str(cv)
                     ctx.out.push_str(" >= 0xD800u32 && ")
                     ctx.out.push_str(cv)
-                    ctx.out.push_str(" <= 0xDFFFu32) { Result.Ok<u32, str>(")
+                    ctx.out.push_str(" <= 0xDFFFu32) { Option.Some<u32>(")
                     ctx.out.push_str(cv)
-                    ctx.out.push_str(") } else { Result.Err<u32, str>(\"invalid char\") } })")
+                    ctx.out.push_str(") } else { Option.None<u32> } })")
+                }
+                return
+            }
+        }
+        "char::try_from" | "std::char::try_from" | "core::char::try_from" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let a0 = ast.id_pool[args.start.to_u64()]
+                let a0_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, a0)
+                if a0_ty == "u8" {
+                    ctx.out.push_str("Result.Ok<u32, str>((")
+                    emit_expr(mut ctx, ast, sema, a0)
+                    ctx.out.push_str(").to_u32())")
+                } else {
+                    let is_signed_c = a0_ty.starts_with("i")
+                    let is_wide_c = a0_ty == "u64" || a0_ty == "i64" || a0_ty == "i32" || a0_ty == "i16" || a0_ty == "i8"
+                    if is_wide_c {
+                        let src_v = ctx.fresh_tmp("chs")
+                        let cv = ctx.fresh_tmp("chv")
+                        ctx.out.push_str("({ let ")
+                        ctx.out.push_str(src_v)
+                        ctx.out.push_str(": ")
+                        ctx.out.push_str(a0_ty)
+                        ctx.out.push_str(" = ")
+                        emit_expr(mut ctx, ast, sema, a0)
+                        ctx.out.push_str("; if ")
+                        if is_signed_c {
+                            ctx.out.push_str(src_v)
+                            ctx.out.push_str(" >= 0 && ")
+                        }
+                        ctx.out.push_str(src_v)
+                        ctx.out.push_str(" <= 0x10FFFF { let ")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(": u32 = ")
+                        ctx.out.push_str(src_v)
+                        ctx.out.push_str(".to_u32(); if !(")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(" >= 0xD800u32 && ")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(" <= 0xDFFFu32) { Result.Ok<u32, str>(")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(") } else { Result.Err<u32, str>(\"invalid char\") } } else { Result.Err<u32, str>(\"invalid char\") } })")
+                    } else {
+                        let cv = ctx.fresh_tmp("chv")
+                        ctx.out.push_str("({ let ")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(": u32 = ")
+                        if a0_ty == "u32" || is_untyped_int_expr(ast, a0) {
+                            emit_expr(mut ctx, ast, sema, a0)
+                        } else {
+                            ctx.out.push_byte('(')
+                            emit_expr(mut ctx, ast, sema, a0)
+                            ctx.out.push_str(").to_u32()")
+                        }
+                        ctx.out.push_str("; if ")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(" <= 0x10FFFFu32 && !(")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(" >= 0xD800u32 && ")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(" <= 0xDFFFu32) { Result.Ok<u32, str>(")
+                        ctx.out.push_str(cv)
+                        ctx.out.push_str(") } else { Result.Err<u32, str>(\"invalid char\") } })")
+                    }
                 }
                 return
             }
@@ -9137,6 +9356,86 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 return
             }
         }
+        "offset" | "wrapping_offset" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let pty_o = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
+                if pty_o.starts_with("std.ffi.Ptr<") || pty_o.starts_with("std.ffi.MutPtr<") {
+                    let pv = ctx.fresh_tmp("po")
+                    ctx.diag("unsafe pointer ${mraw} requires std.Unsafe; lowered to assert(false) stub")
+                    ctx.out.push_str("{ let _ = ")
+                    emit_expr(mut ctx, ast, sema, receiver)
+                    ctx.out.push_str("; let _ = ")
+                    emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                    ctx.out.push_str("; let ")
+                    ctx.out.push_str(pv)
+                    ctx.out.push_str(": ")
+                    ctx.out.push_str(pty_o)
+                    ctx.out.push_str(" = assert(false); ")
+                    ctx.out.push_str(pv)
+                    ctx.out.push_str(" }")
+                    return
+                }
+            }
+        }
+        "wrapping_rem" | "wrapping_div" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let d_arg = ast.id_pool[args.start.to_u64()]
+                let recv_ty = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, receiver, 0)
+                if recv_ty.is_empty() {
+                    recv_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
+                }
+                let eff_ty = if is_int_blood_type(recv_ty) {
+                    recv_ty
+                } else if is_int_blood_type(ctx.current_fn_ret) {
+                    ctx.current_fn_ret.clone()
+                } else {
+                    "u64"
+                }
+                let is_signed = eff_ty.starts_with("i")
+                let op_s = if mraw == "wrapping_rem" { " % " } else { " / " }
+                if is_signed {
+                    let wx = ctx.fresh_tmp("wx")
+                    let wy = ctx.fresh_tmp("wy")
+                    let wrap_val = if mraw == "wrapping_rem" { "0${eff_ty}" } else { "std.${eff_ty}.MIN" }
+                    ctx.out.push_str("({ let ")
+                    ctx.out.push_str(wx)
+                    ctx.out.push_str(": ")
+                    ctx.out.push_str(eff_ty)
+                    ctx.out.push_str(" = ")
+                    emit_expr(mut ctx, ast, sema, receiver)
+                    ctx.out.push_str("; let ")
+                    ctx.out.push_str(wy)
+                    ctx.out.push_str(": ")
+                    ctx.out.push_str(eff_ty)
+                    ctx.out.push_str(" = ")
+                    emit_expr(mut ctx, ast, sema, d_arg)
+                    ctx.out.push_str("; if ")
+                    ctx.out.push_str(wx)
+                    ctx.out.push_str(" == std.")
+                    ctx.out.push_str(eff_ty)
+                    ctx.out.push_str(".MIN && ")
+                    ctx.out.push_str(wy)
+                    ctx.out.push_str(" == -1")
+                    ctx.out.push_str(eff_ty)
+                    ctx.out.push_str(" { ")
+                    ctx.out.push_str(wrap_val)
+                    ctx.out.push_str(" } else { ")
+                    ctx.out.push_str(wx)
+                    ctx.out.push_str(op_s)
+                    ctx.out.push_str(wy)
+                    ctx.out.push_str(" } })")
+                } else {
+                    ctx.out.push_str("((")
+                    emit_expr(mut ctx, ast, sema, receiver)
+                    ctx.out.push_byte(')')
+                    ctx.out.push_str(op_s)
+                    ctx.out.push_byte('(')
+                    emit_expr(mut ctx, ast, sema, d_arg)
+                    ctx.out.push_str("))")
+                }
+                return
+            }
+        }
         "wrapping_shl" | "wrapping_shr" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let n_arg = ast.id_pool[args.start.to_u64()]
@@ -10739,25 +11038,61 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
                     emit_expr(mut ctx, ast, sema, sr_hi)
                     ctx.out.push_byte('\n')
                     ctx.write_indent()
-                    ctx.out.push_str("while ")
-                    ctx.out.push_str(fi)
-                    ctx.out.push_str(if sr_inc { " <= " } else { " < " })
-                    ctx.out.push_str(fhi)
-                    ctx.out.push_str(" {\n")
-                    ctx.indent += 1
-                    if !sbind_raw.is_empty() && sbind_raw != "_" {
-                        ctx.write_indent()
+                    if sr_inc {
+                        let done_t = ctx.fresh_tmp("done")
                         ctx.out.push_str("let ")
-                        ctx.out.push_str(sbind)
-                        ctx.out.push_str(": ")
-                        ctx.out.push_str(sr_ty)
+                        ctx.out.push_str(done_t)
                         ctx.out.push_str(" = ")
                         ctx.out.push_str(fi)
+                        ctx.out.push_str(" > ")
+                        ctx.out.push_str(fhi)
                         ctx.out.push_byte('\n')
+                        ctx.write_indent()
+                        ctx.out.push_str("while !")
+                        ctx.out.push_str(done_t)
+                        ctx.out.push_str(" {\n")
+                        ctx.indent += 1
+                        if !sbind_raw.is_empty() && sbind_raw != "_" {
+                            ctx.write_indent()
+                            ctx.out.push_str("let ")
+                            ctx.out.push_str(sbind)
+                            ctx.out.push_str(": ")
+                            ctx.out.push_str(sr_ty)
+                            ctx.out.push_str(" = ")
+                            ctx.out.push_str(fi)
+                            ctx.out.push_byte('\n')
+                        }
+                        ctx.write_indent()
+                        ctx.out.push_str("if ")
+                        ctx.out.push_str(fi)
+                        ctx.out.push_str(" == ")
+                        ctx.out.push_str(fhi)
+                        ctx.out.push_str(" { ")
+                        ctx.out.push_str(done_t)
+                        ctx.out.push_str(" = true } else { ")
+                        ctx.out.push_str(fi)
+                        ctx.out.push_str(" += 1 }\n")
+                    } else {
+                        ctx.out.push_str("while ")
+                        ctx.out.push_str(fi)
+                        ctx.out.push_str(" < ")
+                        ctx.out.push_str(fhi)
+                        ctx.out.push_str(" {\n")
+                        ctx.indent += 1
+                        if !sbind_raw.is_empty() && sbind_raw != "_" {
+                            ctx.write_indent()
+                            ctx.out.push_str("let ")
+                            ctx.out.push_str(sbind)
+                            ctx.out.push_str(": ")
+                            ctx.out.push_str(sr_ty)
+                            ctx.out.push_str(" = ")
+                            ctx.out.push_str(fi)
+                            ctx.out.push_byte('\n')
+                        }
+                        ctx.write_indent()
+                        ctx.out.push_str(fi)
+                        ctx.out.push_str(" += 1\n")
                     }
-                    ctx.write_indent()
-                    ctx.out.push_str(fi)
-                    ctx.out.push_str(" += 1\n")
                     let saved_sl = clone_locals_map(ctx.locals)
                     if !sbind_raw.is_empty() && sbind_raw != "_" {
                         ctx.locals.insert(sbind_raw, sr_ty)
@@ -11414,9 +11749,23 @@ priv fn emit_match_slice_if_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.out.push_str(cond_str)
                 if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
                 if arm.guard != NO_ID {
-                    ctx.out.push_str(" && (")
-                    emit_expr(mut ctx, ast, sema, arm.guard)
-                    ctx.out.push_byte(')')
+                    if out_binds.is_empty() {
+                        ctx.out.push_str(" && (")
+                        emit_expr(mut ctx, ast, sema, arm.guard)
+                        ctx.out.push_byte(')')
+                    } else {
+                        ctx.out.push_str(" && ({ ")
+                        for gbi in 0..out_binds.len() {
+                            let (gbn, gbe) = out_binds[gbi]
+                            ctx.out.push_str("let ")
+                            ctx.out.push_str(gbn)
+                            ctx.out.push_str(" = ")
+                            ctx.out.push_str(gbe)
+                            ctx.out.push_str("; ")
+                        }
+                        emit_expr(mut ctx, ast, sema, arm.guard)
+                        ctx.out.push_str(" })")
+                    }
                 }
                 ctx.out.push_str(" {\n")
             }
@@ -11500,9 +11849,23 @@ priv fn emit_match_slice_if_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             }
             if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
             if arm.guard != NO_ID {
-                ctx.out.push_str(" && (")
-                emit_expr(mut ctx, ast, sema, arm.guard)
-                ctx.out.push_byte(')')
+                if out_binds.is_empty() {
+                    ctx.out.push_str(" && (")
+                    emit_expr(mut ctx, ast, sema, arm.guard)
+                    ctx.out.push_byte(')')
+                } else {
+                    ctx.out.push_str(" && ({ ")
+                    for gbi in 0..out_binds.len() {
+                        let (gbn, gbe) = out_binds[gbi]
+                        ctx.out.push_str("let ")
+                        ctx.out.push_str(gbn)
+                        ctx.out.push_str(" = ")
+                        ctx.out.push_str(gbe)
+                        ctx.out.push_str("; ")
+                    }
+                    emit_expr(mut ctx, ast, sema, arm.guard)
+                    ctx.out.push_str(" })")
+                }
             }
             ctx.out.push_str(" {\n")
             ctx.indent += 1

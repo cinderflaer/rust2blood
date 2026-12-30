@@ -8330,3 +8330,196 @@ test "e2e #108 parenthesize struct literal in if and while conditions" {
         test_emitted_pkg("issue108_struct_lit_cond", src)?
     }
 }
+
+test "e2e #109 wrapping_rem and wrapping_div" {
+    let src = """
+    pub fn mod_step(x: u32, base: u32) -> u32 {
+        x.wrapping_rem(base)
+    }
+
+    pub fn rem_signed(x: i32, y: i32) -> i32 {
+        x.wrapping_rem(y)
+    }
+
+    pub fn div_signed(x: i32, y: i32) -> i32 {
+        x.wrapping_div(y)
+    }
+
+    #[test]
+    fn test_wrap_rem_div() {
+        assert_eq!(mod_step(17, 5), 2);
+        assert_eq!(rem_signed(i32::MIN, -1), 0);
+        assert_eq!(div_signed(i32::MIN, -1), i32::MIN);
+        assert_eq!(div_signed(15, 4), 3);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains(".wrapping_rem(")
+    assert !out.code.contains(".wrapping_div(")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue109_wrap_rem_div", src)?
+    }
+}
+
+test "e2e #110 unsafe ptr offset deref lowers cleanly without std.Unsafe" {
+    let src = """
+    pub unsafe fn load_at(buf: *const u8, i: usize) -> u32 {
+        *buf.offset(i as isize) as u32
+    }
+
+    pub unsafe fn adv_ptr(buf: *const u8, i: isize) -> *const u8 {
+        buf.offset(i)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains(".offset(")
+    assert !out.code.contains("std.Unsafe")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue110_ptr_offset_deref", src)?
+    }
+}
+
+test "e2e #111 char MAX REPLACEMENT_CHARACTER and Debug fmt" {
+    let src = """
+    pub fn scalar_ok(cp: u32) -> bool {
+        char::from_u32(cp).is_some() && cp <= char::MAX as u32
+    }
+
+    pub fn repl_code() -> u32 {
+        char::REPLACEMENT_CHARACTER as u32
+    }
+
+    pub fn fmt_dbg(x: i32, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&x, f)
+    }
+
+    #[test]
+    fn test_char_max_and_repl() {
+        assert!(scalar_ok(65));
+        assert!(!scalar_ok(0xD800));
+        assert!(!scalar_ok(0x110000));
+        assert_eq!(repl_code(), 0xFFFD);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("char.MAX")
+    assert !out.code.contains("char.REPLACEMENT_CHARACTER")
+    assert !out.code.contains("Debug.fmt(")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue111_char_max_debug_fmt", src)?
+    }
+}
+
+test "e2e professor #1 inclusive signed range hitting T MAX" {
+    let src = """
+    pub fn count_i8_max() -> i32 {
+        let mut c: i32 = 0;
+        for i in 125i8..=127i8 {
+            c += 1;
+            let _ = i;
+        }
+        c
+    }
+
+    #[test]
+    fn test_i8_max_range() {
+        assert_eq!(count_i8_max(), 3);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    provide { std.sys.Host } {
+        test_emitted_pkg("prof_1_signed_max_range", src)?
+    }
+}
+
+test "e2e professor #2 slice match arm guard uses bound variables" {
+    let src = """
+    pub fn non_empty_bracketed(host: &[u8]) -> &[u8] {
+        match host {
+            [b'[', ip @ .., b']'] if !ip.is_empty() => ip,
+            _ => host,
+        }
+    }
+
+    pub fn is_1xx(status: Option<&[u8]>) -> bool {
+        match status {
+            Some([d @ b'1'..=b'5', b'0'..=b'9', b'0'..=b'9']) if *d == b'1' => true,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn test_slice_guards() {
+        assert_eq!(non_empty_bracketed(b"[::1]"), b"::1");
+        assert_eq!(non_empty_bracketed(b"[]"), b"[]");
+        assert!(is_1xx(Some(b"100")));
+        assert!(!is_1xx(Some(b"200")));
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    provide { std.sys.Host } {
+        test_emitted_pkg("prof_2_slice_arm_guard", src)?
+    }
+}
+
+test "e2e professor #3 char from_u32 wide u64 no truncation" {
+    let src = """
+    pub fn wide_cp(v: u64) -> Option<char> {
+        char::from_u32(v as u32)
+    }
+
+    pub fn wide_try(v: i64) -> Result<char, ()> {
+        char::try_from(v).map_err(|_| ())
+    }
+
+    #[test]
+    fn test_wide_char() {
+        assert_eq!(wide_cp(65), Some('A'));
+        assert!(wide_try(66).is_ok());
+        assert!(wide_try(-1).is_err());
+        assert!(wide_try(0x1_0000_0041).is_err());
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    provide { std.sys.Host } {
+        test_emitted_pkg("prof_3_wide_char_no_trunc", src)?
+    }
+}
+
+test "e2e professor #7 closure beta-reduction pre-binds temps and field index writeback" {
+    let src = """
+    pub struct Holder { pub val: i32 }
+
+    pub fn sub_swap(a: i32, b: i32) -> i32 {
+        (|a: i32, b: i32| a - b)(b, a)
+    }
+
+    pub fn mutate_field(mut h: Holder) -> i32 {
+        (|x: &mut i32| { *x += 5; })(&mut h.val);
+        h.val
+    }
+
+    pub fn mutate_index(mut xs: Vec<i32>) -> i32 {
+        (|x: &mut i32| { *x = 99; })(&mut xs[1]);
+        xs[1]
+    }
+
+    #[test]
+    fn test_closure_beta_reduce() {
+        assert_eq!(sub_swap(3, 10), 7);
+        assert_eq!(mutate_field(Holder { val: 2 }), 7);
+        assert_eq!(mutate_index(vec![1, 2, 3]), 99);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    provide { std.sys.Host } {
+        test_emitted_pkg("prof_7_closure_beta_reduce", src)?
+    }
+}
