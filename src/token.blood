@@ -98,6 +98,7 @@ pub enum TokKind {
     Dot
     DotDot
     DotDotEq
+    DotDotDot
     Arrow
     FatArrow
     Question

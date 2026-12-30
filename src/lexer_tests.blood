@@ -74,3 +74,22 @@ test "lex edition 2024 c-strings strip c prefix" {
     assert str_lits[0] == "\"hello\""
     assert raw_lits.len() == 2
 }
+
+test "lex dotdotdot distinct from dotdot and dotdoteq" {
+    let src = "'A'...'Z' 0..=10 0..10 fn f(x: *const u8, ...);"
+    let toks = lex(src)
+    let dotdot: u64 = 0
+    let dotdoteq: u64 = 0
+    let dotdotdot: u64 = 0
+    for t in toks {
+        match t.kind {
+            .DotDot => { dotdot += 1 }
+            .DotDotEq => { dotdoteq += 1 }
+            .DotDotDot => { dotdotdot += 1 }
+            _ => {}
+        }
+    }
+    assert dotdot == 1
+    assert dotdoteq == 1
+    assert dotdotdot == 2
+}

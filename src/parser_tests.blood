@@ -365,3 +365,181 @@ pub fn let_chains_and_slices(a: Option<i32>, b: Option<i32>, xs: &[i32]) -> i32 
     assert ast.parse_errors.len() == 0
     assert ast.fns.len() == 1
 }
+
+priv fn check_parser_pkg(name: str, rust_src: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let opts = TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: true
+        emit_docs: true
+        strict: false
+    }
+    let out = transpile_source(rust_src.clone(), opts)
+    let td = std.r#test.TempDir.with_prefix("r2b_parser_${name}")?
+    let dir = td.path().clone()
+    let src_dir = std.path.join(dir, "src")
+    defer { td.close_quiet() }
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e\"\n}\n")?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), out.code)?
+    let cmd = std.sys.command("blood")
+    cmd.args.push("check")
+    cmd.cwd = dir
+    let ok = true
+    let err_msg = ""
+    let _res = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = output.stderr.clone()
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood check"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(out.code)
+        dbg(err_msg)
+        assert false
+    }
+}
+
+test "parse issue 61 inclusive ellipsis range patterns and variadic" {
+    let src = """
+pub const LO: u32 = 10;
+pub const HI: u32 = 20;
+pub fn is_ascii_alpha(c: char) -> bool {
+    match c {
+        'A'...'Z' | 'a'...'z' => true,
+        _ => false,
+    }
+}
+pub fn classify(n: u32) -> i32 {
+    match n {
+        ...4 => 1,
+        LO...HI => 2,
+        _ => 0,
+    }
+}
+pub type CVar = unsafe extern "C" fn(fmt: *const u8, ...) -> i32;
+pub fn c_var_sig(fmt: *const u8, ...) -> i32 { 0 }
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.len() == 0
+    let inclusive_ranges: u64 = 0
+    for p in ast.pats {
+        if p.kind is .Range { lo: _, hi: _, inclusive } && inclusive {
+            inclusive_ranges += 1
+        }
+    }
+    assert inclusive_ranges == 4
+
+    let e2e_src = """
+pub fn is_ascii_alpha(c: char) -> bool {
+    match c {
+        'A'...'Z' | 'a'...'z' => true,
+        _ => false,
+    }
+}
+"""
+    let opts = TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: false
+        emit_docs: false
+        strict: false
+    }
+    let out = transpile_source(e2e_src.clone(), opts)
+    assert out.parse_errors.len() == 0
+    assert out.code.contains("_m_0 >= 'A' && _m_0 <= 'Z'")
+    assert out.code.contains("_m_0 >= 'a' && _m_0 <= 'z'")
+    provide { std.sys.Host } {
+        check_parser_pkg("issue_61_ellipsis_range", e2e_src)?
+    }
+}
+
+test "parse issue 56 generic struct turbofish literal" {
+    let src = """
+struct BitBuffer<T> {
+    bit_buffer: T,
+    bits_in: u32,
+}
+impl BitBuffer<u64> {
+    fn flush(&mut self) -> u64 { self.bit_buffer }
+}
+fn make(v: u64) -> BitBuffer<u64> {
+    BitBuffer::<u64> { bit_buffer: v, bits_in: 0 }
+}
+"""
+    let ast = parse_rust(src.clone())
+    assert ast.parse_errors.len() == 0
+    assert ast.impls.len() == 1
+    assert span_str(ast.src, ast.tys[ast.impls[0].target_ty.to_u64()].span) == "BitBuffer<u64>"
+    let found_struct_lit = false
+    for e in ast.exprs {
+        if e.kind is .StructLit { path, fields: _, rest: _ } {
+            assert span_str(ast.src, path) == "BitBuffer"
+            found_struct_lit = true
+        }
+    }
+    assert found_struct_lit
+
+    let opts = TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: false
+        emit_docs: false
+        strict: false
+    }
+    let out = transpile_source(src.clone(), opts)
+    assert out.parse_errors.len() == 0
+    assert out.code.contains("BitBuffer { bit_buffer: v, bits_in: 0 }")
+    assert out.code.contains("priv fn BitBuffer.flush(mut val: BitBuffer<u64>) -> u64")
+    provide { std.sys.Host } {
+        check_parser_pkg("issue_56_turbofish_struct_lit", src)?
+    }
+}
+
+test "parse issue 56 qualified and enum turbofish struct literals" {
+    let mod_src = """
+mod m {
+    pub struct BitBuffer<T> { pub bit_buffer: T, pub bits_in: u32 }
+}
+fn make(v: u64) -> m::BitBuffer<u64> {
+    m::BitBuffer::<u64> { bit_buffer: v, bits_in: 0 }
+}
+"""
+    let mod_ast = parse_rust(mod_src)
+    assert mod_ast.parse_errors.len() == 0
+    let found_mod = false
+    for e in mod_ast.exprs {
+        if e.kind is .StructLit { path, fields: _, rest: _ } {
+            assert span_str(mod_ast.src, path) == "m::BitBuffer"
+            found_mod = true
+        }
+    }
+    assert found_mod
+
+    let enum_src = """
+enum Wrapper<T> {
+    SomeVal { x: T },
+}
+impl Wrapper<u64> {
+    fn get(&self) -> u64 { 0 }
+}
+fn make(v: u64) -> Wrapper<u64> {
+    Wrapper::<u64>::SomeVal { x: v }
+}
+"""
+    let enum_ast = parse_rust(enum_src)
+    assert enum_ast.parse_errors.len() == 0
+    assert enum_ast.impls.len() == 1
+    assert span_str(enum_ast.src, enum_ast.tys[enum_ast.impls[0].target_ty.to_u64()].span) == "Wrapper<u64>"
+    let found_enum = false
+    for e in enum_ast.exprs {
+        if e.kind is .StructLit { path, fields: _, rest: _ } {
+            assert span_str(enum_ast.src, path) == "Wrapper::<u64>::SomeVal"
+            found_enum = true
+        }
+    }
+    assert found_enum
+}

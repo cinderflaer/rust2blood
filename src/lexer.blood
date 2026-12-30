@@ -363,6 +363,7 @@ pub fn lex(src: str) -> Vec<Token> {
             }
             '.' => {
                 if b1 == '.' && b2 == '=' { kind = .DotDotEq; width = 3 }
+                else if b1 == '.' && b2 == '.' { kind = .DotDotDot; width = 3 }
                 else if b1 == '.' { kind = .DotDot; width = 2 }
                 else { kind = .Dot }
             }

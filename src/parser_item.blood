@@ -313,9 +313,8 @@ pub fn Parser.parse_fn_params(mut p: Parser) -> IdRange {
             continue
         }
         // Variadic `...`
-        if p.peek_kind() is .DotDot {
+        if p.peek_kind() is .DotDotDot {
             let _ = p.bump()
-            p.eat(.Dot)
             p.eat(.Comma)
             continue
         }

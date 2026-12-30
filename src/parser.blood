@@ -725,8 +725,7 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             p.expect(.LParen, "expected `(` in fn pointer type")
             while !p.is_eof() && !(p.peek_kind() is .RParen) {
                 // C variadic `...` in fn pointer type
-                if p.peek_kind() is .DotDot && p.peek_kind_at(1) is .Dot {
-                    let _ = p.bump()
+                if p.peek_kind() is .DotDotDot {
                     let _ = p.bump()
                     p.eat(.Comma)
                     break
@@ -914,8 +913,8 @@ pub fn Parser.parse_pat(mut p: Parser) -> u32 {
 pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
     let start = p.peek().start
     let k = p.peek_kind()
-    // Half-open range pattern `..=hi` / `..hi` or rest pattern `..`
-    if k is .DotDotEq {
+    // Half-open range pattern `..=hi` / `...hi` / `..hi` or rest pattern `..`
+    if k is .DotDotEq || k is .DotDotDot {
         let _ = p.bump()
         let hi = p.parse_pat_lit_expr()
         return p.ast.push_pat(Pat { kind: .Range { lo: NO_ID, hi, inclusive: true }, span: p.span_from(start) })
@@ -974,8 +973,8 @@ pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
     // Literal or range pattern (including negative numeric literals)
     if k is .IntLit || k is .FloatLit || k is .CharLit || k is .ByteLit || k is .StrLit || k is .RawStrLit || k is .ByteStrLit || k is .KwTrue || k is .KwFalse || k is .Minus {
         let lit_expr = p.parse_pat_lit_expr()
-        if p.peek_kind() is .DotDotEq || p.peek_kind() is .DotDot {
-            let inclusive = p.peek_kind() is .DotDotEq
+        if p.peek_kind() is .DotDotEq || p.peek_kind() is .DotDotDot || p.peek_kind() is .DotDot {
+            let inclusive = p.peek_kind() is .DotDotEq || p.peek_kind() is .DotDotDot
             let _ = p.bump()
             let hi = p.parse_pat_lit_expr()
             return p.ast.push_pat(Pat { kind: .Range { lo: lit_expr, hi, inclusive }, span: p.span_from(start) })
@@ -1016,9 +1015,9 @@ pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
         if text == "_" {
             return p.ast.push_pat(Pat { kind: .Wild, span: p.span_from(start) })
         }
-        // Range pattern starting with a const path: `MIN..=MAX`
-        if p.peek_kind() is .DotDotEq || p.peek_kind() is .DotDot {
-            let inclusive = p.peek_kind() is .DotDotEq
+        // Range pattern starting with a const path: `MIN..=MAX` / `MIN...MAX`
+        if p.peek_kind() is .DotDotEq || p.peek_kind() is .DotDotDot || p.peek_kind() is .DotDot {
+            let inclusive = p.peek_kind() is .DotDotEq || p.peek_kind() is .DotDotDot
             let _ = p.bump()
             let lo_e = p.ast.push_expr(Expr { kind: .Path { path, turbofish: empty_range() }, span: path })
             let hi_e = p.parse_pat_lit_expr()
