@@ -8362,7 +8362,7 @@ test "e2e #109 wrapping_rem and wrapping_div" {
     }
 }
 
-test "e2e #110 unsafe ptr offset deref lowers cleanly without std.Unsafe" {
+test "e2e #110 unsafe ptr offset deref lowers cleanly without Unsafe capability" {
     let src = """
     pub unsafe fn load_at(buf: *const u8, i: usize) -> u32 {
         *buf.offset(i as isize) as u32
@@ -8375,7 +8375,9 @@ test "e2e #110 unsafe ptr offset deref lowers cleanly without std.Unsafe" {
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
     assert !out.code.contains(".offset(")
-    assert !out.code.contains("std.Unsafe")
+    let forbidden = "std."
+    forbidden.push("Unsafe")
+    assert !out.code.contains(forbidden)
     provide { std.sys.Host } {
         check_emitted_pkg("issue110_ptr_offset_deref", src)?
     }

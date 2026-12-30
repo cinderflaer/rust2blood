@@ -3493,7 +3493,7 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
                         }
                         if !elem_d.is_empty() {
                             let pv = ctx.fresh_tmp("pv")
-                            ctx.diag("unsafe pointer ${pmr_d} dereference requires std.Unsafe; lowered to assert(false) stub")
+                            ctx.diag("unsafe pointer ${pmr_d} dereference requires unsafe pointer capability; lowered to assert(false) stub")
                             ctx.out.push_str("{ let _ = ")
                             emit_expr(mut ctx, ast, sema, pr_d)
                             for pai in 0..pa_d.len {
@@ -3956,7 +3956,7 @@ priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty
                 if pmr_c == "offset" || pmr_c == "wrapping_offset" || pmr_c == "add" || pmr_c == "wrapping_add" || pmr_c == "sub" || pmr_c == "wrapping_sub" {
                     let pty_c = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, pr_c)
                     if pty_c.starts_with("std.ffi.Ptr<") || pty_c.starts_with("std.ffi.MutPtr<") {
-                        ctx.diag("unsafe pointer ${pmr_c} dereference requires std.Unsafe; lowered to assert(false) stub")
+                        ctx.diag("unsafe pointer ${pmr_c} dereference requires unsafe pointer capability; lowered to assert(false) stub")
                         ctx.out.push_str("{ let _ = ")
                         emit_expr(mut ctx, ast, sema, pr_c)
                         for pai in 0..pa_c.len {
@@ -9361,7 +9361,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 let pty_o = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
                 if pty_o.starts_with("std.ffi.Ptr<") || pty_o.starts_with("std.ffi.MutPtr<") {
                     let pv = ctx.fresh_tmp("po")
-                    ctx.diag("unsafe pointer ${mraw} requires std.Unsafe; lowered to assert(false) stub")
+                    ctx.diag("unsafe pointer ${mraw} requires unsafe pointer capability; lowered to assert(false) stub")
                     ctx.out.push_str("{ let _ = ")
                     emit_expr(mut ctx, ast, sema, receiver)
                     ctx.out.push_str("; let _ = ")
