@@ -468,3 +468,71 @@ test "issue 93 static byte slice return lowers to owned Vec<u8> avoiding view_es
         check_items_emitted_pkg("issue93_static_slice_ret", src)?
     }
 }
+
+test "issue 100 FnMut callback strips crate:: prefix and uses valid callable syntax" {
+    let src = """
+    pub struct Error;
+    pub fn decode_with<T>(f: impl FnMut(&[u8]) -> Result<T, crate::Error>, data: &[u8]) -> Result<T, Error> {
+        f(data)
+    }
+    pub fn decode_where<T, F>(mut f: F, data: &[u8]) -> Result<T, Error>
+    where
+        F: FnMut(&[u8]) -> Result<T, crate::Error>,
+    {
+        f(data)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("crate.Error")
+    assert !out.code.contains("|mut [u8]|")
+    assert out.code.contains("([u8]) -> Result<T, Error>")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue100_fnmut_crate_error", src)?
+    }
+}
+
+test "issue 102 external const-generic brace expr ArrayVec<f64, { VectorSize::MAX }> stripped" {
+    let src = """
+    pub struct ArrayVec<T> { pub items: Vec<T> }
+    pub enum VecVal {
+        F64(ArrayVec<f64, { VectorSize::MAX }>),
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("MAX }")
+    assert out.code.contains("F64(ArrayVec<f64>)")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue102_const_brace_generic", src)?
+    }
+}
+
+test "issue 105 fn ptr callback strips nested ref inside Result<&T>" {
+    let src = """
+    pub struct SliceRead;
+    impl SliceRead {
+        pub fn run<T>(result: fn(&Self, &[u8]) -> Result<&T, ()>, s: &Self, data: &[u8]) -> Result<T, ()> {
+            let _ = (result, s, data);
+            Err(())
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Result<&")
+    assert out.code.contains("fn(SliceRead, [u8]) -> Result<T, ()>")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue105_fnptr_nested_ref", src)?
+    }
+}
+
+test "issue 107 u128 struct field initialized with wide const literal lowers to (u64, u64)" {
+    let src = """
+    pub struct Params { pub p: u128 }
+    pub const FP128: Params = Params { p: 340282366920938462946865773367900766209 };
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub p: (u64, u64)")
+}

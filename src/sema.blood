@@ -56,7 +56,7 @@ priv fn is_const_generic_ast_ty_sema(ast: Ast, ty_id: u32) -> bool {
     if ast.tys[ty_id.to_u64()].kind is .Path { path, args } {
         if args.len == 0 {
             let s = span_str(ast.src, path).trim()
-            if s == "true" || s == "false" || s.starts_with("{") || s.starts_with("'") || s.starts_with("b'") {
+            if s == "true" || s == "false" || (s.starts_with("{") && s.ends_with("}")) || s.starts_with("'") || s.starts_with("b'") {
                 return true
             }
             if !s.is_empty() {
@@ -472,7 +472,11 @@ priv fn map_simple_rust_item_ty(raw: str) -> str {
                     else if b == ',' && angle == 0 && paren == 0 {
                         let part: view str = inner[seg_start..i]
                         let pt = part.trim()
-                        if !pt.is_empty() && !pt.starts_with("'") {
+                        let is_cg = pt == "true" || pt == "false" || pt == "_"
+                            || (pt.starts_with("{") && pt.ends_with("}"))
+                            || pt.starts_with("'") || pt.starts_with("b'")
+                            || (!pt.is_empty() && ((pt.byte(0) >= '0' && pt.byte(0) <= '9') || pt.byte(0) == '-'))
+                        if !pt.is_empty() && !pt.starts_with("'") && !is_cg {
                             if count > 0 { buf.push_str(", ") }
                             buf.push_str(map_simple_rust_item_ty(pt))
                             count += 1
@@ -482,7 +486,11 @@ priv fn map_simple_rust_item_ty(raw: str) -> str {
                 }
                 let tail: view str = inner[seg_start..inner.len()]
                 let tt = tail.trim()
-                if !tt.is_empty() && !tt.starts_with("'") {
+                let is_tail_cg = tt == "true" || tt == "false" || tt == "_"
+                    || (tt.starts_with("{") && tt.ends_with("}"))
+                    || tt.starts_with("'") || tt.starts_with("b'")
+                    || (!tt.is_empty() && ((tt.byte(0) >= '0' && tt.byte(0) <= '9') || tt.byte(0) == '-'))
+                if !tt.is_empty() && !tt.starts_with("'") && !is_tail_cg {
                     if count > 0 { buf.push_str(", ") }
                     buf.push_str(map_simple_rust_item_ty(tt))
                     count += 1
