@@ -352,3 +352,143 @@ test "iter issue 44 nested zip writeback base mid tail multi e2e" {
         check_iter_reg_run("issue44_nested_zip_wb", src) catch { std.sys.IoError { .. } => assert(false) }
     }
 }
+
+test "iter issue 65 custom iterator assoc type Item collect e2e" {
+    let src = """
+    pub struct Counter { cur: u32, end: u32 }
+    impl Iterator for Counter {
+        type Item = u32;
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.cur < self.end { let v = self.cur; self.cur += 1; Some(v) } else { None }
+        }
+    }
+    pub fn collect_all(c: Counter) -> Vec<u32> {
+        c.collect()
+    }
+    pub fn collect_turbo(c: Counter) -> Vec<u32> {
+        c.collect::<Vec<_>>()
+    }
+    pub fn collect_map(c: Counter) -> Vec<u32> {
+        c.map(|x| x + 1).collect::<Vec<_>>()
+    }
+    pub fn collect_filter(c: Counter) -> Vec<u32> {
+        c.filter(|x| *x % 2 == 0).collect::<Vec<_>>()
+    }
+    pub fn collect_let(c: Counter) -> usize {
+        let v = c.collect::<Vec<_>>();
+        v.len()
+    }
+    pub fn collect_rev(c: Counter) -> Vec<u32> {
+        c.rev().collect()
+    }
+
+    #[test]
+    fn test_issue_65_runtime() {
+        assert_eq!(collect_all(Counter { cur: 0, end: 4 }), vec![0u32, 1, 2, 3]);
+        assert_eq!(collect_turbo(Counter { cur: 2, end: 5 }), vec![2u32, 3, 4]);
+        assert_eq!(collect_map(Counter { cur: 1, end: 4 }), vec![2u32, 3, 4]);
+        assert_eq!(collect_filter(Counter { cur: 0, end: 6 }), vec![0u32, 2, 4]);
+        assert_eq!(collect_let(Counter { cur: 10, end: 13 }), 3);
+        assert_eq!(collect_rev(Counter { cur: 1, end: 4 }), vec![3u32, 2, 1]);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_reg_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains("Vec<Item>"))
+    assert(!out.code.contains("Self::Item"))
+    provide { std.sys.Host } {
+        check_iter_reg_run("issue65_assoc_item", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter issue 67 char from_u32 try_from adapters e2e" {
+    let src = """
+    pub fn map_from_u32(xs: &[u32]) -> Vec<Option<char>> {
+        xs.iter().copied().map(char::from_u32).collect()
+    }
+    pub fn fm_from_u32(xs: &[u32]) -> Vec<char> {
+        xs.iter().copied().filter_map(char::from_u32).collect()
+    }
+    pub fn fm_core_from_u32(xs: &[u32]) -> Vec<char> {
+        xs.iter().copied().filter_map(::core::char::from_u32).collect()
+    }
+    pub fn map_from_u32_unchecked(xs: &[u32]) -> Vec<char> {
+        xs.iter().copied().map(char::from_u32_unchecked).collect()
+    }
+    pub fn fm_try_from_u32(xs: &[u32]) -> Vec<char> {
+        xs.iter().copied().map(char::try_from).filter_map(|r| r.ok()).collect::<Vec<_>>()
+    }
+    pub fn fm_try_from_u8(xs: &[u8]) -> Vec<char> {
+        xs.iter().copied().map(char::try_from).filter_map(|r| r.ok()).collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn test_issue_67_runtime() {
+        let vals = [65u32, 0xD800u32, 66u32, 0x110000u32, 67u32];
+        assert_eq!(fm_from_u32(&vals), vec!['A', 'B', 'C']);
+        assert_eq!(fm_core_from_u32(&vals), vec!['A', 'B', 'C']);
+        assert_eq!(map_from_u32(&vals), vec![Some('A'), None, Some('B'), None, Some('C')]);
+        assert_eq!(map_from_u32_unchecked(&[65u32, 66u32]), vec!['A', 'B']);
+        assert_eq!(fm_try_from_u32(&vals), vec!['A', 'B', 'C']);
+        assert_eq!(fm_try_from_u8(&[65u8, 66u8, 67u8]), vec!['A', 'B', 'C']);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_reg_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains("char.from_u32"))
+    assert(!out.code.contains("char.try_from"))
+    provide { std.sys.Host } {
+        check_iter_reg_run("issue67_char_adapters", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter issue 74 global core iter paths and issue 70 str bytes dollar e2e" {
+    let src = """
+    pub fn from_fn_global_core() -> Vec<u32> {
+        let mut n = 0u32;
+        ::core::iter::from_fn(|| {
+            if n < 3 { n += 1; Some(n) } else { None }
+        }).collect()
+    }
+    pub fn from_fn_core() -> Vec<u32> {
+        let mut n = 0u32;
+        core::iter::from_fn(|| {
+            if n < 3 { n += 1; Some(n * 10) } else { None }
+        }).collect()
+    }
+    pub fn repeat_global_core() -> Vec<u32> {
+        ::core::iter::repeat(7u32).take(3).collect()
+    }
+    pub fn once_global_core() -> Vec<u32> {
+        ::core::iter::once(42u32).collect()
+    }
+    pub fn empty_global_core() -> Vec<u32> {
+        ::core::iter::empty::<u32>().collect()
+    }
+    pub fn zip_global_core(a: &[u32], b: &[u32]) -> Vec<(u32, u32)> {
+        ::core::iter::zip(a.iter().copied(), b.iter().copied()).collect()
+    }
+    pub fn str_bytes_dollar() -> usize {
+        "hi$$there".bytes().count()
+    }
+
+    #[test]
+    fn test_issue_74_70_runtime() {
+        assert_eq!(from_fn_global_core(), vec![1u32, 2, 3]);
+        assert_eq!(from_fn_core(), vec![10u32, 20, 30]);
+        assert_eq!(repeat_global_core(), vec![7u32, 7, 7]);
+        assert_eq!(once_global_core(), vec![42u32]);
+        assert_eq!(empty_global_core().len(), 0);
+        assert_eq!(zip_global_core(&[1u32, 2], &[3u32, 4]), vec![(1u32, 3u32), (2u32, 4u32)]);
+        assert_eq!(str_bytes_dollar(), 8);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_reg_opts())
+    assert(out.parse_errors.is_empty())
+    assert(!out.code.contains(".core.iter."))
+    assert(!out.code.contains("core.iter."))
+    assert(out.code.contains("\"hi$$$$there\""))
+    provide { std.sys.Host } {
+        check_iter_reg_run("issue74_70_core_iter", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
