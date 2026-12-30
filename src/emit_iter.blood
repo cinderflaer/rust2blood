@@ -124,6 +124,14 @@ priv fn unwrap_slice_pat(ast: Ast, pat_id: u32) -> (bool, IdRange) {
     (false, empty_range())
 }
 
+priv fn strip_leading_colons(path: str) -> str {
+    if path.starts_with("::") && path.len() > 2 {
+        let rest: view str = path[2..path.len()]
+        return rest.to_owned()
+    }
+    path.clone()
+}
+
 priv fn match_std_iter_source(ast: Ast, expr_id: u32) -> (bool, IterSrcKind, u32) {
     let cur = unwrap_parens_id(ast, expr_id)
     if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
@@ -133,7 +141,7 @@ priv fn match_std_iter_source(ast: Ast, expr_id: u32) -> (bool, IterSrcKind, u32
         let cid = unwrap_parens_id(ast, callee)
         if cid != NO_ID && cid.to_u64() < ast.exprs.len() {
             if ast.exprs[cid.to_u64()].kind is .Path { path, turbofish: _ } {
-                let p = span_str(ast.src, path)
+                let p = strip_leading_colons(span_str(ast.src, path))
                 if (p == "std::iter::once" || p == "core::iter::once" || p == "iter::once") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                     let v = ast.id_pool[args.start.to_u64()]
                     return (true, .Once { val: v }, v)
@@ -182,7 +190,7 @@ priv fn match_std_iter_zip(ast: Ast, expr_id: u32) -> (bool, u32, u32) {
         let cid = unwrap_parens_id(ast, callee)
         if cid != NO_ID && cid.to_u64() < ast.exprs.len() {
             if ast.exprs[cid.to_u64()].kind is .Path { path, turbofish: _ } {
-                let p = span_str(ast.src, path)
+                let p = strip_leading_colons(span_str(ast.src, path))
                 if p == "std::iter::zip" || p == "core::iter::zip" || p == "iter::zip" {
                     return (true, ast.id_pool[args.start.to_u64()], ast.id_pool[(args.start + 1).to_u64()])
                 }
@@ -364,7 +372,7 @@ priv fn try_emit_array_from_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, exp
     let .Path { path, turbofish } = ast.exprs[c_id.to_u64()].kind else {
         return false
     }
-    let praw = span_str(ast.src, path)
+    let praw = strip_leading_colons(span_str(ast.src, path))
     if (praw == "core::slice::from_ref" || praw == "std::slice::from_ref" || praw == "slice::from_ref"
         || praw == "core::slice::from_mut" || praw == "std::slice::from_mut" || praw == "slice::from_mut"
         || praw == "core::array::from_ref" || praw == "std::array::from_ref" || praw == "array::from_ref"
@@ -1499,14 +1507,137 @@ priv fn expr_has_next_back(ast: Ast, sema: SemaResult, locals: Map<str, str>, ex
     false
 }
 
+priv fn is_iterator_trait_path(path: str) -> bool {
+    let p = strip_leading_colons(path)
+    p == "Iterator" || p == "iter::Iterator" || p == "core::iter::Iterator" || p == "std::iter::Iterator"
+}
+
+priv fn has_root_type_named(ast: Ast, target: str) -> bool {
+    for i in 0..ast.root_items.len() {
+        let item_id = ast.root_items[i]
+        if item_id == NO_ID || item_id.to_u64() >= ast.items.len() {
+            continue
+        }
+        match ast.items[item_id.to_u64()].kind {
+            .Struct(sid) => {
+                if sid.to_u64() < ast.structs.len() && strip_raw_ident(span_str(ast.src, ast.structs[sid.to_u64()].name)) == target {
+                    return true
+                }
+            }
+            .Enum(eid) => {
+                if eid.to_u64() < ast.enums.len() && strip_raw_ident(span_str(ast.src, ast.enums[eid.to_u64()].name)) == target {
+                    return true
+                }
+            }
+            .TypeAlias(taid) => {
+                if taid.to_u64() < ast.type_aliases.len() && strip_raw_ident(span_str(ast.src, ast.type_aliases[taid.to_u64()].name)) == target {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn lookup_impl_assoc_type(ast: Ast, sema: SemaResult, owner: str, assoc_name: str) -> str {
+    if owner.is_empty() || assoc_name.is_empty() {
+        return ""
+    }
+    let fallback = ""
+    for i in 0..ast.impls.len() {
+        let im = ast.impls[i]
+        let im_owner = strip_generic_args(impl_owner_name(ast, im.target_ty))
+        if im_owner != owner {
+            continue
+        }
+        let is_iter_impl = is_iterator_trait_path(span_str(ast.src, im.trait_path))
+        for ji in 0..im.items.len {
+            let pos = (im.items.start + ji).to_u64()
+            if pos >= ast.id_pool.len() {
+                continue
+            }
+            let sub_id = ast.id_pool[pos]
+            if sub_id == NO_ID || sub_id.to_u64() >= ast.items.len() {
+                continue
+            }
+            if ast.items[sub_id.to_u64()].kind is .TypeAlias(taid) {
+                if taid.to_u64() < ast.type_aliases.len() {
+                    let ta = ast.type_aliases[taid.to_u64()]
+                    let aname = strip_raw_ident(span_str(ast.src, ta.name))
+                    if aname == assoc_name {
+                        let mapped = map_rust_type(ast, sema, ta.ty)
+                        let mentions_generic = false
+                        for gi in 0..im.generics.len {
+                            let gpos = (im.generics.start + gi).to_u64()
+                            if gpos < ast.id_pool.len() {
+                                let gid = ast.id_pool[gpos]
+                                if gid != NO_ID && gid.to_u64() < ast.generic_params.len() {
+                                    let gname = strip_raw_ident(span_str(ast.src, ast.generic_params[gid.to_u64()].name))
+                                    if !gname.is_empty() && mapped == gname {
+                                        mentions_generic = true
+                                    }
+                                }
+                            }
+                        }
+                        if !mentions_generic && !mapped.is_empty() && !has_infer_placeholder(mapped) && mapped != assoc_name && !mapped.starts_with("Self::") && !mapped.starts_with("Self.") {
+                            if is_iter_impl {
+                                return mapped
+                            }
+                            if fallback.is_empty() {
+                                fallback = mapped
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+priv fn resolve_iter_item_ty(ast: Ast, sema: SemaResult, owner: str, inner: str) -> str {
+    let t = inner.trim()
+    if t.is_empty() || has_infer_placeholder(t) {
+        return ""
+    }
+    if t == "Self::Item" || t == "Self.Item" || t == "${owner}::Item" || t == "${owner}.Item" {
+        return lookup_impl_assoc_type(ast, sema, owner, "Item")
+    }
+    if t == "Item" {
+        let resolved = lookup_impl_assoc_type(ast, sema, owner, "Item")
+        if !resolved.is_empty() {
+            return resolved
+        }
+        if has_root_type_named(ast, "Item") {
+            return t
+        }
+        return ""
+    }
+    if t.starts_with("Self::") && t.len() > 6 {
+        let av: view str = t[6..t.len()]
+        return lookup_impl_assoc_type(ast, sema, owner, av.to_owned())
+    }
+    if t.starts_with("Self.") && t.len() > 5 {
+        let av: view str = t[5..t.len()]
+        return lookup_impl_assoc_type(ast, sema, owner, av.to_owned())
+    }
+    t
+}
+
 priv fn custom_iter_item_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, expr_id: u32) -> str {
     let ty = strip_generic_args(infer_expr_type(ast, sema, locals, expr_id))
     if !ty.is_empty() {
         if sema.method_sigs.get_view("${ty}.next") is .Some(msig) {
             let inner = unwrap_result_or_option_inner(msig.ret_type)
-            if !inner.is_empty() && !has_infer_placeholder(inner) {
-                return inner
+            let resolved = resolve_iter_item_ty(ast, sema, ty, inner)
+            if !resolved.is_empty() {
+                return resolved
             }
+        }
+        let fallback = lookup_impl_assoc_type(ast, sema, ty, "Item")
+        if !fallback.is_empty() {
+            return fallback
         }
     }
     let e = unwrap_parens_id(ast, expr_id)
@@ -1519,9 +1650,14 @@ priv fn custom_iter_item_ty(ast: Ast, sema: SemaResult, locals: Map<str, str>, e
                     if !owner.is_empty() {
                         if sema.method_sigs.get_view("${owner}.next") is .Some(msig) {
                             let inner = unwrap_result_or_option_inner(msig.ret_type)
-                            if !inner.is_empty() && !has_infer_placeholder(inner) {
-                                return inner
+                            let resolved = resolve_iter_item_ty(ast, sema, owner, inner)
+                            if !resolved.is_empty() {
+                                return resolved
                             }
+                        }
+                        let fallback = lookup_impl_assoc_type(ast, sema, owner, "Item")
+                        if !fallback.is_empty() {
+                            return fallback
                         }
                     }
                 }
@@ -1570,6 +1706,17 @@ priv fn is_direct_iter_place(ast: Ast, locals: Map<str, str>, expr_id: u32) -> b
                 continue
             }
             _ => return false
+        }
+    }
+    false
+}
+
+priv fn is_non_mut_iter_param(ast: Ast, ctx: EmitCtx, expr_id: u32) -> bool {
+    let cur = unwrap_parens_id(ast, expr_id)
+    if cur != NO_ID && cur.to_u64() < ast.exprs.len() {
+        if ast.exprs[cur.to_u64()].kind is .Path { path, turbofish: _ } {
+            let name = span_str(ast.src, path)
+            return !name.contains("::") && ctx.locals.contains_str(name) && !ctx.mut_vars.contains(name)
         }
     }
     false
@@ -2858,11 +3005,13 @@ priv fn emit_for_chain_push(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chv: s
         }
         .CustomIter => {
             let fcit = ctx.fresh_tmp("fcit")
-            let direct = is_direct_iter_place(ast, ctx.locals, ex)
+            let clone_it = is_non_mut_iter_param(ast, ctx, ex)
+            let direct = !clone_it && is_direct_iter_place(ast, ctx.locals, ex)
             if !direct {
                 ctx.write_indent()
                 ctx.out.push_str("let ${fcit} = ")
                 emit_expr(mut ctx, ast, sema, ex)
+                if clone_it { ctx.out.push_str(".clone()") }
                 ctx.out.push_byte('\n')
             }
             ctx.write_indent()
@@ -2975,7 +3124,7 @@ priv fn infer_for_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str
         return "u64"
     }
     let sty = infer_expr_type(ast, sema, locals, src_expr)
-    if sty == "Range" || sty == "std.Range" {
+    if sty == "Range" || sty == "std.Range" || sty == "std.InclusiveRange" {
         return "u64"
     }
     let ci = chain_others.len()
@@ -2984,7 +3133,7 @@ priv fn infer_for_chain_elem_ty(ast: Ast, sema: SemaResult, locals: Map<str, str
         let co = unwrap_parens_id(ast, chain_others[ci])
         if co != NO_ID && co.to_u64() < ast.exprs.len() {
             let ct = infer_expr_type(ast, sema, locals, co)
-            if ct == "Range" || ct == "std.Range" {
+            if ct == "Range" || ct == "std.Range" || ct == "std.InclusiveRange" {
                 return "u64"
             }
             if ast.exprs[co.to_u64()].kind is .Array { elems } && elems.len > 0 && elems.start.to_u64() < ast.id_pool.len() {
@@ -5395,11 +5544,13 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
         .CustomIter => {
             let fcit = ctx.fresh_tmp("fcit")
             let fciv = ctx.fresh_tmp("fciv")
-            let direct = is_direct_iter_place(ast, ctx.locals, src_expr)
+            let clone_it = is_non_mut_iter_param(ast, ctx, src_expr)
+            let direct = !clone_it && is_direct_iter_place(ast, ctx.locals, src_expr)
             if !direct {
                 if wrap_block { ctx.write_indent() }
                 ctx.out.push_str("let ${fcit} = ")
                 emit_expr(mut ctx, ast, sema, src_expr)
+                if clone_it { ctx.out.push_str(".clone()") }
                 ctx.out.push_byte('\n')
             }
             if has_rev {
@@ -5979,8 +6130,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
                     ctx.out.push_byte('\n')
                 } else {
+                    let fm_annot = unary_fn_ret_annot(ast, closure)
                     ctx.write_indent()
-                    ctx.out.push_str("let ${opt_v} = ")
+                    ctx.out.push_str("let ${opt_v}${fm_annot} = ")
                     emit_unary_fn_call(mut ctx, ast, sema, closure, elem)
                     ctx.out.push_byte('\n')
                 }
@@ -6365,7 +6517,7 @@ priv fn infer_successors_opt_annot(ast: Ast, sema: SemaResult, locals: Map<str, 
             let cid = unwrap_parens_id(ast, callee)
             if cid != NO_ID && cid.to_u64() < ast.exprs.len() {
                 if ast.exprs[cid.to_u64()].kind is .Path { path, turbofish: _ } {
-                    let p = span_str(ast.src, path)
+                    let p = strip_leading_colons(span_str(ast.src, path))
                     if p == "Some" || p == "Option::Some" || p == "core::option::Option::Some" || p == "std::option::Option::Some" {
                         let a_ty = infer_expr_type(ast, sema, locals, ast.id_pool[args.start.to_u64()])
                         if !a_ty.is_empty() && !has_infer_placeholder(a_ty) {
@@ -6454,7 +6606,11 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
                 range_ty
             } else {
                 let sty = infer_expr_type(ast, sema, locals, chain.source)
-                seq_elem_ty(sty)
+                if sty == "Range" || sty == "std.Range" || sty == "std.InclusiveRange" {
+                    "u64"
+                } else {
+                    seq_elem_ty(sty)
+                }
             }
         }
     }
@@ -6511,7 +6667,21 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
                 if body_id == NO_ID || pn.is_empty() {
                     let c = unwrap_parens_id(ast, closure)
                     if c != NO_ID && c.to_u64() < ast.exprs.len() && ast.exprs[c.to_u64()].kind is .Path { path, turbofish: _ } {
-                        let last = last_path_segment(span_str(ast.src, path))
+                        let praw = strip_leading_colons(span_str(ast.src, path))
+                        if praw == "char::from" || praw == "core::char::from" || praw == "std::char::from"
+                            || praw == "char::from_u32_unchecked" || praw == "core::char::from_u32_unchecked" || praw == "std::char::from_u32_unchecked" {
+                            base = "u32"
+                            continue
+                        }
+                        if praw == "char::from_u32" || praw == "core::char::from_u32" || praw == "std::char::from_u32" {
+                            base = "Option<u32>"
+                            continue
+                        }
+                        if praw == "char::try_from" || praw == "core::char::try_from" || praw == "std::char::try_from" {
+                            base = "Result<u32, str>"
+                            continue
+                        }
+                        let last = last_path_segment(praw)
                         if sema.fn_sigs.get_view(last) is .Some(fsig) && !fsig.ret_type.is_empty() && !has_infer_placeholder(fsig.ret_type) {
                             base = fsig.ret_type.clone()
                             continue
@@ -6530,6 +6700,14 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
             .FilterMap { closure } | .MapWhile { closure } => {
                 let (pn, body_id) = unpack_closure1(ast, closure)
                 if body_id == NO_ID || pn.is_empty() {
+                    let c = unwrap_parens_id(ast, closure)
+                    if c != NO_ID && c.to_u64() < ast.exprs.len() && ast.exprs[c.to_u64()].kind is .Path { path, turbofish: _ } {
+                        let praw = strip_leading_colons(span_str(ast.src, path))
+                        if praw == "char::from_u32" || praw == "core::char::from_u32" || praw == "std::char::from_u32" {
+                            base = "u32"
+                            continue
+                        }
+                    }
                     return ""
                 }
                 let tl = locals.clone()
@@ -6568,7 +6746,8 @@ priv fn infer_chain_elem_ty_upto(ast: Ast, sema: SemaResult, locals: Map<str, st
                         if rt.is_empty() && hi != NO_ID { rt = infer_expr_type(ast, sema, locals, hi) }
                         o_el = if rt.is_empty() || has_infer_placeholder(rt) { "u64" } else { rt }
                     } else {
-                        o_el = seq_elem_ty(infer_expr_type(ast, sema, locals, o_id))
+                        let ot = infer_expr_type(ast, sema, locals, o_id)
+                        o_el = if ot == "Range" || ot == "std.Range" || ot == "std.InclusiveRange" { "u64" } else { seq_elem_ty(ot) }
                     }
                 }
                 if o_el.is_empty() || has_infer_placeholder(o_el) {
@@ -7687,7 +7866,8 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     }
                 }
                 let (is_cust_it, ci_src) = if !is_other_chars { is_custom_iter_call(ast, sema, ctx.locals, o_id) } else { (false, NO_ID) }
-                let direct_ci = is_cust_it && is_direct_iter_place(ast, ctx.locals, ci_src)
+                let clone_ci = is_cust_it && is_non_mut_iter_param(ast, ctx, ci_src)
+                let direct_ci = is_cust_it && !clone_ci && is_direct_iter_place(ast, ctx.locals, ci_src)
                 if is_other_chars {
                     ctx.push_line("let ${zv}: Vec<u32> = []")
                     ctx.write_indent()
@@ -7699,6 +7879,7 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                         ctx.write_indent()
                         ctx.out.push_str("let ${zv} = ")
                         emit_expr(mut ctx, ast, sema, ci_src)
+                        if clone_ci { ctx.out.push_str(".clone()") }
                         ctx.out.push_byte('\n')
                     }
                 } else {
@@ -7807,11 +7988,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         } else if chain.src_kind is .CustomIter {
             let cxit = ctx.fresh_tmp("cxit")
             let cxe = ctx.fresh_tmp("cx")
-            let direct_cx = is_direct_iter_place(ast, ctx.locals, chain.source)
+            let clone_cx = is_non_mut_iter_param(ast, ctx, chain.source)
+            let direct_cx = !clone_cx && is_direct_iter_place(ast, ctx.locals, chain.source)
             if !direct_cx {
                 ctx.write_indent()
                 ctx.out.push_str("let ${cxit} = ")
                 emit_expr(mut ctx, ast, sema, chain.source)
+                if clone_cx { ctx.out.push_str(".clone()") }
                 ctx.out.push_byte('\n')
             }
             ctx.write_indent()
@@ -7862,11 +8045,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
         } else if other_is_ci {
             let cyit = ctx.fresh_tmp("cyit")
             let cye = ctx.fresh_tmp("cy")
-            let direct_cy = is_direct_iter_place(ast, ctx.locals, other_ci_src)
+            let clone_cy = is_non_mut_iter_param(ast, ctx, other_ci_src)
+            let direct_cy = !clone_cy && is_direct_iter_place(ast, ctx.locals, other_ci_src)
             if !direct_cy {
                 ctx.write_indent()
                 ctx.out.push_str("let ${cyit} = ")
                 emit_expr(mut ctx, ast, sema, other_ci_src)
+                if clone_cy { ctx.out.push_str(".clone()") }
                 ctx.out.push_byte('\n')
             }
             ctx.write_indent()
@@ -8013,11 +8198,13 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
     } else if chain.src_kind is .CustomIter {
         let cit_v = ctx.fresh_tmp("cit")
         let civ = ctx.fresh_tmp("civ")
-        let direct = is_direct_iter_place(ast, ctx.locals, chain.source)
+        let clone_it = is_non_mut_iter_param(ast, ctx, chain.source)
+        let direct = !clone_it && is_direct_iter_place(ast, ctx.locals, chain.source)
         if !direct {
             ctx.write_indent()
             ctx.out.push_str("let ${cit_v} = ")
             emit_expr(mut ctx, ast, sema, chain.source)
+            if clone_it { ctx.out.push_str(".clone()") }
             ctx.out.push_byte('\n')
         }
         if has_rev {
@@ -8858,9 +9045,11 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
                     ctx.out.push_byte('\n')
                 } else {
+                    let fm_in_ty = infer_chain_elem_ty_upto(ast, sema, ctx.locals, chain, si)
+                    let eff_fm_ty = if fm_ty.is_empty() { unary_fn_ret_annot(ast, closure) } else { fm_ty }
                     ctx.write_indent()
-                    ctx.out.push_str("let ${opt_var}${fm_ty} = ")
-                    emit_unary_fn_call(mut ctx, ast, sema, closure, cur_elem)
+                    ctx.out.push_str("let ${opt_var}${eff_fm_ty} = ")
+                    emit_unary_fn_call_typed(mut ctx, ast, sema, closure, cur_elem, fm_in_ty)
                     ctx.out.push_byte('\n')
                 }
                 ctx.push_line("if ${opt_var} is .Some(${val_var}) {")
@@ -9155,12 +9344,14 @@ priv fn emit_fused_iter_chain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, chai
                     ctx.out.push_byte('\n')
                     cur_elem = next_el
                 } else {
+                    let map_in_ty = infer_chain_elem_ty_upto(ast, sema, ctx.locals, chain, si)
+                    let eff_map_annot = if map_annot.is_empty() { unary_fn_ret_annot(ast, closure) } else { map_annot }
                     ctx.write_indent()
                     ctx.out.push_str("let ")
                     ctx.out.push_str(next_el)
-                    ctx.out.push_str(map_annot)
+                    ctx.out.push_str(eff_map_annot)
                     ctx.out.push_str(" = ")
-                    emit_unary_fn_call(mut ctx, ast, sema, closure, cur_elem)
+                    emit_unary_fn_call_typed(mut ctx, ast, sema, closure, cur_elem, map_in_ty)
                     ctx.out.push_byte('\n')
                     cur_elem = next_el
                 }
@@ -10087,10 +10278,28 @@ priv fn map_rust_num_prefix(raw: str) -> str {
     }
 }
 
+priv fn unary_fn_ret_annot(ast: Ast, fn_expr: u32) -> str {
+    let c = unwrap_parens_id(ast, fn_expr)
+    if c != NO_ID && c.to_u64() < ast.exprs.len() && ast.exprs[c.to_u64()].kind is .Path { path, turbofish: _ } {
+        let praw = strip_leading_colons(span_str(ast.src, path))
+        if praw == "char::from_u32" || praw == "core::char::from_u32" || praw == "std::char::from_u32" {
+            return ": Option<u32>"
+        }
+        if praw == "char::try_from" || praw == "core::char::try_from" || praw == "std::char::try_from" {
+            return ": Result<u32, str>"
+        }
+    }
+    ""
+}
+
 priv fn emit_unary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr: u32, arg_var: str) {
+    emit_unary_fn_call_typed(mut ctx, ast, sema, fn_expr, arg_var, "")
+}
+
+priv fn emit_unary_fn_call_typed(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr: u32, arg_var: str, arg_ty: str) {
     if fn_expr != NO_ID && fn_expr.to_u64() < ast.exprs.len() {
         if ast.exprs[fn_expr.to_u64()].kind is .Path { path, turbofish: _ } {
-            let praw = span_str(ast.src, path)
+            let praw = strip_leading_colons(span_str(ast.src, path))
             if ctx.local_closures.lookup(praw) is .Some(cid) {
                 let (_, body_id) = unpack_closure1(ast, cid)
                 if body_id != NO_ID {
@@ -10127,10 +10336,51 @@ priv fn emit_unary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr
                     ctx.out.push_byte(')')
                     return
                 }
-                "char::from" => {
-                    ctx.out.push_byte('(')
-                    ctx.out.push_str(arg_var)
-                    ctx.out.push_str(").to_u32()")
+                "char::from" | "core::char::from" | "std::char::from" => {
+                    if arg_ty == "u32" {
+                        ctx.out.push_str(arg_var)
+                    } else {
+                        ctx.out.push_byte('(')
+                        ctx.out.push_str(arg_var)
+                        ctx.out.push_str(").to_u32()")
+                    }
+                    return
+                }
+                "char::from_u32_unchecked" | "core::char::from_u32_unchecked" | "std::char::from_u32_unchecked" => {
+                    if arg_ty == "u8" || arg_ty == "u16" || arg_ty == "u64" || arg_ty == "i8" || arg_ty == "i16" || arg_ty == "i32" || arg_ty == "i64" {
+                        ctx.out.push_byte('(')
+                        ctx.out.push_str(arg_var)
+                        ctx.out.push_str(").to_u32()")
+                    } else {
+                        ctx.out.push_str(arg_var)
+                    }
+                    return
+                }
+                "char::from_u32" | "core::char::from_u32" | "std::char::from_u32" => {
+                    if arg_ty == "u8" || arg_ty == "u16" {
+                        let cv = ctx.fresh_tmp("cu")
+                        ctx.out.push_str("{ let ${cv}: u32 = (${arg_var}).to_u32(); .Some(${cv}) }")
+                    } else if arg_ty == "u64" {
+                        let cv = ctx.fresh_tmp("cu")
+                        ctx.out.push_str("{ let ${cv}: u32 = (${arg_var}).to_u32(); if ${arg_var} <= 0x10FFFF && !(${cv} >= 0xD800 && ${cv} <= 0xDFFF) { .Some(${cv}) } else { .None } }")
+                    } else if arg_ty == "i8" || arg_ty == "i16" || arg_ty == "i32" || arg_ty == "i64" {
+                        ctx.out.push_str("(if ${arg_var} >= 0 && ${arg_var} <= 0x10FFFF && !(${arg_var} >= 0xD800 && ${arg_var} <= 0xDFFF) { .Some((${arg_var}).to_u32()) } else { .None })")
+                    } else {
+                        ctx.out.push_str("(if ${arg_var} <= 0x10FFFF && !(${arg_var} >= 0xD800 && ${arg_var} <= 0xDFFF) { .Some(${arg_var}) } else { .None })")
+                    }
+                    return
+                }
+                "char::try_from" | "core::char::try_from" | "std::char::try_from" => {
+                    if arg_ty == "u8" {
+                        ctx.out.push_str(".Ok((${arg_var}).to_u32())")
+                    } else if arg_ty == "u16" || arg_ty == "u64" {
+                        let cv = ctx.fresh_tmp("cu")
+                        ctx.out.push_str("{ let ${cv}: u32 = (${arg_var}).to_u32(); if ${arg_var} <= 0x10FFFF && !(${cv} >= 0xD800 && ${cv} <= 0xDFFF) { .Ok(${cv}) } else { .Err(\"invalid char\") } }")
+                    } else if arg_ty == "i8" || arg_ty == "i16" || arg_ty == "i32" || arg_ty == "i64" {
+                        ctx.out.push_str("(if ${arg_var} >= 0 && ${arg_var} <= 0x10FFFF && !(${arg_var} >= 0xD800 && ${arg_var} <= 0xDFFF) { .Ok((${arg_var}).to_u32()) } else { .Err(\"invalid char\") })")
+                    } else {
+                        ctx.out.push_str("(if ${arg_var} <= 0x10FFFF && !(${arg_var} >= 0xD800 && ${arg_var} <= 0xDFFF) { .Ok(${arg_var}) } else { .Err(\"invalid char\") })")
+                    }
                     return
                 }
                 "u8::is_ascii_digit" => {
@@ -10217,7 +10467,7 @@ priv fn emit_unary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr
 priv fn emit_binary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr: u32, lhs_var: str, rhs_var: str) {
     if fn_expr != NO_ID && fn_expr.to_u64() < ast.exprs.len() {
         if ast.exprs[fn_expr.to_u64()].kind is .Path { path, turbofish: _ } {
-            let praw = span_str(ast.src, path)
+            let praw = strip_leading_colons(span_str(ast.src, path))
             if ctx.local_closures.lookup(praw) is .Some(cid) {
                 let (_, _, body_id) = unpack_closure2(ast, cid)
                 if body_id != NO_ID {
