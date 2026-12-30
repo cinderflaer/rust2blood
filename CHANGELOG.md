@@ -2,6 +2,22 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.11] - 2026-12-30
+
+### Fixed
+- **Closes 24 issues (`#38–#49`, `#52–#62`, `#64`) plus PR `#63` (`#50`):**
+  - **PR `#63` (`#50`):** Move `f32`/`f64` literal suffixes to `let` binding types.
+  - **Parser & lexer (`#61`):** Added `TokKind.DotDotDot` for Rust 2015 inclusive range patterns (`...hi`, `a...b`, `MIN...MAX`) while preserving C-variadic `...`.
+  - **Workspace & Cargo (`#42`, `#47`, `#48`, `#60`):** Byte-wise UTF-8-safe comparisons (`ws_bytes_eq_at`) in `FnMut` rewriting and `cfg_if!` unwrapping (`#60`); normalized/deduplicated `#[path = "..."]` (`#48`); literal `include!("...")` expansion with cycle/depth guards (`#47`); multi-line + comment-aware `Cargo.toml` feature parsing disabling non-default declared features (`#42`).
+  - **Iterators (`#44`, `#59`):** Generalized `zip` RHS `.iter_mut()` write-back across adapters (`.skip`/`.take`/`.enumerate`/`.filter`), sliced bases, and nested mutable `.zip(...)` chains with `defer` write-back on loop exits including labeled `break`/`continue` (`expr_has_loop_exit`).
+  - **Items, macros & sema (`#40`, `#52`, `#55`, `#57`, `#62`):** Lifted complex `{...}` debug format args (`#62`); recursive `collect_param_assocs_in_ty` for nested `Add<...>::Output` (`#40`); `pick_self_ident` avoiding `self`/`val` collisions (`#52`); `const_assert*`/`static_assert*` lowering, `fn <method>` trait-impl stubs, and unknown stmt-position macros omitted as comments without poisoning the method body (`#55`); immutable non-interior-mut function-local `static` hoisted to unique module `const` (with `resolve_const_pat` consulting `local_fn_renames`) and mutable/interior-mut statics (including types wrapped in `Option`/`Result`/arrays/tuples) rejected with explicit unsupported diagnostics (`#57`).
+  - **Expressions, patterns, closures & maps (`#38`, `#39`, `#41`, `#43`, `#45`, `#46`, `#49`, `#53`, `#54`, `#56`, `#58`, `#64`):** Bare `Some`/`Ok`/`Err` passed as values lowered to closures (`#38`); `Self` substituted with `current_self_ty` in `resolve_const_pat` (`#39`); nested subpattern checks, element typing, and `Option`/`Result.or` in slice/array match arms (`#41`); `.Range` AST lowered before `std.Range` in `.get(...)` (`#43`); preserved generic method turbofish `<T>` while skipping wildcard args via `has_standalone_underscore` (`#45`); `super::`/`self::`/`crate::` module path prefix stripping on local variable collision (`#46`); lazy `match`-based `entry(k).or_insert`/`or_insert_with`/`or_default` with `.clone()` non-Copy `@map_entry:` write-back and shadowing invalidation (`#49`); masked `local_closures` re-entrancy across `.Path`, call inlining, and iterator fn-call adapters (`#53`, `#64`, verified on `toml_parser/src/source.rs`); typed `let` block for parenthesized/binary untyped integer casts (`#54`); stripped `::<...>` segments in `emit_struct_lit` and struct patterns (`#56`); lowered labeled outer `break`/`continue` across nested loops with exit flags, non-int value inference, and value-producing inner loop preservation (`#58`).
+- **Verified `v0.1.11` release gate (pure Blood `v0.0.26`):**
+  - Pure-Blood source tree (`0` non-Blood files in `src/`, `0` `std.Unsafe`) and Markdown link invariants: OK.
+  - `blood check`: `ok: check`; `blood test`: **`468/468` passed** (`0` failed, `0` skipped, `0` refused); `blood build --release --opt 3`: OK.
+  - Adversarial review by `@professor` found 5 Major defects (`#49`, `#59/#44`, `#64/#53`, `#58`, `#57`); all 5 fixed and re-verified (`[Check OK]`).
+  - CLI smoke gates: `benches/medium_module.rs --package --check` (`15/15` translated, `0` blocked/errors); `benches/small_numeric.rs --verify --count 32 --seed 42` (`passed:true, 8 fns, 256 samples`).
+
 ## [v0.1.10] - 2026-12-29
 
 ### Added & Hardened

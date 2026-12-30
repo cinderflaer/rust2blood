@@ -1,6 +1,6 @@
 Package {
     name: "rust2blood"
-    version: "0.1.10"
+    version: "0.1.11"
     toolchain: "0.0.26"
     entry: "rust2blood.main"
 }
