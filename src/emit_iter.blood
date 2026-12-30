@@ -124,14 +124,6 @@ priv fn unwrap_slice_pat(ast: Ast, pat_id: u32) -> (bool, IdRange) {
     (false, empty_range())
 }
 
-priv fn strip_leading_colons(path: str) -> str {
-    if path.starts_with("::") && path.len() > 2 {
-        let rest: view str = path[2..path.len()]
-        return rest.to_owned()
-    }
-    path.clone()
-}
-
 priv fn match_std_iter_source(ast: Ast, expr_id: u32) -> (bool, IterSrcKind, u32) {
     let cur = unwrap_parens_id(ast, expr_id)
     if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
