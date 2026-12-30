@@ -3241,6 +3241,9 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             }
         }
     }
+    let extra_g_substs = Map.new<str, str>()
+    let extra_g_names: Vec<str> = []
+    let extra_g_seen = Set.new<str>()
     for i in 0..imp.items.len {
         let idx = (imp.items.start + i).to_u64()
         if idx >= ast.id_pool.len() { continue }
@@ -3249,23 +3252,16 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         if ast.items[item_id.to_u64()].kind is .TypeAlias(ta_id) {
             if ta_id.to_u64() < ast.type_aliases.len() {
                 let ta = ast.type_aliases[ta_id.to_u64()]
-                if ta.ty != NO_ID && ta.ty.to_u64() < ast.tys.len() && ast.tys[ta.ty.to_u64()].kind is .Path { path, args: _ } {
-                    let raw_rhs = span_str(ast.src, path)
-                    if raw_rhs.contains("::") {
-                        let ap = raw_rhs.split("::")
-                        if ap.len() == 2 && imp_gnames.contains(ap[0]) {
-                            let lifted = safe_trait_assoc_name(ap[1])
-                            let dup = false
-                            for ei in 0..ctx.impl_extra_generics.len() {
-                                if ctx.impl_extra_generics[ei] == lifted { dup = true; break }
-                            }
-                            if !dup && !lifted.is_empty() && !imp_gnames.contains(lifted) {
-                                ctx.impl_extra_generics.push(lifted)
-                            }
-                        }
-                    }
+                if ta.ty != NO_ID {
+                    collect_param_assocs_in_ty(ctx, ast, sema, ta.ty, imp_gnames, mut extra_g_substs, mut extra_g_names, mut extra_g_seen)
                 }
             }
+        }
+    }
+    for ei in 0..extra_g_names.len() {
+        let lifted = extra_g_names[ei]
+        if !lifted.is_empty() && !imp_gnames.contains(lifted) {
+            ctx.impl_extra_generics.push(lifted.clone())
         }
     }
     let trait_base = strip_self_prefix(strip_generic_args(trait_raw))
@@ -4298,9 +4294,324 @@ priv fn resolve_unique_trait_assoc_ty(ctx: EmitCtx, src: str, assoc_name: str) -
     found
 }
 
+priv fn collect_add_bound_params(raw_bound: str, gparam_name: str, gparam_names: Set<str>, mut out_params: Set<str>) {
+    if raw_bound.is_empty() || !raw_bound.contains("Add<") {
+        return
+    }
+    let n = raw_bound.len()
+    let pos: u64 = 0
+    while pos + 4 <= n {
+        let rest_v: view str = raw_bound[pos..n]
+        let rel = rest_v.find("Add<") catch { NotFound => { break } }
+        let idx = pos + rel
+        let prev_ok = idx == 0 || !is_ident_byte(raw_bound.byte(idx - 1))
+        if prev_ok {
+            let start = idx + 4
+            let depth: u64 = 1
+            let j = start
+            while j < n && depth > 0 {
+                let ch = raw_bound.byte(j)
+                if ch == '<' { depth += 1 }
+                else if ch == '>' { depth -= 1 }
+                j += 1
+            }
+            if depth == 0 && j > start {
+                let inner_v: view str = raw_bound[start..(j - 1)]
+                let inner = inner_v.trim()
+                if inner == "Output = ${gparam_name}" || inner == "Output=${gparam_name}" {
+                    let _ = out_params.insert(gparam_name.clone())
+                } else if gparam_names.contains(inner) {
+                    let _ = out_params.insert(gparam_name.clone())
+                    let _ = out_params.insert(inner.clone())
+                }
+            }
+            pos = j
+        } else {
+            pos = idx + 4
+        }
+    }
+}
+
+priv fn collect_specialized_add_params(ast: Ast, owner_generics: IdRange, fn_generics: IdRange, where_bounds: Map<str, str>, body_id: u32) -> Set<str> {
+    let out = Set.new<str>()
+    if body_id == NO_ID || body_id.to_u64() >= ast.exprs.len() {
+        return out
+    }
+    if !span_str(ast.src, ast.exprs[body_id.to_u64()].span).contains(" + ") {
+        return out
+    }
+    let gnames = Set.new<str>()
+    let ranges: Vec<IdRange> = [owner_generics, fn_generics]
+    for ri in 0..ranges.len() {
+        let range = ranges[ri]
+        for i in 0..range.len {
+            let idx = (range.start + i).to_u64()
+            if idx >= ast.id_pool.len() { continue }
+            let gid = ast.id_pool[idx]
+            if gid.to_u64() >= ast.generic_params.len() { continue }
+            let gp = ast.generic_params[gid.to_u64()]
+            if !gp.is_const {
+                let nm = span_str(ast.src, gp.name)
+                if !nm.is_empty() { let _ = gnames.insert(nm) }
+            }
+        }
+    }
+    for ri in 0..ranges.len() {
+        let range = ranges[ri]
+        for i in 0..range.len {
+            let idx = (range.start + i).to_u64()
+            if idx >= ast.id_pool.len() { continue }
+            let gid = ast.id_pool[idx]
+            if gid.to_u64() >= ast.generic_params.len() { continue }
+            let gp = ast.generic_params[gid.to_u64()]
+            if gp.is_const { continue }
+            let nm = span_str(ast.src, gp.name)
+            if gp.bounds.start < gp.bounds.end {
+                collect_add_bound_params(span_str(ast.src, gp.bounds), nm, gnames, mut out)
+            }
+            if where_bounds.get_view(escape_blood_ident(nm)) is .Some(wb) {
+                collect_add_bound_params(wb.to_owned(), nm, gnames, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn pat_binds_ident(ast: Ast, pat_id: u32, target: str, depth: u32) -> bool {
+    if pat_id == NO_ID || depth > 64 || pat_id.to_u64() >= ast.pats.len() {
+        return false
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .Ident { is_mut: _, is_ref: _, name, subpat } => {
+            if span_str(ast.src, name) == target {
+                return true
+            }
+            if subpat != NO_ID {
+                return pat_binds_ident(ast, subpat, target, depth + 1)
+            }
+            false
+        }
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_binds_ident(ast, ast.id_pool[idx], target, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .TupleStruct { path: _, elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_binds_ident(ast, ast.id_pool[idx], target, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Slice { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_binds_ident(ast, ast.id_pool[idx], target, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Struct { path: _, fields, has_rest: _ } => {
+            for i in 0..fields.len {
+                let idx = (fields.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let fid = ast.id_pool[idx]
+                    if fid != NO_ID && fid.to_u64() < ast.field_inits.len() {
+                        let fi = ast.field_inits[fid.to_u64()]
+                        if fi.shorthand {
+                            if span_str(ast.src, fi.name) == target { return true }
+                        } else if fi.value != NO_ID && pat_binds_ident(ast, fi.value, target, depth + 1) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Or { alts } => {
+            for i in 0..alts.len {
+                let idx = (alts.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_binds_ident(ast, ast.id_pool[idx], target, depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Ref { is_mut: _, inner } => pat_binds_ident(ast, inner, target, depth + 1)
+        _ => false
+    }
+}
+
+priv fn stmt_binds_ident(ast: Ast, stmt_id: u32, target: str, depth: u32) -> bool {
+    if stmt_id == NO_ID || depth > 64 || stmt_id.to_u64() >= ast.stmts.len() {
+        return false
+    }
+    match ast.stmts[stmt_id.to_u64()].kind {
+        .Let { pat, ty: _, init, else_br } => {
+            if pat_binds_ident(ast, pat, target, 0) { return true }
+            if init != NO_ID && expr_binds_ident(ast, init, target, depth + 1) { return true }
+            if else_br != NO_ID && expr_binds_ident(ast, else_br, target, depth + 1) { return true }
+            false
+        }
+        .Expr { expr, has_semi: _ } => expr_binds_ident(ast, expr, target, depth + 1)
+        .Item { item } => {
+            if item != NO_ID && item.to_u64() < ast.items.len() {
+                if ast.items[item.to_u64()].kind is .Const(cid) && cid.to_u64() < ast.consts.len() {
+                    if span_str(ast.src, ast.consts[cid.to_u64()].name) == target {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn expr_binds_ident(ast: Ast, expr_id: u32, target: str, depth: u32) -> bool {
+    if expr_id == NO_ID || depth > 64 || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx < ast.id_pool.len() && stmt_binds_ident(ast, ast.id_pool[idx], target, depth + 1) {
+                    return true
+                }
+            }
+            tail != NO_ID && expr_binds_ident(ast, tail, target, depth + 1)
+        }
+        .If { cond, then_br, else_br } => {
+            expr_binds_ident(ast, cond, target, depth + 1)
+                || expr_binds_ident(ast, then_br, target, depth + 1)
+                || (else_br != NO_ID && expr_binds_ident(ast, else_br, target, depth + 1))
+        }
+        .IfLet { pat, scrutinee, then_br, else_br } => {
+            pat_binds_ident(ast, pat, target, 0)
+                || expr_binds_ident(ast, scrutinee, target, depth + 1)
+                || expr_binds_ident(ast, then_br, target, depth + 1)
+                || (else_br != NO_ID && expr_binds_ident(ast, else_br, target, depth + 1))
+        }
+        .While { label: _, cond, body } => {
+            expr_binds_ident(ast, cond, target, depth + 1)
+                || expr_binds_ident(ast, body, target, depth + 1)
+        }
+        .WhileLet { label: _, pat, scrutinee, body } => {
+            pat_binds_ident(ast, pat, target, 0)
+                || expr_binds_ident(ast, scrutinee, target, depth + 1)
+                || expr_binds_ident(ast, body, target, depth + 1)
+        }
+        .Loop { label: _, body } => expr_binds_ident(ast, body, target, depth + 1)
+        .For { label: _, pat, iter, body } => {
+            pat_binds_ident(ast, pat, target, 0)
+                || expr_binds_ident(ast, iter, target, depth + 1)
+                || expr_binds_ident(ast, body, target, depth + 1)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_binds_ident(ast, scrutinee, target, depth + 1) { return true }
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let aid = ast.id_pool[idx]
+                    if aid != NO_ID && aid.to_u64() < ast.arms.len() {
+                        let arm = ast.arms[aid.to_u64()]
+                        if pat_binds_ident(ast, arm.pat, target, 0)
+                            || (arm.guard != NO_ID && expr_binds_ident(ast, arm.guard, target, depth + 1))
+                            || expr_binds_ident(ast, arm.body, target, depth + 1)
+                        {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Closure { is_move: _, params, ret_ty: _, body } => {
+            for i in 0..params.len {
+                let idx = (params.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let pid = ast.id_pool[idx]
+                    if pid != NO_ID && pid.to_u64() < ast.params.len() {
+                        if span_str(ast.src, ast.params[pid.to_u64()].name) == target {
+                            return true
+                        }
+                    }
+                }
+            }
+            expr_binds_ident(ast, body, target, depth + 1)
+        }
+        .Paren { inner } => expr_binds_ident(ast, inner, target, depth + 1)
+        .Unary { op: _, operand } => expr_binds_ident(ast, operand, target, depth + 1)
+        .Binary { op: _, lhs, rhs } => expr_binds_ident(ast, lhs, target, depth + 1) || expr_binds_ident(ast, rhs, target, depth + 1)
+        .Call { callee, args } => {
+            if expr_binds_ident(ast, callee, target, depth + 1) { return true }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_binds_ident(ast, ast.id_pool[idx], target, depth + 1) { return true }
+            }
+            false
+        }
+        .MethodCall { receiver, method: _, turbofish: _, args } => {
+            if expr_binds_ident(ast, receiver, target, depth + 1) { return true }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_binds_ident(ast, ast.id_pool[idx], target, depth + 1) { return true }
+            }
+            false
+        }
+        .Return { val } => val != NO_ID && expr_binds_ident(ast, val, target, depth + 1)
+        .Break { label: _, val } => val != NO_ID && expr_binds_ident(ast, val, target, depth + 1)
+        _ => false
+    }
+}
+
+priv fn fn_has_binding(ast: Ast, fn_d: FnDecl, target: str) -> bool {
+    for pi in 0..fn_d.params.len {
+        let pidx = (fn_d.params.start + pi).to_u64()
+        if pidx < ast.id_pool.len() {
+            let pid = ast.id_pool[pidx]
+            if pid.to_u64() < ast.params.len() && ast.params[pid.to_u64()].kind is .Normal {
+                if span_str(ast.src, ast.params[pid.to_u64()].name) == target {
+                    return true
+                }
+            }
+        }
+    }
+    fn_d.body != NO_ID && expr_binds_ident(ast, fn_d.body, target, 0)
+}
+
+priv fn pick_self_ident(ast: Ast, fn_d: FnDecl) -> str {
+    if !fn_has_binding(ast, fn_d, "val") {
+        return "val"
+    }
+    if !fn_has_binding(ast, fn_d, "this") {
+        return "this"
+    }
+    if !fn_has_binding(ast, fn_d, "self_val") {
+        return "self_val"
+    }
+    let idx: u64 = 0
+    while idx < 64 {
+        let cand = "_self_${idx}"
+        if !fn_has_binding(ast, fn_d, cand) {
+            return cand
+        }
+        idx += 1
+    }
+    "_self_receiver"
+}
+
 priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner_ty: str, owner_generics: IdRange, fn_generics: IdRange, where_bounds: Map<str, str>) {
     let seen = Set.new<str>()
     let items: Vec<(str, str)> = []
+    let spec_add_params = collect_specialized_add_params(ast, owner_generics, fn_generics, where_bounds, ctx.current_fn_body)
     let ranges: Vec<IdRange> = [owner_generics, fn_generics]
     for ri in 0..ranges.len() {
         let range = ranges[ri]
@@ -4322,14 +4633,7 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
             }
             let name = span_str(ast.src, gp.name)
             if ctx.fn_bound_substs.contains_str(name) { continue }
-            if ctx.current_fn_body != NO_ID && gp.bounds.start < gp.bounds.end {
-                let gb_add = span_str(ast.src, gp.bounds)
-                if gb_add.contains("Add<Output = ${name}>") || gb_add.contains("Add<Output=${name}>") {
-                    if span_str(ast.src, ast.exprs[ctx.current_fn_body.to_u64()].span).contains(" + ") {
-                        continue
-                    }
-                }
-            }
+            if spec_add_params.contains(name) { continue }
             let ename = escape_blood_ident(name)
             if seen.contains(ename) { continue }
             let _ = seen.insert(ename.clone())
@@ -4360,6 +4664,9 @@ priv fn emit_merged_generics(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, owner
     }
     for ei in 0..ctx.impl_extra_generics.len() {
         let enm = ctx.impl_extra_generics[ei]
+        if !spec_add_params.is_empty() && enm == "Output" && ctx.impl_assoc_types.contains_str("Output") {
+            continue
+        }
         if !seen.contains(enm) {
             let _ = seen.insert(enm.clone())
             items.push((enm.clone(), ""))
@@ -4607,20 +4914,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     ctx.in_test_fn = fn_d.derives.is_test
     ctx.current_fn_name = raw_name.clone()
     let saved_self_ident = ctx.self_ident.clone()
-    let has_val_param = false
-    for pi in 0..fn_d.params.len {
-        let pidx = (fn_d.params.start + pi).to_u64()
-        if pidx < ast.id_pool.len() {
-            let pid = ast.id_pool[pidx]
-            if pid.to_u64() < ast.params.len() && ast.params[pid.to_u64()].kind is .Normal {
-                if span_str(ast.src, ast.params[pid.to_u64()].name) == "val" {
-                    has_val_param = true
-                    break
-                }
-            }
-        }
-    }
-    ctx.self_ident = if has_val_param && !owner_ty.is_empty() { "this" } else { "val" }
+    ctx.self_ident = if !owner_ty.is_empty() { pick_self_ident(ast, fn_d) } else { "val" }
     let gparam_set = Set.new<str>()
     for gi in 0..owner_generics.len {
         let gidx = (owner_generics.start + gi).to_u64()
@@ -5096,22 +5390,16 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             }
         }
         if fn_d.body != NO_ID {
-            let body_txt_add = span_str(ast.src, ast.exprs[fn_d.body.to_u64()].span)
-            if body_txt_add.contains(" + ") {
-                for gi_a in 0..fn_d.generics.len {
-                    let gidx_a = (fn_d.generics.start + gi_a).to_u64()
-                    if gidx_a >= ast.id_pool.len() { continue }
-                    let gid_a = ast.id_pool[gidx_a]
-                    if gid_a.to_u64() >= ast.generic_params.len() { continue }
-                    let gp_a = ast.generic_params[gid_a.to_u64()]
-                    if gp_a.is_const || gp_a.bounds.start >= gp_a.bounds.end { continue }
-                    let gnm_a = span_str(ast.src, gp_a.name)
-                    let gb_a = span_str(ast.src, gp_a.bounds)
-                    if !gnm_a.is_empty() && (gb_a.contains("Add<Output = ${gnm_a}>") || gb_a.contains("Add<Output=${gnm_a}>")) {
-                        hdr_params = replace_ident_word(hdr_params, gnm_a, "u64")
-                        hdr_tail = replace_ident_word(hdr_tail, gnm_a, "u64")
-                        rendered_body = replace_ident_word(rendered_body, gnm_a, "u64")
-                    }
+            let spec_add_params = collect_specialized_add_params(ast, owner_generics, fn_d.generics, where_bounds, fn_d.body)
+            if !spec_add_params.is_empty() {
+                for gnm_a in spec_add_params.items() {
+                    hdr_params = replace_ident_word(hdr_params, gnm_a, "u64")
+                    hdr_tail = replace_ident_word(hdr_tail, gnm_a, "u64")
+                    rendered_body = replace_ident_word(rendered_body, gnm_a, "u64")
+                }
+                if ctx.impl_assoc_types.contains_str("Output") {
+                    hdr_tail = replace_ident_word(hdr_tail, "Output", "u64")
+                    rendered_body = replace_ident_word(rendered_body, "Output", "u64")
                 }
             }
             if blood_name == "Vec_conditional_select" && hdr_generics.starts_with("<T: ") && rendered_body.contains("output.conditional_assign(") {
@@ -5358,12 +5646,16 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
     ctx.out.push_str(clean_reason)
     ctx.out.push_byte('\n')
     ctx.write_indent()
-    if is_pub {
+    if ctx.in_trait_impl {
+        ctx.out.push_str("fn ")
+        ctx.out.push_str(escape_reserved_method(raw_name))
+    } else if is_pub {
         ctx.out.push_str("pub fn ")
+        ctx.out.push_str(blood_name)
     } else {
         ctx.out.push_str("priv fn ")
+        ctx.out.push_str(blood_name)
     }
-    ctx.out.push_str(blood_name)
     let stub_where = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)
     emit_merged_generics(mut ctx, ast, sema, owner_ty, owner_generics, fn_d.generics, stub_where)
     ctx.out.push_byte('(')

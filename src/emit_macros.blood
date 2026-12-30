@@ -421,6 +421,15 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                     }
                 }
             }
+            let leaf = last_path_segment(seg)
+            match leaf {
+                "const_assert" | "static_assert" | "const_assert_eq" | "const_assert_ne"
+                | "assert_eq_size" | "assert_impl_all" | "assert_impl_any" | "assert_fields" => {
+                    ctx.out.push_str("()")
+                    return
+                }
+                _ => {}
+            }
             ctx.mark_unsupported("unsupported macro: ${name}!")
             ctx.out.push_str("()")
         }
@@ -1861,23 +1870,82 @@ priv fn split_fmt_target_spec(inner: str) -> (str, str) {
     (inner.trim(), "")
 }
 
+priv fn is_complex_fmt_expr(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '{' || b == '}' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_fmt_from_segments(segs: Vec<(bool, str)>) -> str {
+    let non_empty_exprs: u64 = 0
+    let non_empty_lits: u64 = 0
+    let only_expr = ""
+    for i in 0..segs.len() {
+        let (is_lit, val) = segs[i]
+        if is_lit {
+            if !val.is_empty() { non_empty_lits += 1 }
+        } else {
+            non_empty_exprs += 1
+            only_expr = val.clone()
+        }
+    }
+    if non_empty_exprs == 1 && non_empty_lits == 0 {
+        return only_expr
+    }
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{ let _fm = std.text.Builder.new()")
+    for i in 0..segs.len() {
+        let (is_lit, val) = segs[i]
+        if is_lit {
+            if !val.is_empty() {
+                out.push_str("; _fm.push_str(\"")
+                out.push_str(val)
+                out.push_str("\")")
+            }
+        } else if is_complex_fmt_expr(val) {
+            out.push_str("; _fm.push_str(")
+            out.push_str(val)
+            out.push_byte(')')
+        } else {
+            out.push_str("; _fm.push_str(\"$${")
+            out.push_str(val)
+            out.push_str("}\")")
+        }
+    }
+    out.push_str("; _fm.finish() }")
+    out.to_str() catch { std.Malformed => "\"\"" }
+}
+
 priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<str, str>, fmt_raw: str) -> str {
     if !fmt_raw.contains("{") {
         return fmt_raw.clone()
     }
     let out = std.bytes.Bytes.with_capacity(fmt_raw.len() + 16)
+    let segs: Vec<(bool, str)> = []
+    let cur_lit = std.bytes.Bytes.with_capacity(32)
+    let needs_builder = false
     let i: u64 = 0
     let n = fmt_raw.len()
+    let is_quoted = n >= 2 && fmt_raw.byte(0) == '"' && fmt_raw.byte(n - 1) == '"'
+    let body_start: u64 = if is_quoted { 1 } else { 0 }
+    let body_end: u64 = if is_quoted { n - 1 } else { n }
     while i < n {
         let b = fmt_raw.byte(i)
         if b == '{' && i + 1 < n && fmt_raw.byte(i + 1) == '{' {
             out.push_byte('{')
+            if i >= body_start && i < body_end { cur_lit.push_byte('{') }
             i += 2
         } else if b == '}' && i + 1 < n && fmt_raw.byte(i + 1) == '}' {
             out.push_byte('}')
+            if i >= body_start && i < body_end { cur_lit.push_byte('}') }
             i += 2
         } else if b == '$' {
             out.push_str("$$")
+            if i >= body_start && i < body_end { cur_lit.push_str("$$") }
             i += 1
         } else if b == 'u' && i + 1 < n && fmt_raw.byte(i + 1) == '{' {
             let bs_count: u64 = 0
@@ -1894,11 +1962,13 @@ priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<s
                 if close < n {
                     let seg: view str = fmt_raw[i..(close + 1)]
                     out.push_str(seg)
+                    if i >= body_start && close < body_end { cur_lit.push_str(seg) }
                     i = close + 1
                     continue
                 }
             }
             out.push_byte('u')
+            if i >= body_start && i < body_end { cur_lit.push_byte('u') }
             i += 1
         } else if b == '{' {
             let close = i + 1
@@ -1911,6 +1981,15 @@ priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<s
                 if is_fmt_ident(target) {
                     let t_ty = if locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
                     let rendered = format_with_rust_spec(ast, sema, target, t_ty, spec)
+                    if is_quoted && is_complex_fmt_expr(rendered) {
+                        needs_builder = true
+                    }
+                    let lit_s = cur_lit.to_str() catch { std.Malformed => "" }
+                    if !lit_s.is_empty() {
+                        segs.push((true, lit_s))
+                    }
+                    cur_lit = std.bytes.Bytes.with_capacity(32)
+                    segs.push((false, rendered.clone()))
                     out.push_str("$${")
                     out.push_str(rendered)
                     out.push_byte('}')
@@ -1919,11 +1998,20 @@ priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<s
                 }
             }
             out.push_byte(b)
+            if i >= body_start && i < body_end { cur_lit.push_byte(b) }
             i += 1
         } else {
             out.push_byte(b)
+            if i >= body_start && i < body_end { cur_lit.push_byte(b) }
             i += 1
         }
+    }
+    if needs_builder && is_quoted {
+        let lit_s = cur_lit.to_str() catch { std.Malformed => "" }
+        if !lit_s.is_empty() {
+            segs.push((true, lit_s))
+        }
+        return build_fmt_from_segments(segs)
     }
     out.to_str() catch { std.Malformed => fmt_raw.clone() }
 }
@@ -2706,20 +2794,29 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
             }
             let fmt_raw = strip_str_continuations(span_str(ast.src, span))
             let out = std.bytes.Bytes.with_capacity(fmt_raw.len() + 32)
+            let segs: Vec<(bool, str)> = []
+            let cur_lit = std.bytes.Bytes.with_capacity(32)
+            let needs_builder = false
             let arg_idx: u64 = 0
             let i: u64 = 0
             let len = fmt_raw.len()
+            let is_quoted = len >= 2 && fmt_raw.byte(0) == '"' && fmt_raw.byte(len - 1) == '"'
+            let body_start: u64 = if is_quoted { 1 } else { 0 }
+            let body_end: u64 = if is_quoted { len - 1 } else { len }
             while i < len {
                 let b = fmt_raw.byte(i)
                 if b == '{' && i + 1 < len && fmt_raw.byte(i + 1) == '{' {
                     out.push_byte('{')
+                    if i >= body_start && i < body_end { cur_lit.push_byte('{') }
                     i += 2
                 } else if b == '}' && i + 1 < len && fmt_raw.byte(i + 1) == '}' {
                     out.push_byte('}')
+                    if i >= body_start && i < body_end { cur_lit.push_byte('}') }
                     i += 2
                 } else if b == '$' {
                     out.push_byte('$')
                     out.push_byte('$')
+                    if i >= body_start && i < body_end { cur_lit.push_str("$$") }
                     i += 1
                 } else if b == 'u' && i + 1 < len && fmt_raw.byte(i + 1) == '{' {
                     let bs_count: u64 = 0
@@ -2730,8 +2827,10 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                     }
                     if bs_count % 2 == 1 {
                         out.push_byte('\\')
+                        if i >= body_start && i < body_end { cur_lit.push_byte('\\') }
                     }
                     out.push_byte('u')
+                    if i >= body_start && i < body_end { cur_lit.push_byte('u') }
                     i += 1
                 } else if b == '{' {
                     let close = i + 1
@@ -2747,26 +2846,31 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                         spec = sp_s
                     }
                     if is_fmt_ident(target) {
-                        if named_args.get_view(target) is .Some(n_id) {
+                        let rendered_arg = if named_args.get_view(target) is .Some(n_id) {
                             let arg_ty = infer_expr_type(ast, sema, ctx.locals, n_id)
                             let tmp_buf = std.bytes.Bytes.with_capacity(32)
                             let saved = std.mem.replace(mut ctx.out, tmp_buf)
                             emit_expr(mut ctx, ast, sema, n_id)
                             let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
                             ctx.out = saved
-                            let rendered_arg = format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, arg_str, arg_ty, spec)
-                            out.push_byte('$')
-                            out.push_byte('{')
-                            out.push_str(rendered_arg)
-                            out.push_byte('}')
+                            format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, arg_str, arg_ty, spec)
                         } else {
                             let t_ty = if ctx.locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
-                            let rendered_arg = format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, target, t_ty, spec)
-                            out.push_byte('$')
-                            out.push_byte('{')
-                            out.push_str(rendered_arg)
-                            out.push_byte('}')
+                            format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, target, t_ty, spec)
                         }
+                        if is_quoted && is_complex_fmt_expr(rendered_arg) {
+                            needs_builder = true
+                        }
+                        let lit_s = cur_lit.to_str() catch { std.Malformed => "" }
+                        if !lit_s.is_empty() {
+                            segs.push((true, lit_s))
+                        }
+                        cur_lit = std.bytes.Bytes.with_capacity(32)
+                        segs.push((false, rendered_arg.clone()))
+                        out.push_byte('$')
+                        out.push_byte('{')
+                        out.push_str(rendered_arg)
+                        out.push_byte('}')
                     } else {
                         let is_pos = is_fmt_digits(target)
                         let pick_idx = if is_pos {
@@ -2783,6 +2887,15 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                             let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
                             ctx.out = saved
                             let rendered_arg = format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, arg_str, arg_ty, spec)
+                            if is_quoted && is_complex_fmt_expr(rendered_arg) {
+                                needs_builder = true
+                            }
+                            let lit_s = cur_lit.to_str() catch { std.Malformed => "" }
+                            if !lit_s.is_empty() {
+                                segs.push((true, lit_s))
+                            }
+                            cur_lit = std.bytes.Bytes.with_capacity(32)
+                            segs.push((false, rendered_arg.clone()))
                             out.push_byte('$')
                             out.push_byte('{')
                             out.push_str(rendered_arg)
@@ -2795,8 +2908,17 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                     i = if close < len { close + 1 } else { len }
                 } else {
                     out.push_byte(b)
+                    if i >= body_start && i < body_end { cur_lit.push_byte(b) }
                     i += 1
                 }
+            }
+            if needs_builder && is_quoted {
+                let lit_s = cur_lit.to_str() catch { std.Malformed => "" }
+                if !lit_s.is_empty() {
+                    segs.push((true, lit_s))
+                }
+                ctx.out.push_str(build_fmt_from_segments(segs))
+                return
             }
             let rendered = out.to_str() catch { std.Malformed => "\"\"" }
             ctx.out.push_str(rendered)

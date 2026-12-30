@@ -1,0 +1,196 @@
+namespace rust2blood
+
+priv fn check_items_emitted_pkg(name: str, rust_src: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let opts = TranspileOptions {
+        namespace_name: "e2e_items"
+        emit_tests: true
+        emit_docs: true
+        strict: false
+    }
+    let out = transpile_source(rust_src.clone(), opts)
+    let td = std.r#test.TempDir.with_prefix("r2b_items_${name}")?
+    let dir = td.path().clone()
+    let src_dir = std.path.join(dir, "src")
+    defer { td.close_quiet() }
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e_items\"\n}\n")?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), out.code)?
+    let cmd = std.sys.command("blood")
+    cmd.args.push("check")
+    cmd.cwd = dir
+    let ok = true
+    let err_msg = ""
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = output.stderr.clone()
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood check"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(out.code)
+        dbg(err_msg)
+        assert(false)
+    }
+}
+
+test "issue 62 debug format newtype struct avoids nested string interpolation" {
+    let src = """
+    use std::fmt;
+
+    pub struct NameId(u16);
+
+    impl fmt::Debug for NameId {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{:?}", self.0)
+        }
+    }
+
+    pub fn dbg_newtype(n: NameId) -> String {
+        format!("{:?}", n)
+    }
+
+    pub fn dbg_prefixed(n: NameId) -> String {
+        format!("id={:?}", n)
+    }
+
+    pub fn dbg_captured(n: NameId) -> String {
+        format!("id={n:?}")
+    }
+
+    pub struct BoxedId {
+        pub f0: u16,
+    }
+
+    impl fmt::Debug for BoxedId {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{:?}", self)
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("\"$${{")
+    assert out.code.contains("std.text.Builder.new()")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue62_debug_newtype", src)?
+    }
+}
+
+test "issue 40 impl add with nested T::Output resolves cleanly" {
+    let src = """
+    use core::ops::Add;
+
+    pub struct Size<T> {
+        pub width: T,
+        pub height: T,
+    }
+
+    impl<T: Add<U>, U> Add<Size<U>> for Size<T> {
+        type Output = Size<T::Output>;
+        fn add(self, rhs: Size<U>) -> Self::Output {
+            Size { width: self.width + rhs.width, height: self.height + rhs.height }
+        }
+    }
+
+    pub struct Wrap<T> {
+        pub inner: T,
+    }
+
+    pub trait HasBar {
+        type Bar;
+    }
+
+    impl<T: HasBar> HasBar for Wrap<T> {
+        type Bar = Wrap<T::Bar>;
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert !out.code.contains("Size<Output>")
+    assert out.code.contains("pub fn Size.add(move val: Size<u64>, move rhs: Size<u64>) -> Size<u64>")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue40_impl_add_output", src)?
+    }
+}
+
+test "issue 55 const_assert macro in trait impl preserves body and stubs keep method name" {
+    let src = """
+    trait ToU64 {
+        fn to_u64(self) -> u64;
+    }
+
+    impl ToU64 for u64 {
+        fn to_u64(self) -> u64 {
+            some_crate::const_assert!(core::mem::size_of::<u64>() == 8);
+            self
+        }
+    }
+
+    trait AsyncLike {
+        fn compute(self) -> u64;
+    }
+
+    impl AsyncLike for u64 {
+        async fn compute(self) -> u64 {
+            self
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("unsupported macro: some_crate::const_assert!")
+    assert out.code.contains("fn to_u64(val: u64) -> u64")
+    assert out.code.contains("fn compute(val: u64) -> u64")
+    assert !out.code.contains("pub fn u64_compute(")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue55_const_assert_trait_impl", src)?
+    }
+}
+
+test "issue 52 method receiver avoids collision with local val bindings" {
+    let src = """
+    pub struct S {
+        pub n: u64,
+    }
+
+    impl S {
+        pub fn read(&mut self) -> u64 {
+            let val = 42u64;
+            self.n = val;
+            self.n
+        }
+
+        pub fn double_collide(&mut self) -> u64 {
+            let val = 10u64;
+            let this = 5u64;
+            self.n = val + this;
+            self.n
+        }
+
+        pub fn loop_collide(&mut self, xs: &[u64]) -> u64 {
+            let mut total = 0u64;
+            for val in xs {
+                total = total + *val;
+            }
+            self.n = total;
+            self.n
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("mut this: S")
+    assert out.code.contains("mut self_val: S")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue52_self_val_collision", src)?
+    }
+}
