@@ -74,12 +74,12 @@ large_numeric (2,201 LOC)    █                        8.11 ms          (ba.py:
 
 ## Quick Start
 
-### Install Prebuilt Release (`v0.1.12`)
+### Install Prebuilt Release (`v0.1.13`)
 
 Download the SHA-256-verified Linux `x86_64` tarball from [GitHub Releases](https://github.com/cinderflaer/rust2blood/releases):
 
 ```sh
-ver=v0.1.12
+ver=v0.1.13
 base="https://github.com/cinderflaer/rust2blood/releases/download/${ver}"
 curl -fsSLO "${base}/rust2blood-${ver}-linux-x86_64.tar.gz"
 curl -fsSLO "${base}/SHA256SUMS.txt"

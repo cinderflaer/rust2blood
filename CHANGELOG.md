@@ -2,6 +2,20 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.13] - 2026-12-30
+
+### Fixed
+- **Closes 9 issues (`#112–#120`):**
+  - **Parser (`#113`, `#114`, `#115`, `#116`):** Block expressions followed by postfix `.`/`?` fall through to postfix + infix/`as` loops (handles `unsafe { &mut *p }.f = 1` and `unsafe { 1i32 }.min(...) as u32`); Rust 2024 RPIT precise-capturing `+ use<...>` bounds in `parse_type` (`skip_use_capturing_bound`); leading `#![...]` inner attributes and doc comments accepted inside `match` bodies.
+  - **Workspace (`#120`):** Added zero-alloc `ws_is_rs_file` (basename `*.rs`, len > 3) and guarded `ws_collect_mod_files`, `ws_parse_cargo_targets`, and `ws_discover_rs_files_ex` (`target_rels`, `bin_dir`, `root_dir`) so non-`.rs` files in `src/`, `#[path = "..."]` overrides, and Cargo targets are skipped.
+  - **Items & generics (`#112`):** Merge `impl`- and method-level inline + `where`-clause trait bounds on lowered generic methods (`emit_merged_generics`, `emit_fn_decl`, `emit_stub_fn`) while continuing to drop non-Blood/lowered std traits; handle comments/strings/nested brackets and duplicate `T:` clauses cleanly.
+  - **Expressions & patterns (`#117`, `#118`, `#119`):** Byte-slice `strip_prefix`/`strip_suffix` lowered via length + byte loop returning `Option<[u8]>` / `Option<Vec<u8>>` (`str` unchanged); `*d.get_mut(i).{ok_or,ok_or_else,unwrap,expect,?}` assignments lowered to single-eval bounds-checked index writes (guarded against side-effecting receivers via `place_contains_call`, parenthesized `ok_or_else((|| ...))` unwrapped); nested range-binding and `.Or` range patterns preserve bindings and `||`/`&&` guards (including top-level `.Or` expansion and tuple-bind ranges).
+- **Verified `v0.1.13` release gate (pure Blood `v0.0.26`):**
+  - Pure-Blood source tree (`0` non-Blood files in `src/`, `0` `std.Unsafe`) and Markdown link invariants: OK.
+  - `blood check`: `ok: check`; `blood lint --json`: `0` errors (`901` warnings, `58` advice); `blood test --all-reaching`: **`537/537` passed** (`0` failed, `0` skipped, `0` refused); `blood build --release --opt 3`: OK.
+  - Adversarial review by `@professor-2` found 2 Major + 2 Minor defects (`#118` receiver double-eval & paren `ok_or_else`, `#119` nested `.Or` ranges & tuple-bind range); all 4 fixed and re-verified (`[Check OK #73]`).
+  - CLI smoke gates: `benches/medium_module.rs --package --check` (`15` translated, `0` err); `benches/small_numeric.rs --verify --count 32 --seed 42` (`passed:true`, `8` fns, `256` samples).
+
 ## [v0.1.12] - 2026-12-30
 
 ### Fixed

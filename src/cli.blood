@@ -36,7 +36,7 @@ pub struct CliArgs {
 }
 
 pub fn cli_version_text() -> str {
-    "rust2blood 0.1.12 (pure Blood v0.0.26)\n"
+    "rust2blood 0.1.13 (pure Blood v0.0.26)\n"
 }
 
 pub fn cli_help_text() -> str {
