@@ -51,7 +51,9 @@ pub fn Parser.parse_expr_mode(mut p: Parser, min_bp: u32, stop_after_block: bool
     let start = p.peek().start
     let lhs = p.parse_prefix_expr()
     if stop_after_block && p.expr_ends_with_block(lhs) {
-        return p.parse_block_postfix(lhs, start)
+        if !(p.peek_kind() is .Dot || p.peek_kind() is .Question) {
+            return lhs
+        }
     }
     lhs = p.parse_postfix(lhs, start)
     loop {
@@ -433,47 +435,6 @@ pub fn Parser.parse_labeled_expr(mut p: Parser, start: u32, label: Span) -> u32 
             p.parse_prefix_expr()
         }
     }
-}
-
-priv fn Parser.parse_block_postfix(mut p: Parser, init: u32, start: u32) -> u32 {
-    let lhs = init
-    loop {
-        let k = p.peek_kind()
-        if k is .Dot {
-            let _ = p.bump()
-            let name = if p.peek_kind() is .IntLit {
-                tok_span(p.bump())
-            } else {
-                p.parse_ident_span()
-            }
-            let turbofish = if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
-                let _ = p.bump()
-                p.parse_type_args()
-            } else {
-                empty_range()
-            }
-            if p.peek_kind() is .LParen {
-                let args = p.parse_call_args()
-                lhs = p.ast.push_expr(Expr {
-                    kind: .MethodCall { receiver: lhs, method: name, turbofish, args }
-                    span: p.span_from(start)
-                })
-            } else {
-                lhs = p.ast.push_expr(Expr {
-                    kind: .Field { target: lhs, field: name }
-                    span: p.span_from(start)
-                })
-            }
-            continue
-        }
-        if k is .Question {
-            let _ = p.bump()
-            lhs = p.ast.push_expr(Expr { kind: .TryOp { expr: lhs }, span: p.span_from(start) })
-            continue
-        }
-        break
-    }
-    lhs
 }
 
 pub fn Parser.parse_postfix(mut p: Parser, init: u32, start: u32) -> u32 {
@@ -865,7 +826,7 @@ pub fn Parser.parse_match_expr(mut p: Parser, start: u32) -> u32 {
     let arms = Vec.new<u32>()
     p.expect(.LBrace, "expected `{` in `match` expression")
     while !p.is_eof() && !(p.peek_kind() is .RBrace) {
-        if p.peek_kind() is .Pound && p.peek_kind_at(1) is .LBracket {
+        if (p.peek_kind() is .Pound && (p.peek_kind_at(1) is .LBracket || p.peek_kind_at(1) is .Bang)) || p.peek_kind() is .DocComment {
             let _ = p.parse_attrs_and_docs()
             continue
         }

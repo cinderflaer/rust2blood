@@ -743,3 +743,139 @@ pub fn sample() -> &'static [u8] {
     }
     assert saw_diag
 }
+
+test "parse and e2e blood check issue 113 unsafe block field assignment" {
+    let src = """
+pub struct T { pub f: u32, pub arr: [u32; 2] }
+pub fn f(p: *mut T) { unsafe { &mut *p }.f = 1; }
+pub fn g(p: *mut T) { unsafe { &mut *p }.f += 2; }
+pub fn h(p: *mut T) { unsafe { &mut *p }.arr[0] = 3; }
+pub fn k(p: *mut T) -> u32 { unsafe { &mut *p }.f + 1 }
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 4
+    let check_src = """
+pub struct T { pub f: u32 }
+pub fn f(p: *mut T) { unsafe { &mut *p }.f = 1; }
+pub fn g(p: *mut T) { unsafe { &mut *p }.f += 2; }
+"""
+    let out = transpile_source(check_src, TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: false
+        emit_docs: false
+        strict: false
+    })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains(".f = 1")
+    assert out.code.contains(".f += 2")
+    let rt_src = """
+pub struct T { pub f: u32 }
+pub fn get_f(t: &T) -> u32 { unsafe { t }.f + 1 }
+pub fn get_val(t: &T) -> u32 { unsafe { t }.f }
+"""
+    provide { std.sys.Host } {
+        run_parser_pkg_test(
+            "issue_113_unsafe_field_read",
+            rt_src,
+            "test \"rt issue 113\" { let t = T { f: 41u32 }; assert get_f(t) == 42u32; assert get_val(t) == 41u32 }",
+        )?
+    }
+}
+
+test "parse and e2e blood check issue 114 unsafe block method chain cast" {
+    let src = """
+pub fn f() -> u32 { unsafe { 1i32 }.min(unsafe { 2i32 }) as u32 }
+pub fn g(x: i32) -> i32 { unsafe { x }.wrapping_add(1) + 2 }
+"""
+    let ast = parse_rust(src.clone())
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 2
+    provide { std.sys.Host } {
+        run_parser_pkg_test(
+            "issue_114_unsafe_cast",
+            src,
+            "test \"rt issue 114\" { assert f() == 1u32; assert g(4i32) == 7i32 }",
+        )?
+    }
+}
+
+test "parse and e2e blood check issue 115 rpit precise capturing use bound" {
+    let src = """
+pub fn get_idx<'a, T>(xs: &'a [T]) -> impl Fn(&usize) -> bool + use<'a, T> {
+    move |&i| i < xs.len()
+}
+pub fn with_const<'a, T, const N: usize>(xs: &'a [T; N]) -> impl Fn(&usize) -> bool + Send + use<'a, T, N,> {
+    move |&i| i < xs.len()
+}
+pub fn empty_cap() -> impl Fn(u32) -> u32 + use<> {
+    |x| x + 1
+}
+pub fn nested_cap<'a, T>(xs: &'a [T]) -> Option<impl Fn(&usize) -> bool + use<'a, T>> {
+    Some(move |&i| i < xs.len())
+}
+pub fn dyn_cap<'a, T>(cb: &dyn Fn(u32) -> u32 + use<'a, T>) -> u32 {
+    cb(1)
+}
+pub fn where_cap<'a, T, F>(f: F) -> impl Iterator<Item = u32> + use<'a, T, F>
+where
+    F: Fn() -> u32 + use<'a, T>,
+{
+    let _ = f;
+    Vec::new().into_iter()
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 6
+    let repro_out = transpile_source("""
+pub fn get_idx<'a, T>(xs: &'a [T]) -> impl Fn(&usize) -> bool + use<'a, T> {
+    move |&i| i < xs.len()
+}
+""", TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: false
+        emit_docs: false
+        strict: false
+    })
+    assert repro_out.parse_errors.is_empty()
+    assert repro_out.code.contains("pub fn get_idx<T>(xs: [T]) -> (u64) -> bool")
+    let check_src = """
+pub fn iter_cap<'a, T>(_xs: &'a [T]) -> impl Iterator<Item = u32> + use<'a, T> {
+    vec![1u32, 2u32]
+}
+pub fn param_cap<'a, T>(cb: impl Fn(u32) -> u32 + use<'a, T>) -> u32 {
+    cb(41u32)
+}
+"""
+    provide { std.sys.Host } {
+        run_parser_pkg_test(
+            "issue_115_use_capturing",
+            check_src,
+            "test \"rt issue 115\" { let xs: [u32] = [1u32]; let v = iter_cap(xs); assert v.len() == 2; assert param_cap<u32>({ x => x + 1u32 }) == 42u32 }",
+        )?
+    }
+}
+
+test "parse and e2e blood test issue 116 inner attrs in match body" {
+    let src = """
+pub fn f(x: i32) -> i32 {
+    match x {
+        #![allow(unused)]
+        #![cfg_attr(all(test, exhaustive), deny(non_exhaustive_omitted_patterns))]
+        0 => 1,
+        _ => 2,
+    }
+}
+"""
+    let ast = parse_rust(src.clone())
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 1
+    provide { std.sys.Host } {
+        run_parser_pkg_test(
+            "issue_116_match_inner_attr",
+            src,
+            "test \"rt issue 116\" { assert f(0i32) == 1i32; assert f(5i32) == 2i32 }",
+        )?
+    }
+}

@@ -530,6 +530,38 @@ pub fn Parser.eat_angle_gt(mut p: Parser) {
     p.error_here("expected `>`")
 }
 
+priv fn Parser.skip_use_capturing_bound(mut p: Parser) {
+    // Consume Rust 2024 RPIT precise capturing bound `use<...>`
+    let _ = p.bump()
+    if !p.eat_angle_lt() {
+        return
+    }
+    let angle: u64 = 1
+    while !p.is_eof() && angle > 0 {
+        let tk = p.peek_kind()
+        if tk is .Lt {
+            angle += 1
+        } else if tk is .Shl {
+            angle += 2
+        } else if tk is .Gt {
+            angle -= 1
+        } else if tk is .Shr {
+            if angle == 1 && p.pos < p.toks.len() {
+                let t = p.toks[p.pos]
+                p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                angle = 0
+                break
+            } else if angle >= 2 {
+                angle -= 2
+            } else {
+                angle = 0
+                break
+            }
+        }
+        let _ = p.bump()
+    }
+}
+
 pub fn Parser.skip_where_clause(mut p: Parser) {
     if !p.eat(.KwWhere) {
         return
@@ -791,13 +823,15 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             }
             p.expect(.RParen, "expected `)` in callable trait bound")
             let ret = if p.eat(.Arrow) { p.parse_type() } else { NO_ID }
-            // Consume any trailing `+ Send + Sync + 'static` bounds
+            // Consume any trailing `+ Send + Sync + 'static + use<'a, T>` bounds
             while p.eat(.Plus) {
                 if p.peek_kind() is .Pound {
-            let _ = p.parse_attrs_and_docs()
-        }
-        if p.peek_kind() is .Lifetime {
+                    let _ = p.parse_attrs_and_docs()
+                }
+                if p.peek_kind() is .Lifetime {
                     let _ = p.bump()
+                } else if p.peek_kind() is .KwUse && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
+                    p.skip_use_capturing_bound()
                 } else {
                     let _ = p.parse_type()
                 }
