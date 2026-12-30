@@ -609,6 +609,50 @@ test "e2e blood check issue 10 float trailing dot and int trailing underscore" {
     }
 }
 
+test "emit and e2e blood check issue 50 typed float literal bindings" {
+    let src = """
+    pub fn sum_f64(xs: &[f64]) -> f64 {
+        let mut total = 0.0_f64;
+        for &x in xs { total += x; }
+        total
+    }
+
+    pub fn scale(x: f32) -> f32 {
+        let factor = 1.5_f32;
+        let offset: f32 = -2e-3f32;
+        let unit = 1f32;
+        x * factor + offset + unit
+    }
+
+    pub fn exponent() -> f64 {
+        let base = 0.0f64;
+        let delta = (2.5E+2_f64);
+        base + delta
+    }
+
+    pub fn other_literals() -> (f64, u32, f32) {
+        let plain: f64 = 3.25;
+        let count = 42_u32;
+        let values = [1.5_f32, 2.0f32];
+        (plain, count, scale(values[0]) + scale(1e-3_f32))
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.blocked_count == 0
+    assert out.code.contains("let total: f64 = 0.0\n")
+    assert out.code.contains("let factor: f32 = 1.5\n")
+    assert out.code.contains("let offset: f32 = -2e-3\n")
+    assert out.code.contains("let unit: f32 = 1.0\n")
+    assert out.code.contains("let base: f64 = 0.0\n")
+    assert out.code.contains("let delta: f64 = 2.5E+2\n")
+    assert out.code.contains("let plain: f64 = 3.25\n")
+    assert out.code.contains("let count = 42u32\n")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue50_float_bindings", src)?
+    }
+}
+
 test "e2e blood check issue 11 debug_assert macros" {
     let src = """
     pub fn check_pos(x: i32) -> i32 {

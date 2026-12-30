@@ -446,6 +446,7 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
             let rendered_pat = ctx.out.to_str() catch { std.Malformed => "_" }
             ctx.out = saved_p
             ctx.out.push_str(rendered_pat)
+            let (float_ty, float_body) = split_float_binding(ast, init)
             let rendered_ty = if ty != NO_ID && !type_has_infer(ast, ty) {
                 let tbuf = std.bytes.Bytes.with_capacity(32)
                 let saved_t = std.mem.replace(mut ctx.out, tbuf)
@@ -457,7 +458,7 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     rt
                 }
             } else {
-                ""
+                float_ty
             }
             if !rendered_ty.is_empty() {
                 ctx.out.push_str(": ")
@@ -512,7 +513,9 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                 let saved_i = std.mem.replace(mut ctx.out, ibuf)
                 let target_bty = if ty != NO_ID && !type_has_infer(ast, ty) { map_rust_type(ast, sema, ty) } else { "" }
                 let is_wild_let = rendered_pat.trim() == "_"
-                if is_wild_let {
+                if !float_body.is_empty() {
+                    emit_float_lit(mut ctx, float_body)
+                } else if is_wild_let {
                     if !target_bty.is_empty() && try_emit_iter_chain_typed(mut ctx, ast, sema, init, target_bty) {
                         ()
                     } else {
@@ -2217,6 +2220,27 @@ priv fn emit_int_lit(mut ctx: EmitCtx, raw: str) {
     if !sfx.is_empty() {
         ctx.out.push_str(sfx)
     }
+}
+
+// Only move the suffix when the literal is the entire initializer. Nested
+// expressions such as array elements can still need it to establish their type.
+priv fn split_float_binding(ast: Ast, init: u32) -> (str, str) {
+    let id = unwrap_parens_id(ast, init)
+    let negative = false
+    if id != NO_ID && id.to_u64() < ast.exprs.len() && ast.exprs[id.to_u64()].kind is .Unary { op: .Neg, operand } {
+        negative = true
+        id = unwrap_parens_id(ast, operand)
+    }
+    if id != NO_ID && id.to_u64() < ast.exprs.len() && ast.exprs[id.to_u64()].kind is .FloatLit { span } {
+        let raw = span_str(ast.src, span)
+        if raw.ends_with("f32") || raw.ends_with("f64") {
+            let end = raw.len() - 3
+            let ty: view str = raw[end..raw.len()]
+            let body: view str = raw[0..end]
+            return (ty.to_owned(), if negative { "-${body}" } else { body.to_owned() })
+        }
+    }
+    ("", "")
 }
 
 priv fn emit_float_lit(mut ctx: EmitCtx, raw: str) {
