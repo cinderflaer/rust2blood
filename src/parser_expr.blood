@@ -653,10 +653,32 @@ pub fn Parser.parse_struct_lit(mut p: Parser, start: u32, path: Span) -> u32 {
             break
         }
         let fs = p.peek().start
-        let fname = p.parse_ident_span()
+        let is_num_field = false
+        let fname = if p.peek_kind() is .IntLit {
+            is_num_field = true
+            let raw_idx = tok_span(p.bump())
+            let idx_s = span_str(p.ast.src, raw_idx)
+            let ok_digits = !idx_s.is_empty()
+            for di in 0..idx_s.len() {
+                let db = idx_s.byte(di)
+                if db < '0' || db > '9' {
+                    ok_digits = false
+                    break
+                }
+            }
+            if !ok_digits {
+                p.error_here("expected numeric field index")
+            }
+            raw_idx
+        } else {
+            p.parse_ident_span()
+        }
         let val = NO_ID
         let shorthand = false
-        if p.eat(.Colon) {
+        if is_num_field {
+            p.expect(.Colon, "expected `:` after numeric field index")
+            val = p.parse_expr(0)
+        } else if p.eat(.Colon) {
             val = p.parse_expr(0)
         } else {
             shorthand = true
