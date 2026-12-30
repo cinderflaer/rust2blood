@@ -5709,3 +5709,116 @@ test "issue 96 workspace replaces full qualified type alias paths without mod pr
         assert rep.check_ok
     }
 }
+
+test "issue 103 serde_json cfg tail expr does not swallow closing brace or sibling fn" {
+    let dis = Set.new<str>()
+    let _ = dis.insert("arbitrary_precision")
+    let num_rs = """
+    #[derive(Copy, Clone)]
+    pub enum N { PosInt(u64), NegInt(i64), Float(f64) }
+    #[derive(Copy, Clone)]
+    pub struct Number { pub n: N }
+    impl Number {
+        pub fn as_i128(&self) -> Option<i128> {
+            #[cfg(not(feature = "arbitrary_precision"))]
+            match self.n {
+                N::PosInt(n) => Some(n as i64),
+                N::NegInt(n) => Some(n),
+                N::Float(_) => None,
+            }
+            #[cfg(feature = "arbitrary_precision")]
+            self.n.parse().ok()
+        }
+        pub fn as_u128(&self) -> Option<u128> {
+            #[cfg(feature = "arbitrary_precision")]
+            self.n.parse().ok()
+            #[cfg(not(feature = "arbitrary_precision"))]
+            match self.n {
+                N::PosInt(n) => Some(n),
+                N::NegInt(_) | N::Float(_) => None,
+            }
+        }
+    }
+    """
+    let stripped = ws_strip_disabled_features(num_rs, dis)
+    assert !stripped.contains("self.n.parse()")
+    assert stripped.contains("pub fn as_i128")
+    assert stripped.contains("pub fn as_u128")
+    assert stripped.contains("N::PosInt(n) => Some(n as i64)")
+    assert stripped.contains("N::PosInt(n) => Some(n)")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue103_sjson_cfg"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"sjson103\"\nedition = \"2021\"\n\n[features]\ndefault = []\narbitrary_precision = []\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod number;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/number.rs", num_rs) catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "sjson103",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let nb = std.sys.Fs.read_text("${out_dir}/src/number.blood") catch { _ => { assert false; return } }
+        assert nb.contains("pub fn Number.as_i128(val: Number)")
+        assert nb.contains("pub fn Number.as_u128(val: Number)")
+        assert !nb.contains("val: )")
+        assert !nb.contains(".parse()")
+        assert rep.check_ok
+    }
+}
+
+test "issue 104 naga cfg deserialize impl with lifetimes and where clause strips cleanly" {
+    let dis = Set.new<str>()
+    let _ = dis.insert("deserialize")
+    let arena_rs = """
+    pub struct Arena<T> { pub len: usize, pub marker: T }
+
+    #[cfg(feature = "deserialize")]
+    impl<'de, T> serde::Deserialize<'de> for Arena<T>
+    where
+        T: serde::Deserialize<'de>,
+    {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Err(deserializer)
+        }
+    }
+
+    #[cfg(feature = "deserialize")]
+    fn deserialize_helper<'de, D>(d: D) -> Result<usize, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(0)
+    }
+
+    pub fn keep_arena() -> usize { 42 }
+    """
+    let stripped = ws_strip_disabled_features(arena_rs, dis)
+    assert !stripped.contains("serde::Deserialize")
+    assert !stripped.contains("deserialize_helper")
+    assert stripped.contains("pub fn keep_arena")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue104_naga_cfg"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"naga104\"\nedition = \"2021\"\n\n[features]\ndefault = []\ndeserialize = []\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod arena;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/arena.rs", arena_rs) catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "naga104",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        for fi in 0..rep.files.len() {
+            assert rep.files[fi].parse_error_count == 0
+        }
+        assert rep.check_ok
+    }
+}
