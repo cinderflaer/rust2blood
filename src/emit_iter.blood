@@ -3031,6 +3031,327 @@ priv fn emit_slice_pat_binds(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, elems
     }
 }
 
+priv struct SliceRangeStep {
+    pub lo: u32
+    pub hi: u32
+    pub inclusive: bool
+}
+
+priv struct ZipWbSlot {
+    pub base_expr: u32
+    pub alias_base: str
+    pub idx_var: str
+    pub var_name: str
+}
+
+priv fn peel_slice_ranges(ast: Ast, expr_id: u32) -> (u32, Vec<SliceRangeStep>) {
+    let steps: Vec<SliceRangeStep> = []
+    let cur = expr_id
+    for _ in 0..16 {
+        if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
+            break
+        }
+        match ast.exprs[cur.to_u64()].kind {
+            .Paren { inner } => {
+                cur = inner
+            }
+            .Unary { op, operand } if op is .Ref || op is .RefMut || op is .Deref => {
+                cur = operand
+            }
+            .Index { target, index } => {
+                let idx_u = unwrap_parens_id(ast, index)
+                if idx_u != NO_ID && idx_u.to_u64() < ast.exprs.len() {
+                    if ast.exprs[idx_u.to_u64()].kind is .Range { lo, hi, inclusive } {
+                        steps.push(SliceRangeStep { lo, hi, inclusive })
+                        cur = target
+                        continue
+                    }
+                }
+                break
+            }
+            _ => break
+        }
+    }
+    (cur, steps)
+}
+
+priv fn has_slice_range_step(ast: Ast, expr_id: u32) -> bool {
+    let (_, steps) = peel_slice_ranges(ast, expr_id)
+    !steps.is_empty()
+}
+
+priv fn emit_wb_base(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, base_expr: u32, alias_base: str) {
+    if !alias_base.is_empty() {
+        ctx.out.push_str(alias_base)
+    } else {
+        emit_expr(mut ctx, ast, sema, base_expr)
+    }
+}
+
+priv fn emit_slice_bounds_init(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, base_expr: u32, steps: Vec<SliceRangeStep>, prefix: str) -> (str, str, str, bool) {
+    let alias_base = ""
+    let alias_lo = ""
+    if base_expr != NO_ID && base_expr.to_u64() < ast.exprs.len() && ast.exprs[base_expr.to_u64()].kind is .Path { path: bp, turbofish: _ } {
+        let br = span_str(ast.src, bp)
+        if ctx.mut_slice_aliases.get_view(br) is .Some(pair) {
+            alias_base = pair.0.clone()
+            alias_lo = pair.1.clone()
+        }
+    }
+    if steps.is_empty() && alias_base.is_empty() {
+        return ("", "", "", false)
+    }
+    let off_var = ctx.fresh_tmp("${prefix}off")
+    let end_var = ctx.fresh_tmp("${prefix}end")
+    if steps.len() == 1 && alias_base.is_empty() {
+        let st = steps[0]
+        ctx.write_indent()
+        ctx.out.push_str("let ${off_var}: u64 = ")
+        if st.lo != NO_ID { emit_expr(mut ctx, ast, sema, st.lo) } else { ctx.out.push_byte('0') }
+        ctx.out.push_byte('\n')
+        if st.hi != NO_ID {
+            let h_tmp = ctx.fresh_tmp("${prefix}hi")
+            ctx.write_indent()
+            ctx.out.push_str("let ${h_tmp}: u64 = (")
+            emit_expr(mut ctx, ast, sema, st.hi)
+            if st.inclusive { ctx.out.push_str(") + 1\n") } else { ctx.out.push_str(")\n") }
+            ctx.write_indent()
+            ctx.out.push_str("let ${end_var}: u64 = if ${h_tmp} < ")
+            emit_expr(mut ctx, ast, sema, base_expr)
+            ctx.out.push_str(".len() { ${h_tmp} } else { ")
+            emit_expr(mut ctx, ast, sema, base_expr)
+            ctx.out.push_str(".len() }\n")
+        } else {
+            ctx.write_indent()
+            ctx.out.push_str("let ${end_var}: u64 = ")
+            emit_expr(mut ctx, ast, sema, base_expr)
+            ctx.out.push_str(".len()\n")
+        }
+        return (alias_base, off_var, end_var, true)
+    }
+    ctx.write_indent()
+    if !alias_base.is_empty() {
+        ctx.out.push_str("let ${off_var}: u64 = ${alias_lo}\n")
+    } else {
+        ctx.out.push_str("let ${off_var}: u64 = 0\n")
+    }
+    ctx.write_indent()
+    ctx.out.push_str("let ${end_var}: u64 = ")
+    emit_wb_base(mut ctx, ast, sema, base_expr, alias_base)
+    ctx.out.push_str(".len()\n")
+    let si = steps.len()
+    while si > 0 {
+        si -= 1
+        let st = steps[si]
+        if st.lo != NO_ID || st.hi != NO_ID {
+            let b_tmp = ctx.fresh_tmp("${prefix}b")
+            ctx.push_line("let ${b_tmp} = ${off_var}")
+            if st.lo != NO_ID {
+                ctx.write_indent()
+                ctx.out.push_str("${off_var} = ${b_tmp} + (")
+                emit_expr(mut ctx, ast, sema, st.lo)
+                ctx.out.push_str(")\n")
+            }
+            if st.hi != NO_ID {
+                let h_tmp = ctx.fresh_tmp("${prefix}h")
+                ctx.write_indent()
+                ctx.out.push_str("let ${h_tmp} = ${b_tmp} + (")
+                emit_expr(mut ctx, ast, sema, st.hi)
+                if st.inclusive { ctx.out.push_str(") + 1\n") } else { ctx.out.push_str(")\n") }
+                ctx.push_line("if ${h_tmp} < ${end_var} { ${end_var} = ${h_tmp} }")
+            }
+        }
+    }
+    (alias_base, off_var, end_var, true)
+}
+
+priv fn expr_has_loop_exit(ast: Ast, expr_id: u32, in_inner_loop: bool, depth: u32) -> bool {
+    if expr_id == NO_ID || depth > 32 || expr_id.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Return { .. } | .TryOp { .. } => true
+        .Continue { .. } | .Break { .. } => !in_inner_loop
+        .Closure { .. } => false
+        .Block { stmts, tail, is_unsafe: _ } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx >= ast.id_pool.len() { continue }
+                let sid = ast.id_pool[idx].to_u64()
+                if sid >= ast.stmts.len() { continue }
+                match ast.stmts[sid].kind {
+                    .Expr { expr, has_semi: _ } => {
+                        if expr_has_loop_exit(ast, expr, in_inner_loop, depth + 1) { return true }
+                    }
+                    .Let { pat: _, ty: _, init, else_br } => {
+                        if expr_has_loop_exit(ast, init, in_inner_loop, depth + 1) || expr_has_loop_exit(ast, else_br, in_inner_loop, depth + 1) { return true }
+                    }
+                    .Item { item: _ } => {}
+                }
+            }
+            expr_has_loop_exit(ast, tail, in_inner_loop, depth + 1)
+        }
+        .If { cond, then_br, else_br } => {
+            expr_has_loop_exit(ast, cond, in_inner_loop, depth + 1)
+                || expr_has_loop_exit(ast, then_br, in_inner_loop, depth + 1)
+                || expr_has_loop_exit(ast, else_br, in_inner_loop, depth + 1)
+        }
+        .IfLet { pat: _, scrutinee, then_br, else_br } => {
+            expr_has_loop_exit(ast, scrutinee, in_inner_loop, depth + 1)
+                || expr_has_loop_exit(ast, then_br, in_inner_loop, depth + 1)
+                || expr_has_loop_exit(ast, else_br, in_inner_loop, depth + 1)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_has_loop_exit(ast, scrutinee, in_inner_loop, depth + 1) { return true }
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let aid = ast.id_pool[idx].to_u64()
+                    if aid < ast.arms.len() && (expr_has_loop_exit(ast, ast.arms[aid].guard, in_inner_loop, depth + 1) || expr_has_loop_exit(ast, ast.arms[aid].body, in_inner_loop, depth + 1)) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .For { label: _, pat: _, iter, body } => {
+            expr_has_loop_exit(ast, iter, in_inner_loop, depth + 1) || expr_has_loop_exit(ast, body, true, depth + 1)
+        }
+        .While { label: _, cond, body } => {
+            expr_has_loop_exit(ast, cond, in_inner_loop, depth + 1) || expr_has_loop_exit(ast, body, true, depth + 1)
+        }
+        .WhileLet { label: _, pat: _, scrutinee, body } => {
+            expr_has_loop_exit(ast, scrutinee, in_inner_loop, depth + 1) || expr_has_loop_exit(ast, body, true, depth + 1)
+        }
+        .Loop { label: _, body } => expr_has_loop_exit(ast, body, true, depth + 1)
+        .Binary { op: _, lhs, rhs } => {
+            expr_has_loop_exit(ast, lhs, in_inner_loop, depth + 1) || expr_has_loop_exit(ast, rhs, in_inner_loop, depth + 1)
+        }
+        .Unary { op: _, operand } => expr_has_loop_exit(ast, operand, in_inner_loop, depth + 1)
+        .Paren { inner } => expr_has_loop_exit(ast, inner, in_inner_loop, depth + 1)
+        .Index { target, index } => {
+            expr_has_loop_exit(ast, target, in_inner_loop, depth + 1) || expr_has_loop_exit(ast, index, in_inner_loop, depth + 1)
+        }
+        .Field { target, field: _ } => expr_has_loop_exit(ast, target, in_inner_loop, depth + 1)
+        .Call { callee, args } => {
+            if expr_has_loop_exit(ast, callee, in_inner_loop, depth + 1) { return true }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_has_loop_exit(ast, ast.id_pool[idx], in_inner_loop, depth + 1) { return true }
+            }
+            false
+        }
+        .MethodCall { receiver, method: _, turbofish: _, args } => {
+            if expr_has_loop_exit(ast, receiver, in_inner_loop, depth + 1) { return true }
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_has_loop_exit(ast, ast.id_pool[idx], in_inner_loop, depth + 1) { return true }
+            }
+            false
+        }
+        .Tuple { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_has_loop_exit(ast, ast.id_pool[idx], in_inner_loop, depth + 1) { return true }
+            }
+            false
+        }
+        .Array { elems } => {
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() && expr_has_loop_exit(ast, ast.id_pool[idx], in_inner_loop, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn unwrap_pat_ident_raw(ast: Ast, pat_id: u32) -> str {
+    let cur = pat_id
+    for _ in 0..4 {
+        if cur == NO_ID || cur.to_u64() >= ast.pats.len() {
+            return ""
+        }
+        match ast.pats[cur.to_u64()].kind {
+            .Ref { is_mut: _, inner } => cur = inner
+            .Ident { name, is_mut: _, is_ref: _, subpat: _ } => {
+                let raw = span_str(ast.src, name)
+                if raw == "_" || raw.is_empty() { return "" }
+                return raw
+            }
+            _ => return ""
+        }
+    }
+    ""
+}
+
+// Unpacks `for pat in base.zip(r0).zip(r1)...` into `(ok, base_ident_raw, rhs_ident_raws)`
+// where `rhs_ident_raws` is ordered inner-to-outer (`r0`, `r1`, ...) matching `fzip_*`.
+priv fn unpack_zip_pat_bindings(ast: Ast, pat: u32, num_zips: u64, stages_rev: Vec<IterStageKind>, enum_before_zip: bool) -> (bool, str, Vec<str>) {
+    let rhs_out: Vec<str> = []
+    if num_zips == 0 || pat == NO_ID || pat.to_u64() >= ast.pats.len() {
+        return (false, "", rhs_out)
+    }
+    let num_enums: u64 = 0
+    for si in 0..stages_rev.len() {
+        match stages_rev[si] {
+            .Enumerate => num_enums += 1
+            .FlatMap { .. } | .FilterMap { .. } | .MapWhile { .. } => return (false, "", rhs_out)
+            _ => {}
+        }
+    }
+    if num_enums > 0 && enum_before_zip {
+        return (false, "", rhs_out)
+    }
+    let cur = pat
+    for _ in 0..num_enums {
+        if cur == NO_ID || cur.to_u64() >= ast.pats.len() {
+            return (false, "", rhs_out)
+        }
+        if ast.pats[cur.to_u64()].kind is .Tuple { elems } && elems.len == 2 && (elems.start + 1).to_u64() < ast.id_pool.len() {
+            cur = ast.id_pool[(elems.start + 1).to_u64()]
+        } else {
+            return (false, "", rhs_out)
+        }
+    }
+    let rhs_rev: Vec<str> = []
+    for _ in 0..num_zips {
+        if cur == NO_ID || cur.to_u64() >= ast.pats.len() {
+            return (false, "", rhs_out)
+        }
+        if ast.pats[cur.to_u64()].kind is .Tuple { elems } && elems.len == 2 && (elems.start + 1).to_u64() < ast.id_pool.len() {
+            let p_left = ast.id_pool[elems.start.to_u64()]
+            let p_right = ast.id_pool[(elems.start + 1).to_u64()]
+            rhs_rev.push(unwrap_pat_ident_raw(ast, p_right))
+            cur = p_left
+        } else {
+            return (false, "", rhs_out)
+        }
+    }
+    let ri = rhs_rev.len()
+    while ri > 0 {
+        ri -= 1
+        rhs_out.push(rhs_rev[ri].clone())
+    }
+    let base_raw = unwrap_pat_ident_raw(ast, cur)
+    (true, base_raw, rhs_out)
+}
+
+priv fn emit_zip_wb_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, slot: ZipWbSlot, is_defer: bool) {
+    ctx.write_indent()
+    if is_defer {
+        ctx.out.push_str("defer { ")
+    }
+    emit_wb_base(mut ctx, ast, sema, slot.base_expr, slot.alias_base)
+    ctx.out.push_str("[${slot.idx_var}] = ${slot.var_name}")
+    if is_defer {
+        ctx.out.push_str(" }\n")
+    } else {
+        ctx.out.push_byte('\n')
+    }
+}
+
 priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u32, body: u32) -> bool {
     let cur = unwrap_parens_id(ast, iter)
     if cur == NO_ID || cur.to_u64() >= ast.exprs.len() {
@@ -3100,6 +3421,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     }
     let has_enum = false
     let enum_before_rev = false
+    let enum_before_zip = false
     let has_rev = false
     let has_take = false
     let take_expr = NO_ID
@@ -3130,6 +3452,9 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             if m == "enumerate" && args.len == 0 {
                 if has_rev {
                     enum_before_rev = true
+                }
+                if has_zip {
+                    enum_before_zip = true
                 }
                 for_stages_rev.push(IterStageKind.Enumerate)
                 has_enum = true
@@ -3748,7 +4073,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                     }
                 }
                 let p1_is_ident = p1 != NO_ID && p1.to_u64() < ast.pats.len() && ast.pats[p1.to_u64()].kind is .Ident { .. }
-                if !other_is_mut || p1_is_ident {
+                if (!other_is_mut || p1_is_ident) && !has_slice_range_step(ast, src_expr) && !has_slice_range_step(ast, other_src) && !expr_has_loop_exit(ast, body, false, 0) {
                     let dst_name = escape_blood_ident(span_str(ast.src, n0))
                     let mzi = ctx.fresh_tmp("mzi")
                     let mzlen = ctx.fresh_tmp("mzlen")
@@ -4171,55 +4496,89 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
     let fzip_is_range: Vec<bool> = []
     let fzip_is_incl: Vec<bool> = []
     let fzip_is_iter: Vec<bool> = []
-    let zip_rhs_wb_src = NO_ID
-    let zip_rhs_wb_idx = ""
-    let zip_rhs_wb_var = ""
-    if has_zip && zip_others.len() == 1 && !has_pred && !has_step && !has_chain && !has_rev && pat != NO_ID && pat.to_u64() < ast.pats.len() {
-        if ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && (elems.start + 1).to_u64() < ast.id_pool.len() {
-            let p1 = ast.id_pool[(elems.start + 1).to_u64()]
-            if p1 != NO_ID && p1.to_u64() < ast.pats.len() && ast.pats[p1.to_u64()].kind is .Ident { name: n1, is_mut: _, is_ref: _, subpat: _ } {
-                let p1_raw = span_str(ast.src, n1)
-                let zo = unwrap_parens_id(ast, zip_others[0])
-                let rhs_src = zo
-                let rhs_mut = false
-                if zo != NO_ID && zo.to_u64() < ast.exprs.len() && ast.exprs[zo.to_u64()].kind is .MethodCall { receiver: ocr, method: ocm, turbofish: _, args: oca } && oca.len == 0 {
-                    let omn = span_str(ast.src, ocm)
-                    if omn == "iter_mut" {
-                        rhs_src = ocr
-                        rhs_mut = true
-                    } else if omn == "iter" || omn == "into_iter" {
-                        rhs_src = ocr
-                    }
-                }
-                if !rhs_mut && expr_mutates_ident(ast, body, p1_raw, 0) {
-                    rhs_mut = true
-                }
-                if rhs_mut {
-                    zip_rhs_wb_src = rhs_src
-                    zip_rhs_wb_idx = ctx.fresh_tmp("zri")
-                    zip_rhs_wb_var = escape_blood_ident(p1_raw)
-                }
-            }
-        }
+    let fzip_wb_active: Vec<bool> = []
+    let fzip_wb_base: Vec<u32> = []
+    let fzip_wb_alias: Vec<str> = []
+    let fzip_wb_off: Vec<str> = []
+    let fzip_wb_end: Vec<str> = []
+    let fzip_wb_ri: Vec<str> = []
+    let fzip_wb_var: Vec<str> = []
+    let zip_pat_ok = false
+    let zip_base_wb_raw = ""
+    let zip_rhs_wb_raws: Vec<str> = []
+    if has_zip && !has_rev && !has_chain && !has_step {
+        let (ok_p, b_raw, r_raws) = unpack_zip_pat_bindings(ast, pat, zip_others.len(), for_stages_rev, enum_before_zip)
+        zip_pat_ok = ok_p
+        zip_base_wb_raw = b_raw
+        zip_rhs_wb_raws = r_raws
     }
-    if has_zip && zip_rhs_wb_src != NO_ID {
-        let ziv = ctx.fresh_tmp("fzidx")
-        ctx.push_line("let ${ziv}: u64 = 0")
-        fzip_vars.push("")
-        fzip_idx_vars.push(ziv)
-        fzip_end_vars.push("")
-        fzip_is_range.push(false)
-        fzip_is_incl.push(false)
-        fzip_is_iter.push(false)
-    } else if has_zip {
+    let base_zip_wb_active = is_iter_mut && has_zip && !has_rev && !has_chain && !has_step && (src_kind is .Normal) && zip_pat_ok && !zip_base_wb_raw.is_empty()
+    let base_wb_expr = NO_ID
+    let base_wb_alias = ""
+    let base_wb_off = ""
+    let base_wb_end = ""
+    let base_wb_idx = ""
+    let base_wb_ri = ""
+    let base_wb_var = ""
+    if base_zip_wb_active {
+        let (b_base, b_steps) = peel_slice_ranges(ast, src_expr)
+        let (b_alias, b_off, b_end, _) = emit_slice_bounds_init(mut ctx, ast, sema, b_base, b_steps, "bz")
+        base_wb_expr = b_base
+        base_wb_alias = b_alias
+        base_wb_off = b_off
+        base_wb_end = b_end
+        base_wb_idx = ctx.fresh_tmp("bzidx")
+        base_wb_ri = ctx.fresh_tmp("bzri")
+        base_wb_var = escape_blood_ident(zip_base_wb_raw)
+    }
+    if has_zip {
         let zi = zip_others.len()
+        let fz_pos: u64 = 0
         while zi > 0 {
             zi -= 1
             let other = zip_others[zi]
+            let o_id = unwrap_parens_id(ast, other)
+            let rhs_src = o_id
+            let rhs_is_mut = false
+            if o_id != NO_ID && o_id.to_u64() < ast.exprs.len() && ast.exprs[o_id.to_u64()].kind is .MethodCall { receiver: ocr, method: ocm, turbofish: _, args: oca } && oca.len == 0 {
+                let omn = span_str(ast.src, ocm)
+                if omn == "iter_mut" {
+                    rhs_src = ocr
+                    rhs_is_mut = true
+                } else if omn == "iter" || omn == "into_iter" {
+                    rhs_src = ocr
+                }
+            }
+            let rhs_raw = if zip_pat_ok && fz_pos < zip_rhs_wb_raws.len() { zip_rhs_wb_raws[fz_pos].clone() } else { "" }
+            if !rhs_is_mut && !has_pred && !has_step && !has_chain && !has_rev && zip_others.len() == 1 && !rhs_raw.is_empty() && expr_mutates_ident(ast, body, rhs_raw, 0) {
+                rhs_is_mut = true
+            }
+            let do_rhs_wb = rhs_is_mut && !has_rev && !has_chain && !has_step && zip_pat_ok && !rhs_raw.is_empty()
+            if do_rhs_wb {
+                let (r_base, r_steps) = peel_slice_ranges(ast, rhs_src)
+                let (r_alias, r_off, r_end, _) = emit_slice_bounds_init(mut ctx, ast, sema, r_base, r_steps, "fz")
+                let ziv = ctx.fresh_tmp("fzidx")
+                let zri = ctx.fresh_tmp("fzri")
+                ctx.push_line("let ${ziv}: u64 = 0")
+                fzip_vars.push("")
+                fzip_idx_vars.push(ziv)
+                fzip_end_vars.push("")
+                fzip_is_range.push(false)
+                fzip_is_incl.push(false)
+                fzip_is_iter.push(false)
+                fzip_wb_active.push(true)
+                fzip_wb_base.push(r_base)
+                fzip_wb_alias.push(r_alias)
+                fzip_wb_off.push(r_off)
+                fzip_wb_end.push(r_end)
+                fzip_wb_ri.push(zri)
+                fzip_wb_var.push(escape_blood_ident(rhs_raw))
+                fz_pos += 1
+                continue
+            }
             let zv = ctx.fresh_tmp("fzsrc")
             let ziv = ctx.fresh_tmp("fzidx")
             let zev = ctx.fresh_tmp("fzend")
-            let o_id = unwrap_parens_id(ast, other)
             if o_id != NO_ID && o_id.to_u64() < ast.exprs.len() && ast.exprs[o_id.to_u64()].kind is .Range { lo, hi, inclusive } {
                 ctx.write_indent()
                 ctx.out.push_str("let ${ziv} = ")
@@ -4277,6 +4636,14 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 fzip_is_incl.push(false)
                 fzip_is_iter.push(is_cust_it)
             }
+            fzip_wb_active.push(false)
+            fzip_wb_base.push(NO_ID)
+            fzip_wb_alias.push("")
+            fzip_wb_off.push("")
+            fzip_wb_end.push("")
+            fzip_wb_ri.push("")
+            fzip_wb_var.push("")
+            fz_pos += 1
         }
     }
 
@@ -5222,15 +5589,36 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             ctx.indent += 1
         }
         _ => {
-            if wrap_block { ctx.write_indent() }
-            ctx.out.push_str("for ${elem} in ")
-            let src_u = unwrap_parens_id(ast, src_expr)
-            let need_parens = src_u != NO_ID && src_u.to_u64() < ast.exprs.len() && ast.exprs[src_u.to_u64()].kind is .StructLit { .. }
-            if need_parens { ctx.out.push_byte('(') }
-            emit_expr(mut ctx, ast, sema, src_expr)
-            if need_parens { ctx.out.push_byte(')') }
-            ctx.out.push_str(" {\n")
-            ctx.indent += 1
+            if base_zip_wb_active {
+                ctx.push_line("let ${base_wb_idx}: u64 = 0")
+                ctx.write_indent()
+                if !base_wb_off.is_empty() {
+                    ctx.out.push_str("while ${base_wb_off} + ${base_wb_idx} < ${base_wb_end} {\n")
+                    ctx.indent += 1
+                    ctx.push_line("let ${base_wb_ri} = ${base_wb_off} + ${base_wb_idx}")
+                } else {
+                    ctx.out.push_str("while ${base_wb_idx} < ")
+                    emit_wb_base(mut ctx, ast, sema, base_wb_expr, base_wb_alias)
+                    ctx.out.push_str(".len() {\n")
+                    ctx.indent += 1
+                    ctx.push_line("let ${base_wb_ri} = ${base_wb_idx}")
+                }
+                ctx.push_line("${base_wb_idx} += 1")
+                ctx.write_indent()
+                ctx.out.push_str("let ${elem} = ")
+                emit_wb_base(mut ctx, ast, sema, base_wb_expr, base_wb_alias)
+                ctx.out.push_str("[${base_wb_ri}]\n")
+            } else {
+                if wrap_block { ctx.write_indent() }
+                ctx.out.push_str("for ${elem} in ")
+                let src_u = unwrap_parens_id(ast, src_expr)
+                let need_parens = src_u != NO_ID && src_u.to_u64() < ast.exprs.len() && ast.exprs[src_u.to_u64()].kind is .StructLit { .. }
+                if need_parens { ctx.out.push_byte('(') }
+                emit_expr(mut ctx, ast, sema, src_expr)
+                if need_parens { ctx.out.push_byte(')') }
+                ctx.out.push_str(" {\n")
+                ctx.indent += 1
+            }
         }
     }
     }
@@ -5241,7 +5629,7 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
 
     let direct_zip_bind = false
     let direct_enum_zip_bind = false
-    if has_zip && fzip_vars.len() == 1 && !has_step && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate && pat != NO_ID && pat.to_u64() < ast.pats.len() {
+    if has_zip && fzip_vars.len() == 1 && !base_zip_wb_active && !fzip_wb_active[0] && !has_step && for_stages_rev.len() == 1 && for_stages_rev[0] is .Enumerate && pat != NO_ID && pat.to_u64() < ast.pats.len() {
         if ast.pats[pat.to_u64()].kind is .Tuple { elems } && elems.len == 2 && elems.start.to_u64() < ast.id_pool.len() && (elems.start + 1).to_u64() < ast.id_pool.len() {
             let p_idx = ast.id_pool[elems.start.to_u64()]
             let p_pair = ast.id_pool[(elems.start + 1).to_u64()]
@@ -5326,12 +5714,22 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 emit_pat(mut ctx, ast, sema, p1)
                 ctx.out.push_str(" = ${ziv}\n")
                 ctx.push_line("${ziv} += 1")
-            } else if zip_rhs_wb_src != NO_ID {
-                ctx.write_indent()
-                ctx.out.push_str("if ${ziv} >= ")
-                emit_expr(mut ctx, ast, sema, zip_rhs_wb_src)
-                ctx.out.push_str(".len() { break }\n")
-                ctx.push_line("let ${zip_rhs_wb_idx} = ${ziv}")
+            } else if fzip_wb_active[0] {
+                let wb_base = fzip_wb_base[0]
+                let wb_alias = fzip_wb_alias[0]
+                let wb_off = fzip_wb_off[0]
+                let wb_end = fzip_wb_end[0]
+                let wb_ri = fzip_wb_ri[0]
+                if !wb_off.is_empty() {
+                    ctx.push_line("if ${wb_off} + ${ziv} >= ${wb_end} { break }")
+                    ctx.push_line("let ${wb_ri} = ${wb_off} + ${ziv}")
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("if ${ziv} >= ")
+                    emit_wb_base(mut ctx, ast, sema, wb_base, wb_alias)
+                    ctx.out.push_str(".len() { break }\n")
+                    ctx.push_line("let ${wb_ri} = ${ziv}")
+                }
                 ctx.push_line("${ziv} += 1")
                 ctx.write_indent()
                 ctx.out.push_str("let ")
@@ -5341,8 +5739,8 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 ctx.out.push_str("let ")
                 emit_pat(mut ctx, ast, sema, p1)
                 ctx.out.push_str(" = ")
-                emit_expr(mut ctx, ast, sema, zip_rhs_wb_src)
-                ctx.out.push_str("[${zip_rhs_wb_idx}]\n")
+                emit_wb_base(mut ctx, ast, sema, wb_base, wb_alias)
+                ctx.out.push_str("[${wb_ri}]\n")
             } else if fzip_is_iter[0] {
                 let zval = ctx.fresh_tmp("fzit")
                 ctx.push_line("let ${zval} = match ${zv}.next() { .Some(_ziv) => _ziv, .None => break }")
@@ -5375,7 +5773,28 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             let ziv = fzip_idx_vars[zi]
             let zev = fzip_end_vars[zi]
             let znext = ctx.fresh_tmp("fz")
-            if fzip_is_range[zi] {
+            if fzip_wb_active[zi] {
+                let wb_base = fzip_wb_base[zi]
+                let wb_alias = fzip_wb_alias[zi]
+                let wb_off = fzip_wb_off[zi]
+                let wb_end = fzip_wb_end[zi]
+                let wb_ri = fzip_wb_ri[zi]
+                if !wb_off.is_empty() {
+                    ctx.push_line("if ${wb_off} + ${ziv} >= ${wb_end} { break }")
+                    ctx.push_line("let ${wb_ri} = ${wb_off} + ${ziv}")
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("if ${ziv} >= ")
+                    emit_wb_base(mut ctx, ast, sema, wb_base, wb_alias)
+                    ctx.out.push_str(".len() { break }\n")
+                    ctx.push_line("let ${wb_ri} = ${ziv}")
+                }
+                ctx.push_line("${ziv} += 1")
+                ctx.write_indent()
+                ctx.out.push_str("let ${znext} = (${elem}, ")
+                emit_wb_base(mut ctx, ast, sema, wb_base, wb_alias)
+                ctx.out.push_str("[${wb_ri}])\n")
+            } else if fzip_is_range[zi] {
                 let cmp = if fzip_is_incl[zi] { "<=" } else { "<" }
                 ctx.push_line("if !(${ziv} ${cmp} ${zev}) { break }")
                 ctx.push_line("let ${znext} = (${elem}, ${ziv})")
@@ -5673,12 +6092,37 @@ priv fn try_emit_for_iter_adapter(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
             }
         }
     }
+    let active_wb_slots: Vec<ZipWbSlot> = []
+    if base_zip_wb_active {
+        active_wb_slots.push(ZipWbSlot {
+            base_expr: base_wb_expr
+            alias_base: base_wb_alias.clone()
+            idx_var: base_wb_ri.clone()
+            var_name: base_wb_var.clone()
+        })
+    }
+    for zi in 0..fzip_wb_active.len() {
+        if fzip_wb_active[zi] {
+            active_wb_slots.push(ZipWbSlot {
+                base_expr: fzip_wb_base[zi]
+                alias_base: fzip_wb_alias[zi].clone()
+                idx_var: fzip_wb_ri[zi].clone()
+                var_name: fzip_wb_var[zi].clone()
+            })
+        }
+    }
+    let wb_use_defer = !active_wb_slots.is_empty() && expr_has_loop_exit(ast, body, false, 0)
+    if wb_use_defer {
+        for wi in 0..active_wb_slots.len() {
+            emit_zip_wb_stmt(mut ctx, ast, sema, active_wb_slots[wi], true)
+        }
+    }
     emit_block_contents(mut ctx, ast, sema, body)
     if pbinds.len() > 0 { ctx.locals = saved_locals }
-    if zip_rhs_wb_src != NO_ID && !zip_rhs_wb_var.is_empty() {
-        ctx.write_indent()
-        emit_expr(mut ctx, ast, sema, zip_rhs_wb_src)
-        ctx.out.push_str("[${zip_rhs_wb_idx}] = ${zip_rhs_wb_var}\n")
+    if !wb_use_defer {
+        for wi in 0..active_wb_slots.len() {
+            emit_zip_wb_stmt(mut ctx, ast, sema, active_wb_slots[wi], false)
+        }
     }
     if chunks_mut_wb_src != NO_ID && !chunks_mut_wb_var.is_empty() {
         let cw = ctx.fresh_tmp("fcw")

@@ -69,6 +69,55 @@ priv fn ws_bytes_str(move b: std.bytes.Bytes) -> str {
     b.to_str() catch { std.Malformed { .. } => "" }
 }
 
+priv fn ws_bytes_eq_at(s: str, start: u64, lit: str) -> bool {
+    let m = lit.len()
+    if start + m > s.len() {
+        return false
+    }
+    for k in 0..m {
+        if s.byte(start + k) != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ws_normalize_rel_path(raw: str) -> str {
+    let norm = raw.replace("\\", "/")
+    let is_abs = norm.starts_with("/")
+    let segs = norm.split("/")
+    let parts: Vec<str> = []
+    for i in 0..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." {
+            continue
+        }
+        if s == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _ = parts.pop() catch { std.NotFound { .. } => "" }
+            } else if !is_abs {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(s.clone())
+    }
+    if parts.is_empty() {
+        return if is_abs { "/" } else { "" }
+    }
+    let out = std.bytes.Bytes.with_capacity(norm.len())
+    if is_abs {
+        out.push_byte('/')
+    }
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push_byte('/')
+        }
+        out.push_str(parts[i])
+    }
+    ws_bytes_str(move out)
+}
+
 pub fn ws_escape_json_into(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
     for i in 0..s.len() {
@@ -530,6 +579,121 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
     ws_bytes_str(move out)
 }
 
+priv fn ws_strip_toml_comment(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    let in_q: u8 = 0
+    while i < n {
+        let ch = line.byte(i)
+        if in_q != 0 {
+            if in_q == '"' && ch == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if ch == in_q {
+                in_q = 0
+            }
+        } else {
+            if ch == '"' || ch == '\'' {
+                in_q = ch
+            } else if ch == '#' {
+                let v: view str = line[0..i]
+                return v.trim()
+            }
+        }
+        i += 1
+    }
+    line.trim()
+}
+
+priv fn ws_scan_toml_array_items(chunk: str, mut items: Vec<str>) -> bool {
+    let i: u64 = 0
+    let sn = chunk.len()
+    while i < sn {
+        let ch = chunk.byte(i)
+        if ch == ']' {
+            return true
+        }
+        if ch == '"' || ch == '\'' {
+            let q = ch
+            let j = i + 1
+            while j < sn && chunk.byte(j) != q {
+                if q == '"' && chunk.byte(j) == '\\' && j + 1 < sn {
+                    j += 2
+                    continue
+                }
+                j += 1
+            }
+            if j > i + 1 && j < sn {
+                let item_v: view str = chunk[(i + 1)..j]
+                let item = item_v.trim()
+                if !item.is_empty() {
+                    items.push(item)
+                }
+            }
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ws_parse_cargo_features_table(cargo_toml: str) -> (Vec<str>, Map<str, Vec<str>>) {
+    let keys: Vec<str> = []
+    let feat_map = Map.new<str, Vec<str>>()
+    let lines = cargo_toml.lines()
+    let section = ""
+    let in_array = false
+    let cur_fname = ""
+    let cur_items: Vec<str> = []
+    for line in lines {
+        let t = ws_strip_toml_comment(line)
+        if t.is_empty() { continue }
+        if in_array {
+            if ws_scan_toml_array_items(t, mut cur_items) {
+                if !feat_map.contains(cur_fname) {
+                    keys.push(cur_fname.clone())
+                }
+                feat_map.insert(cur_fname.clone(), cur_items)
+                cur_fname = ""
+                cur_items = []
+                in_array = false
+            }
+            continue
+        }
+        if t.starts_with("[") && t.ends_with("]") {
+            section = t.clone()
+            continue
+        }
+        if section != "[features]" { continue }
+        let eq = t.find("=") catch { NotFound { .. } => continue }
+        let fname_v: view str = t[0..eq]
+        let fname = fname_v.trim()
+        if fname.is_empty() { continue }
+        let rhs_v: view str = t[(eq + 1)..t.len()]
+        let lb = rhs_v.find("[") catch { NotFound { .. } => continue }
+        let scan_v: view str = rhs_v[(lb + 1)..rhs_v.len()]
+        let items: Vec<str> = []
+        if ws_scan_toml_array_items(scan_v.to_owned(), mut items) {
+            if !feat_map.contains(fname) {
+                keys.push(fname.clone())
+            }
+            feat_map.insert(fname, items)
+        } else {
+            cur_fname = fname
+            cur_items = items
+            in_array = true
+        }
+    }
+    (keys, feat_map)
+}
+
+pub fn ws_parse_cargo_declared_features(cargo_toml: str) -> Vec<str> {
+    let (keys, _) = ws_parse_cargo_features_table(cargo_toml)
+    keys
+}
+
 pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> Set<str> {
     let missing = Set.new<str>()
     let optional_deps = Set.new<str>()
@@ -552,54 +716,28 @@ pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> S
             }
         }
     }
-    section = ""
-    for line in lines {
-        let t = line.trim()
-        if t.is_empty() || t.starts_with("#") { continue }
-        if t.starts_with("[") && t.ends_with("]") {
-            section = t.clone()
-            continue
-        }
-        if section != "[features]" { continue }
-        let eq = t.find("=") catch { NotFound { .. } => continue }
-        let fname_v: view str = t[0..eq]
-        let fname = fname_v.trim()
-        let rhs_v: view str = t[(eq + 1)..t.len()]
-        let rhs = rhs_v.trim()
+    let (feat_keys, feat_map) = ws_parse_cargo_features_table(cargo_toml)
+    for fi in 0..feat_keys.len() {
+        let fname = feat_keys[fi]
         if fname.is_empty() || fname == "default" || fname == "std" || fname == "alloc" {
             continue
         }
-        let lb = rhs.find("[") catch { NotFound { .. } => continue }
-        let scan_v: view str = rhs[(lb + 1)..rhs.len()]
-        let scan = scan_v.to_owned()
-        let i: u64 = 0
-        let sn = scan.len()
-        while i < sn {
-            let ch = scan.byte(i)
-            if ch == ']' { break }
-            if ch == '"' {
-                let j = i + 1
-                while j < sn && scan.byte(j) != '"' { j += 1 }
-                if j > i + 1 && j < sn {
-                    let item_v: view str = scan[(i + 1)..j]
-                    let item = item_v.trim()
-                    if item.starts_with("dep:") {
-                        let dv: view str = item[4..item.len()]
-                        let dname = dv.trim().replace("-", "_")
-                        if !dname.is_empty() && !avail_deps.contains(dname) {
-                            let _ = missing.insert(fname.clone())
-                        }
-                    } else {
-                        let norm = item.replace("-", "_")
-                        if optional_deps.contains(norm) && !avail_deps.contains(norm) {
-                            let _ = missing.insert(fname.clone())
-                        }
+        if feat_map.get_view(fname) is .Some(items) {
+            for ii in 0..items.len() {
+                let item = items[ii].clone()
+                if item.starts_with("dep:") {
+                    let dv: view str = item[4..item.len()]
+                    let dname = dv.trim().replace("-", "_")
+                    if !dname.is_empty() && !avail_deps.contains(dname) {
+                        let _ = missing.insert(fname.clone())
+                    }
+                } else {
+                    let norm = item.replace("-", "_")
+                    if optional_deps.contains(norm) && !avail_deps.contains(norm) {
+                        let _ = missing.insert(fname.clone())
                     }
                 }
-                i = j + 1
-                continue
             }
-            i += 1
         }
     }
     // Cargo implicitly creates a feature for every `optional = true` dependency even when
@@ -652,58 +790,17 @@ priv fn ws_apply_user_features(opts: WorkspaceOptions, default_feats: Set<str>, 
 
 pub fn ws_parse_cargo_default_features(cargo_toml: str) -> Set<str> {
     let defaults = Set.new<str>()
-    let feat_edges = Map.new<str, Vec<str>>()
-    let lines = cargo_toml.lines()
-    let section = ""
-    for line in lines {
-        let t = line.trim()
-        if t.is_empty() || t.starts_with("#") { continue }
-        if t.starts_with("[") && t.ends_with("]") {
-            section = t.clone()
-            continue
-        }
-        if section != "[features]" { continue }
-        let eq = t.find("=") catch { NotFound { .. } => continue }
-        let fname_v: view str = t[0..eq]
-        let fname = fname_v.trim()
-        if fname.is_empty() { continue }
-        let rhs_v: view str = t[(eq + 1)..t.len()]
-        let lb = rhs_v.find("[") catch { NotFound { .. } => continue }
-        let scan_v: view str = rhs_v[(lb + 1)..rhs_v.len()]
-        let scan = scan_v.to_owned()
-        let deps: Vec<str> = []
-        let i: u64 = 0
-        let sn = scan.len()
-        while i < sn {
-            let ch = scan.byte(i)
-            if ch == ']' { break }
-            if ch == '"' || ch == '\'' {
-                let q = ch
-                let j = i + 1
-                while j < sn && scan.byte(j) != q { j += 1 }
-                if j > i + 1 && j < sn {
-                    let item_v: view str = scan[(i + 1)..j]
-                    let item = item_v.trim()
-                    if !item.is_empty() && !item.starts_with("dep:") && !item.contains("/") {
-                        deps.push(item)
-                    }
-                }
-                i = j + 1
-                continue
-            }
-            i += 1
-        }
-        feat_edges.insert(fname, deps)
-    }
+    let (_, feat_edges) = ws_parse_cargo_features_table(cargo_toml)
     let stack: Vec<str> = []
     if feat_edges.get_view("default") is .Some(root_deps) {
         for ri in 0..root_deps.len() {
-            stack.push(root_deps[ri].clone())
+            let item = root_deps[ri]
+            if !item.is_empty() && !item.starts_with("dep:") && !item.contains("/") {
+                stack.push(item.clone())
+            }
         }
     }
-    let steps: u32 = 0
-    while !stack.is_empty() && steps < 256 {
-        steps += 1
+    while !stack.is_empty() {
         let cur = stack.pop() catch { std.NotFound { .. } => break }
         if cur.is_empty() || cur == "default" || defaults.contains(cur) {
             continue
@@ -711,8 +808,9 @@ pub fn ws_parse_cargo_default_features(cargo_toml: str) -> Set<str> {
         let _ = defaults.insert(cur.clone())
         if feat_edges.get_view(cur) is .Some(next_deps) {
             for ni in 0..next_deps.len() {
-                if !defaults.contains(next_deps[ni]) {
-                    stack.push(next_deps[ni].clone())
+                let item = next_deps[ni]
+                if !item.is_empty() && !item.starts_with("dep:") && !item.contains("/") && !defaults.contains(item) {
+                    stack.push(item.clone())
                 }
             }
         }
@@ -725,50 +823,44 @@ priv fn ws_collect_cfg_feature_names(expr: str, mut pos_feats: Set<str>, mut neg
     let n = expr.len()
     let i: u64 = 0
     while i < n {
-        if expr.byte(i) == 'n' && i + 4 <= n {
-            let nv: view str = expr[i..(i + 4)]
-            if nv == "not(" {
-                let d: i64 = 1
-                let j = i + 4
-                while j < n && d > 0 {
-                    if expr.byte(j) == '(' { d += 1 }
-                    else if expr.byte(j) == ')' { d -= 1 }
-                    j += 1
-                }
-                let inner_end = if j > 0 { j - 1 } else { j }
-                if inner_end > i + 4 {
-                    let inner_v: view str = expr[(i + 4)..inner_end]
-                    ws_collect_cfg_feature_names(inner_v.to_owned(), mut pos_feats, mut neg_feats, !negated)
-                }
-                i = j
-                continue
+        if expr.byte(i) == 'n' && ws_bytes_eq_at(expr, i, "not(") {
+            let d: i64 = 1
+            let j = i + 4
+            while j < n && d > 0 {
+                if expr.byte(j) == '(' { d += 1 }
+                else if expr.byte(j) == ')' { d -= 1 }
+                j += 1
             }
+            let inner_end = if j > 0 { j - 1 } else { j }
+            if inner_end > i + 4 {
+                let inner_v: view str = expr[(i + 4)..inner_end]
+                ws_collect_cfg_feature_names(inner_v.to_owned(), mut pos_feats, mut neg_feats, !negated)
+            }
+            i = j
+            continue
         }
-        if i + needle.len() <= n {
-            let fv: view str = expr[i..(i + needle.len())]
-            if fv == needle {
-                let k = i + needle.len()
+        if ws_bytes_eq_at(expr, i, needle) {
+            let k = i + needle.len()
+            while k < n && expr.byte(k) == ' ' { k += 1 }
+            if k < n && expr.byte(k) == '=' {
+                k += 1
                 while k < n && expr.byte(k) == ' ' { k += 1 }
-                if k < n && expr.byte(k) == '=' {
-                    k += 1
-                    while k < n && expr.byte(k) == ' ' { k += 1 }
-                    if k < n && expr.byte(k) == '"' {
-                        let q1 = k + 1
-                        let q2 = q1
-                        while q2 < n && expr.byte(q2) != '"' { q2 += 1 }
-                        if q2 > q1 && q2 < n {
-                            let fnv: view str = expr[q1..q2]
-                            let fnm = fnv.trim()
-                            if !fnm.is_empty() {
-                                if negated {
-                                    let _ = neg_feats.insert(fnm)
-                                } else {
-                                    let _ = pos_feats.insert(fnm)
-                                }
+                if k < n && expr.byte(k) == '"' {
+                    let q1 = k + 1
+                    let q2 = q1
+                    while q2 < n && expr.byte(q2) != '"' { q2 += 1 }
+                    if q2 > q1 && q2 < n {
+                        let fnv: view str = expr[q1..q2]
+                        let fnm = fnv.trim()
+                        if !fnm.is_empty() {
+                            if negated {
+                                let _ = neg_feats.insert(fnm)
+                            } else {
+                                let _ = pos_feats.insert(fnm)
                             }
-                            i = q2 + 1
-                            continue
                         }
+                        i = q2 + 1
+                        continue
                     }
                 }
             }
@@ -938,17 +1030,10 @@ pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
         let hit = i + hit_rel
         // Include optional `::cfg_if::` or `cfg_if::` prefix before `cfg_if!`.
         let emit_end = hit
-        if hit >= 10 {
-            let pfx10_v: view str = src[(hit - 10)..hit]
-            if pfx10_v == "::cfg_if::" {
-                emit_end = hit - 10
-            }
-        }
-        if emit_end == hit && hit >= 8 {
-            let pfx_v: view str = src[(hit - 8)..hit]
-            if pfx_v == "cfg_if::" {
-                emit_end = hit - 8
-            }
+        if hit >= 10 && ws_bytes_eq_at(src, hit - 10, "::cfg_if::") {
+            emit_end = hit - 10
+        } else if hit >= 8 && ws_bytes_eq_at(src, hit - 8, "cfg_if::") {
+            emit_end = hit - 8
         }
         let pre_v: view str = src[i..emit_end]
         out.push_str(pre_v)
@@ -1233,6 +1318,170 @@ pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
     ws_bytes_str(move out)
 }
 
+priv fn ws_parse_literal_include_path(line: str) -> str {
+    let t = line.trim()
+    let rest_start: u64 = if t.starts_with("include!") {
+        8
+    } else if t.starts_with("std::include!") {
+        13
+    } else if t.starts_with("core::include!") {
+        14
+    } else if t.starts_with("::std::include!") {
+        15
+    } else if t.starts_with("::core::include!") {
+        16
+    } else {
+        return ""
+    }
+    let n = t.len()
+    let i = rest_start
+    while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+    if i >= n || t.byte(i) != '(' { return "" }
+    i += 1
+    while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+    let is_raw = false
+    if i + 1 < n && t.byte(i) == 'r' && t.byte(i + 1) == '"' {
+        is_raw = true
+        i += 2
+    } else if i < n && t.byte(i) == '"' {
+        i += 1
+    } else {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    let closed = false
+    while i < n {
+        let ch = t.byte(i)
+        if !is_raw && ch == '\\' && i + 1 < n {
+            out.push_byte(t.byte(i + 1))
+            i += 2
+            continue
+        }
+        if ch == '"' {
+            closed = true
+            i += 1
+            break
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    if !closed { return "" }
+    while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+    if i >= n || t.byte(i) != ')' { return "" }
+    i += 1
+    while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+    if i < n && t.byte(i) == ';' {
+        i += 1
+        while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+    }
+    if i < n && !(t.byte(i) == '/' && i + 1 < n && t.byte(i + 1) == '/') {
+        return ""
+    }
+    ws_bytes_str(move out).trim()
+}
+
+priv fn ws_collect_included_rel_paths(
+    src: str,
+    dir: str,
+    prefix: str,
+    disabled: Set<str>,
+    mut included: Set<str>,
+    mut visiting: Set<str>,
+    depth: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !src.contains("include!") || depth >= 16 {
+        return
+    }
+    let stripped = ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(src), disabled)
+    let lines = stripped.lines()
+    for i in 0..lines.len() {
+        let inc_path = ws_parse_literal_include_path(lines[i])
+        if inc_path.is_empty() { continue }
+        let inc_abs = ws_normalize_rel_path(std.path.join(dir, inc_path))
+        if visiting.contains(inc_abs) { continue }
+        let exists = std.sys.Fs.exists(inc_abs) catch { _ => false }
+        if !exists { continue }
+        let raw_rel = if prefix.is_empty() { inc_path.clone() } else { "${prefix}/${inc_path}" }
+        let inc_rel = ws_normalize_rel_path(raw_rel)
+        if !inc_rel.is_empty() {
+            let _ = included.insert(inc_rel.clone())
+        }
+        let read_ok = true
+        let inc_src = std.sys.Fs.read_text(inc_abs) catch { _ => { read_ok = false; "" } }
+        if read_ok && inc_src.contains("include!") {
+            let _ = visiting.insert(inc_abs.clone())
+            let inc_dir = std.path.parent(inc_abs) catch { NotFound { .. } => dir.clone() }
+            let inc_prefix = std.path.parent(inc_rel) catch { NotFound { .. } => "" }
+            if inc_prefix == "." { inc_prefix = "" }
+            ws_collect_included_rel_paths(inc_src, inc_dir, inc_prefix, disabled, mut included, mut visiting, depth + 1)?
+            let _ = visiting.remove(inc_abs)
+        }
+    }
+}
+
+pub fn ws_expand_includes_ex(
+    src: str,
+    file_abs: str,
+    disabled: Set<str>,
+    is_no_std: bool,
+    missing_dev_deps: Set<str>,
+    mut visiting: Set<str>,
+    depth: u32,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !src.contains("include!") || depth >= 16 {
+        return src.clone()
+    }
+    let file_dir = std.path.parent(file_abs) catch { NotFound { .. } => "." }
+    let lines = src.lines()
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let changed = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let inc_path = ws_parse_literal_include_path(line)
+        if !inc_path.is_empty() {
+            let inc_abs = ws_normalize_rel_path(std.path.join(file_dir, inc_path))
+            if visiting.contains(inc_abs) {
+                out.push_str("// NOTE(rust2blood): skipped cyclic include: ")
+                out.push_str(inc_path)
+                out.push_byte('\n')
+                changed = true
+                continue
+            }
+            let exists = std.sys.Fs.exists(inc_abs) catch { _ => false }
+            if exists {
+                let read_ok = true
+                let inc_raw = std.sys.Fs.read_text(inc_abs) catch { _ => { read_ok = false; "" } }
+                if read_ok {
+                    let inc_clean = ws_strip_unavailable_dev_dep_blocks(
+                        ws_strip_no_std_cfg_std_io(
+                            ws_strip_disabled_features(
+                                ws_unwrap_cfg_if_fallback(inc_raw),
+                                disabled,
+                            ),
+                            is_no_std,
+                        ),
+                        missing_dev_deps,
+                    )
+                    let _ = visiting.insert(inc_abs.clone())
+                    let inc_exp = ws_expand_includes_ex(inc_clean, inc_abs, disabled, is_no_std, missing_dev_deps, mut visiting, depth + 1)?
+                    let _ = visiting.remove(inc_abs)
+                    if !inc_exp.is_empty() {
+                        out.push_str(inc_exp)
+                        if !inc_exp.ends_with("\n") {
+                            out.push_byte('\n')
+                        }
+                    }
+                    changed = true
+                    continue
+                }
+            }
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    if changed { ws_bytes_str(move out) } else { src.clone() }
+}
+
 priv fn ws_collect_mod_files(
     dir: str,
     prefix: str,
@@ -1240,16 +1489,13 @@ priv fn ws_collect_mod_files(
     disabled: Set<str>,
     mut seen: Vec<str>,
     mut out_rel: Vec<str>,
+    mut included_rels: Set<str>,
 ) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let mod_name = decl.name
     if decl.path_override.len() > 0 {
-        let ov = decl.path_override.replace("\\", "/")
-        if ov.starts_with("./") && ov.len() > 2 {
-            let sv: view str = ov[2..ov.len()]
-            ov = sv.to_owned()
-        }
-        let ov_rel = if prefix.len() == 0 { ov.clone() } else { "${prefix}/${ov}" }
-        let ov_abs = std.path.join(dir, ov)
+        let ov = ws_normalize_rel_path(decl.path_override)
+        let ov_rel = ws_normalize_rel_path(if prefix.len() == 0 { ov.clone() } else { "${prefix}/${ov}" })
+        let ov_abs = ws_normalize_rel_path(std.path.join(dir, ov))
         let resolved_abs = ov_abs.clone()
         let resolved_rel = ov_rel.clone()
         if !(std.sys.Fs.exists(resolved_abs)?) && prefix.len() > 0 {
@@ -1257,50 +1503,61 @@ priv fn ws_collect_mod_files(
             let p_prefix = std.path.parent(prefix) catch { NotFound { .. } => "" }
             if p_prefix == "." { p_prefix = "" }
             if p_dir.len() > 0 {
-                let alt_abs = std.path.join(p_dir, ov)
+                let alt_abs = ws_normalize_rel_path(std.path.join(p_dir, ov))
                 if std.sys.Fs.exists(alt_abs)? {
                     resolved_abs = alt_abs
-                    resolved_rel = if p_prefix.len() == 0 { ov.clone() } else { "${p_prefix}/${ov}" }
+                    resolved_rel = ws_normalize_rel_path(if p_prefix.len() == 0 { ov.clone() } else { "${p_prefix}/${ov}" })
                 }
             }
         }
-        if (std.sys.Fs.exists(resolved_abs)?) && !ws_contains(seen, resolved_rel) {
-            seen.push(resolved_rel.clone())
-            out_rel.push(resolved_rel.clone())
-            let sub_src = std.sys.Fs.read_text(resolved_abs)?
-            let sub_mods = ws_extract_mod_decls_with_paths_ex(sub_src, disabled)
-            let ov_parent = std.path.parent(resolved_abs) catch { NotFound { .. } => dir.clone() }
-            let next_prefix = std.path.parent(resolved_rel) catch { NotFound { .. } => "" }
-            if next_prefix == "." { next_prefix = "" }
-            for i in 0..sub_mods.len() {
-                ws_collect_mod_files(ov_parent, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel)?
+        if std.sys.Fs.exists(resolved_abs)? {
+            if !ws_contains(seen, resolved_rel) {
+                seen.push(resolved_rel.clone())
+                out_rel.push(resolved_rel.clone())
+                let sub_src = std.sys.Fs.read_text(resolved_abs)?
+                let ov_parent = std.path.parent(resolved_abs) catch { NotFound { .. } => dir.clone() }
+                let next_prefix = std.path.parent(resolved_rel) catch { NotFound { .. } => "" }
+                if next_prefix == "." { next_prefix = "" }
+                let inc_visit = Set.new<str>()
+                let _ = inc_visit.insert(resolved_abs.clone())
+                ws_collect_included_rel_paths(sub_src, ov_parent, next_prefix, disabled, mut included_rels, mut inc_visit, 0)?
+                let sub_mods = ws_extract_mod_decls_with_paths_ex(sub_src, disabled)
+                for i in 0..sub_mods.len() {
+                    ws_collect_mod_files(ov_parent, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel, mut included_rels)?
+                }
             }
             return
         }
     }
-    let direct_rel = if prefix.len() == 0 { "${mod_name}.rs" } else { "${prefix}/${mod_name}.rs" }
-    let nested_rel = if prefix.len() == 0 { "${mod_name}/mod.rs" } else { "${prefix}/${mod_name}/mod.rs" }
+    let direct_rel = ws_normalize_rel_path(if prefix.len() == 0 { "${mod_name}.rs" } else { "${prefix}/${mod_name}.rs" })
+    let nested_rel = ws_normalize_rel_path(if prefix.len() == 0 { "${mod_name}/mod.rs" } else { "${prefix}/${mod_name}/mod.rs" })
     let direct_abs = std.path.join(dir, "${mod_name}.rs")
     let nested_abs = std.path.join(std.path.join(dir, mod_name), "mod.rs")
     if (std.sys.Fs.exists(direct_abs)?) && !ws_contains(seen, direct_rel) {
         seen.push(direct_rel.clone())
         out_rel.push(direct_rel)
         let sub_src = std.sys.Fs.read_text(direct_abs)?
+        let inc_visit = Set.new<str>()
+        let _ = inc_visit.insert(ws_normalize_rel_path(direct_abs))
+        ws_collect_included_rel_paths(sub_src, dir, prefix, disabled, mut included_rels, mut inc_visit, 0)?
         let sub_mods = ws_extract_mod_decls_with_paths_ex(sub_src, disabled)
         let sub_dir = std.path.join(dir, mod_name)
         let next_prefix = if prefix.len() == 0 { mod_name.clone() } else { "${prefix}/${mod_name}" }
         for i in 0..sub_mods.len() {
-            ws_collect_mod_files(sub_dir, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel)?
+            ws_collect_mod_files(sub_dir, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel, mut included_rels)?
         }
     } else if (std.sys.Fs.exists(nested_abs)?) && !ws_contains(seen, nested_rel) {
         seen.push(nested_rel.clone())
         out_rel.push(nested_rel)
         let sub_src = std.sys.Fs.read_text(nested_abs)?
-        let sub_mods = ws_extract_mod_decls_with_paths_ex(sub_src, disabled)
         let sub_dir = std.path.join(dir, mod_name)
         let next_prefix = if prefix.len() == 0 { mod_name.clone() } else { "${prefix}/${mod_name}" }
+        let inc_visit = Set.new<str>()
+        let _ = inc_visit.insert(ws_normalize_rel_path(nested_abs))
+        ws_collect_included_rel_paths(sub_src, sub_dir, next_prefix, disabled, mut included_rels, mut inc_visit, 0)?
+        let sub_mods = ws_extract_mod_decls_with_paths_ex(sub_src, disabled)
         for i in 0..sub_mods.len() {
-            ws_collect_mod_files(sub_dir, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel)?
+            ws_collect_mod_files(sub_dir, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel, mut included_rels)?
         }
     }
 }
@@ -1400,6 +1657,7 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
     let seen: Vec<str> = []
     let rels: Vec<str> = []
     let excluded_mods = Set.new<str>()
+    let included_rels = Set.new<str>()
     let target_rels: Vec<str> = []
     if !cargo_path.is_empty() && (std.sys.Fs.exists(cargo_path)?) {
         let ctxt = std.sys.Fs.read_text(cargo_path)?
@@ -1434,12 +1692,15 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
             rels.push(trel.clone())
             let tsrc = std.sys.Fs.read_text(tabs)?
             ws_collect_disabled_mod_names(tsrc, disabled, mut excluded_mods)
-            let tmods = ws_extract_mod_decls_with_paths_ex(tsrc, disabled)
             let tparent = std.path.parent(tabs) catch { NotFound { .. } => root_dir.clone() }
             let tprefix = std.path.parent(trel) catch { NotFound { .. } => "" }
             if tprefix == "." { tprefix = "" }
+            let inc_visit = Set.new<str>()
+            let _ = inc_visit.insert(ws_normalize_rel_path(tabs))
+            ws_collect_included_rel_paths(tsrc, tparent, tprefix, disabled, mut included_rels, mut inc_visit, 0)?
+            let tmods = ws_extract_mod_decls_with_paths_ex(tsrc, disabled)
             for i in 0..tmods.len() {
-                ws_collect_mod_files(tparent, tprefix, tmods[i], disabled, mut seen, mut rels)?
+                ws_collect_mod_files(tparent, tprefix, tmods[i], disabled, mut seen, mut rels, mut included_rels)?
             }
         }
     }
@@ -1450,9 +1711,12 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
         rels.push("lib.rs")
         let lib_src = std.sys.Fs.read_text(lib_rs)?
         ws_collect_disabled_mod_names(lib_src, disabled, mut excluded_mods)
+        let inc_visit = Set.new<str>()
+        let _ = inc_visit.insert(ws_normalize_rel_path(lib_rs))
+        ws_collect_included_rel_paths(lib_src, root_dir, "", disabled, mut included_rels, mut inc_visit, 0)?
         let mods = ws_extract_mod_decls_with_paths_ex(lib_src, disabled)
         for i in 0..mods.len() {
-            ws_collect_mod_files(root_dir, "", mods[i], disabled, mut seen, mut rels)?
+            ws_collect_mod_files(root_dir, "", mods[i], disabled, mut seen, mut rels, mut included_rels)?
         }
     }
     if (std.sys.Fs.exists(main_rs)?) && !ws_contains(seen, "main.rs") {
@@ -1460,9 +1724,12 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
         rels.push("main.rs")
         let main_src = std.sys.Fs.read_text(main_rs)?
         ws_collect_disabled_mod_names(main_src, disabled, mut excluded_mods)
+        let inc_visit = Set.new<str>()
+        let _ = inc_visit.insert(ws_normalize_rel_path(main_rs))
+        ws_collect_included_rel_paths(main_src, root_dir, "", disabled, mut included_rels, mut inc_visit, 0)?
         let mods = ws_extract_mod_decls_with_paths_ex(main_src, disabled)
         for i in 0..mods.len() {
-            ws_collect_mod_files(root_dir, "", mods[i], disabled, mut seen, mut rels)?
+            ws_collect_mod_files(root_dir, "", mods[i], disabled, mut seen, mut rels, mut included_rels)?
         }
     }
     let bin_dir = std.path.join(root_dir, "bin")
@@ -1474,13 +1741,17 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
                 let brel = "bin/${bname}"
                 let stem_v: view str = bname[0..(bname.len() - 3)]
                 let stem = stem_v.to_owned()
-                if !ws_contains(seen, brel) && !disabled.contains(stem) && !excluded_mods.contains(stem) {
+                if !ws_contains(seen, brel) && !disabled.contains(stem) && !excluded_mods.contains(stem) && !included_rels.contains(brel) {
                     seen.push(brel.clone())
                     rels.push(brel.clone())
-                    let bsrc = std.sys.Fs.read_text(std.path.join(bin_dir, bname))?
+                    let babs = std.path.join(bin_dir, bname)
+                    let bsrc = std.sys.Fs.read_text(babs)?
+                    let inc_visit = Set.new<str>()
+                    let _ = inc_visit.insert(ws_normalize_rel_path(babs))
+                    ws_collect_included_rel_paths(bsrc, bin_dir, "bin", disabled, mut included_rels, mut inc_visit, 0)?
                     let bmods = ws_extract_mod_decls_with_paths_ex(bsrc, disabled)
                     for mi in 0..bmods.len() {
-                        ws_collect_mod_files(bin_dir, "bin", bmods[mi], disabled, mut seen, mut rels)?
+                        ws_collect_mod_files(bin_dir, "bin", bmods[mi], disabled, mut seen, mut rels, mut included_rels)?
                     }
                 }
             }
@@ -1492,7 +1763,7 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
         if name.ends_with(".rs") && !ws_contains(seen, name) {
             let stem_v: view str = name[0..(name.len() - 3)]
             let stem = stem_v.to_owned()
-            if disabled.contains(stem) || excluded_mods.contains(stem) {
+            if disabled.contains(stem) || excluded_mods.contains(stem) || included_rels.contains(name) {
                 continue
             }
             seen.push(name.clone())
@@ -2232,11 +2503,7 @@ pub fn ws_rewrite_fn_mut_call_args(code: str, mut_map: Map<str, Vec<u64>>) -> st
                 pc != '.' && pc != ':' && !ws_is_ident_char(pc)
             }
             // Skip `fn <name>(` declarations.
-            let is_fn_decl = false
-            if i >= 3 {
-                let pv: view str = code[(i - 3)..i]
-                if pv == "fn " { is_fn_decl = true }
-            }
+            let is_fn_decl = i >= 3 && ws_bytes_eq_at(code, i - 3, "fn ")
             let start = i
             while i < n && ws_is_ident_char(code.byte(i)) { i += 1 }
             let tok_v: view str = code[start..i]
@@ -4857,6 +5124,11 @@ priv fn run_single_crate_into(
         let (ef, df) = ws_apply_user_features(opts, default_feats, disabled_feats)
         default_feats = ef
         disabled_feats = df
+        for df_name in ws_parse_cargo_declared_features(ctxt) {
+            if df_name != "default" && df_name != "std" && df_name != "alloc" && !default_feats.contains(df_name) {
+                let _ = disabled_feats.insert(df_name.clone())
+            }
+        }
         let raw_devs = ws_parse_dev_deps(ctxt)
         for dv in raw_devs.items_view() {
             if !avail.contains(dv) {
@@ -4945,7 +5217,10 @@ priv fn run_single_crate_into(
         for df in disabled_feats.items_view() { let _ = file_disabled.insert(df.clone()) }
         if !opts.emit_tests { let _ = file_disabled.insert("__r2b_no_tests__") }
         ws_collect_toggled_off_features(raw_src, default_feats, mut file_disabled)
-        let src = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), file_disabled), is_no_std_crate), missing_dev_deps)
+        let src0 = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), file_disabled), is_no_std_crate), missing_dev_deps)
+        let inc_visit = Set.new<str>()
+        let _ = inc_visit.insert(ws_normalize_rel_path(abs))
+        let src = ws_expand_includes_ex(src0, abs, file_disabled, is_no_std_crate, missing_dev_deps, mut inc_visit, 0)?
         let kept_src = src.clone()
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
@@ -5438,6 +5713,11 @@ pub fn run_workspace(
                 let (mef, mdf) = ws_apply_user_features(opts, m_default_feats, m_disabled_feats)
                 m_default_feats = mef
                 m_disabled_feats = mdf
+                for df_name in ws_parse_cargo_declared_features(ctxt) {
+                    if df_name != "default" && df_name != "std" && df_name != "alloc" && !m_default_feats.contains(df_name) {
+                        let _ = m_disabled_feats.insert(df_name.clone())
+                    }
+                }
                 let raw_devs = ws_parse_dev_deps(ctxt)
                 for dv in raw_devs.items_view() {
                     if !member_set.contains(dv) {
@@ -5471,12 +5751,16 @@ pub fn run_workspace(
                 if opts.lib_only && m_has_lib && is_bin_rs_file(rel) {
                     continue
                 }
-                let raw_fsrc = std.sys.Fs.read_text(std.path.join(msrc_root, rel))?
+                let fabs = std.path.join(msrc_root, rel)
+                let raw_fsrc = std.sys.Fs.read_text(fabs)?
                 let mf_disabled = Set.new<str>()
                 for df in m_disabled_feats.items_view() { let _ = mf_disabled.insert(df.clone()) }
                 if !opts.emit_tests { let _ = mf_disabled.insert("__r2b_no_tests__") }
                 ws_collect_toggled_off_features(raw_fsrc, m_default_feats, mut mf_disabled)
-                let fsrc = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), mf_disabled), m_no_std), m_missing_devs)
+                let fsrc0 = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), mf_disabled), m_no_std), m_missing_devs)
+                let inc_visit = Set.new<str>()
+                let _ = inc_visit.insert(ws_normalize_rel_path(fabs))
+                let fsrc = ws_expand_includes_ex(fsrc0, fabs, mf_disabled, m_no_std, m_missing_devs, mut inc_visit, 0)?
                 total_src_bytes += fsrc.len()
                 let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
                 let unit = ws_sanitize_unit_name(raw_unit)

@@ -5315,3 +5315,120 @@ test "e2e wave 87b bridge verify soa tagged enum slices vec and mut slice" {
         assert rs_src.contains("pub fn make_shapes(x0: u64) -> Result<(Vec<u32>, Vec<f64>, Vec<f64>, Vec<f64>), i32>")
     }
 }
+
+test "issue 60 ws_rewrite_fn_mut_call_args multibyte utf8 boundary safety" {
+    let mp = Map.new<str, Vec<u64>>()
+    ws_collect_fn_mut_params("pub fn bump(mut x: i32) {\n}\n", mut mp)
+    let src = "/* — é 日本語 */\nlet _ = \"é\"\nbump(v)\n// café\npub fn ébump(mut x: i32) {}\n"
+    let rw = ws_rewrite_fn_mut_call_args(src, mp)
+    assert rw.contains("bump(mut v)")
+    assert rw.contains("/* — é 日本語 */")
+    assert rw.contains("é")
+
+    let cfg_src = "// — é 日本語\ncfg_if! { if #[cfg(all())] { pub fn ok() -> i32 { 1 } } }\n"
+    let unw = ws_unwrap_cfg_if_fallback(cfg_src)
+    assert unw.contains("pub fn ok()")
+}
+
+test "issue 48 workspace normalizes relative path attr without duplicate units" {
+    assert ws_normalize_rel_path("sub/../foo.rs") == "foo.rs"
+    assert ws_normalize_rel_path("./a/./b/../c.rs") == "a/c.rs"
+    assert ws_normalize_rel_path("a\\..\\foo.rs") == "foo.rs"
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue48_path_norm"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src/sub") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"pathnorm\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod foo;\npub mod sub;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/foo.rs", "pub fn helper() -> i32 { 1 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/sub/mod.rs", "#[path = \"../foo.rs\"]\nmod foo;\npub fn call_helper() -> i32 { foo::helper() }\n") catch { _ => {} }
+
+        let (_, rels) = ws_discover_rs_files_ex(in_dir, Set.new<str>()) catch { _ => { assert false; return } }
+        let foo_hits: u64 = 0
+        for ri in 0..rels.len() {
+            if rels[ri].contains("foo") {
+                foo_hits += 1
+            }
+        }
+        assert foo_hits == 1
+        assert ws_contains(rels, "foo.rs")
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "pathnorm",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.total_files == 3
+        let has_dup = false
+        for fi in 0..rep.files.len() {
+            if rep.files[fi].blood_file.contains("____") {
+                has_dup = true
+            }
+        }
+        assert !has_dup
+        assert rep.check_ok
+    }
+}
+
+test "issue 47 workspace expands literal include items and skips duplicates" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue47_include"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"incpkg\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/shared.rs", "pub const SHARED_VAL: i32 = 40;\npub fn add_shared(x: i32) -> i32 { x + SHARED_VAL }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "include!(\"shared.rs\");\npub fn run_inc() -> i32 { add_shared(2) }\n") catch { _ => {} }
+
+        let (_, rels) = ws_discover_rs_files_ex(in_dir, Set.new<str>()) catch { _ => { assert false; return } }
+        assert ws_contains(rels, "lib.rs")
+        assert !ws_contains(rels, "shared.rs")
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "incpkg",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.total_files == 1
+        let lib_blood = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => { assert false; return } }
+        assert lib_blood.contains("SHARED_VAL")
+        assert lib_blood.contains("add_shared")
+        assert !lib_blood.contains("unsupported item: include")
+        assert rep.check_ok
+    }
+}
+
+test "issue 42 workspace includes default-enabled cfg feature mods and skips disabled" {
+    let ml_toml = "[package]\nname = \"featpkg\"\n[features]\ndefault = [\n    \"grid\", # layout engine\n]\ngrid = [\n    \"grid_sub\",\n    \"dep:opt_x\",\n    \"other/feat\",\n]\ngrid_sub = [\"grid\"]\ndisabled_feat = []\n"
+    let defs = ws_parse_cargo_default_features(ml_toml)
+    assert defs.contains("grid")
+    assert defs.contains("grid_sub")
+    assert !defs.contains("disabled_feat")
+    assert !defs.contains("opt_x")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue42_cfg_features"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src/compute") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"featpkg\"\nedition = \"2021\"\n\n[features]\ndefault = [\n    \"grid\",\n]\ngrid = []\ndisabled_feat = []\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod compute;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/compute/mod.rs", "#[cfg(feature = \"grid\")]\npub mod grid;\n#[cfg(feature = \"disabled_feat\")]\npub mod off;\n#[cfg(all(feature = \"grid\", not(feature = \"disabled_feat\")))]\npub fn enabled_flag() -> i32 { 1 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/compute/grid.rs", "pub fn grid_cells() -> i32 { 12 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/compute/off.rs", "pub fn off_fn() -> i32 { 99 }\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "featpkg",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let has_grid = false
+        let has_off = false
+        for fi in 0..rep.files.len() {
+            if rep.files[fi].rel_path.contains("grid.rs") { has_grid = true }
+            if rep.files[fi].rel_path.contains("off.rs") { has_off = true }
+        }
+        assert has_grid
+        assert !has_off
+        assert rep.check_ok
+    }
+}

@@ -1,0 +1,354 @@
+namespace rust2blood
+
+priv fn iter_reg_opts() -> TranspileOptions {
+    TranspileOptions {
+        namespace_name: "e2e"
+        emit_tests: true
+        emit_docs: true
+        strict: false
+    }
+}
+
+priv fn check_iter_reg_run(name: str, rust_src: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let out = transpile_source(rust_src.clone(), iter_reg_opts())
+    if !out.parse_errors.is_empty() {
+        dbg(out.parse_errors)
+        assert(false)
+    }
+    let td = std.r#test.TempDir.with_prefix("r2b_iter_reg_${name}")?
+    let dir = td.path().clone()
+    let src_dir = std.path.join(dir, "src")
+    let db_dir = std.path.join(dir, "db")
+    defer { td.close_quiet() }
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e\"\n    toolchain: \"0.0.26\"\n}\n")?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), out.code)?
+    let chk = std.sys.command("blood")
+    chk.args.push("--db")
+    chk.args.push(db_dir.clone())
+    chk.args.push("check")
+    chk.cwd = dir.clone()
+    let ok = true
+    let err_msg = ""
+    let _cres = std.sys.Process.run(chk) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = "blood check failed:\n${output.stdout}\n${output.stderr}"
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood check"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(out.code)
+        dbg(err_msg)
+        assert(false)
+    }
+    let cmd = std.sys.command("blood")
+    cmd.args.push("--db")
+    cmd.args.push(db_dir)
+    cmd.args.push("test")
+    cmd.args.push("--all-reaching")
+    cmd.cwd = dir
+    let _tres = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = "blood test failed:\n${output.stdout}\n${output.stderr}"
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood test"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(out.code)
+        dbg(err_msg)
+        assert(false)
+    }
+}
+
+test "iter issue 59 zip rhs iter_mut sliced skip take enumerate filter e2e" {
+    let src = """
+    pub fn prefix_codes(counts: &[u16; 16], next_code: &mut [u32; 17]) -> u32 {
+        let mut total = 0u32;
+        for (&ts, next) in counts.iter().zip(next_code[1..].iter_mut()).skip(1) {
+            total += u32::from(ts);
+            total <<= 1;
+            *next = total;
+        }
+        total
+    }
+
+    pub fn zip_whole_rhs_mut(src: &[u32], dst: &mut [u32]) {
+        for (&s, d) in src.iter().zip(dst.iter_mut()) {
+            *d = s * 3 + 1;
+        }
+    }
+
+    pub fn zip_range_rhs_mut(src: &[u32], dst: &mut [u32]) {
+        for (&s, d) in src.iter().zip(dst[2..5].iter_mut()) {
+            *d = s + 100;
+        }
+    }
+
+    pub fn zip_incl_and_prefix_rhs_mut(src: &[u32], dst: &mut [u32]) {
+        for (&s, d) in src.iter().zip(dst[1..=3].iter_mut()) {
+            *d = s + 10;
+        }
+        for (&s, d) in src.iter().zip(dst[..2].iter_mut()) {
+            *d = s + 20;
+        }
+    }
+
+    pub fn zip_nested_slice_rhs_mut(src: &[u32], dst: &mut [u32]) {
+        for (&s, d) in src.iter().zip(dst[1..6][1..4].iter_mut()) {
+            *d = s * 10;
+        }
+    }
+
+    pub fn zip_rhs_mut_take_and_skip(src: &[u32], dst: &mut [u32]) {
+        for (&s, d) in src.iter().zip(dst[1..].iter_mut()).skip(1).take(3) {
+            *d = s + 50;
+        }
+    }
+
+    pub fn zip_rhs_mut_enumerate(src: &[u32], dst: &mut [u32]) {
+        for (i, (&s, d)) in src.iter().zip(dst[1..].iter_mut()).enumerate() {
+            *d = s + (i as u32) * 100;
+        }
+    }
+
+    pub fn zip_rhs_mut_filter(src: &[u32], dst: &mut [u32]) {
+        for (&s, d) in src.iter().zip(dst[1..].iter_mut()).filter(|(&x, _)| x % 2 == 0) {
+            *d = s * 2;
+        }
+    }
+
+    pub fn zip_rhs_mut_continue_break(src: &[u32], dst: &mut [u32]) -> u32 {
+        let mut last = 0u32;
+        for (&s, d) in src.iter().zip(dst[1..].iter_mut()) {
+            *d = s + 1;
+            last = *d;
+            if s == 2 {
+                continue;
+            }
+            if s == 4 {
+                break;
+            }
+            *d += 100;
+            last = *d;
+        }
+        last
+    }
+
+    pub fn zip_rhs_mut_early_return(src: &[u32], dst: &mut [u32]) -> u32 {
+        for (&s, d) in src.iter().zip(dst[1..].iter_mut()) {
+            *d = s * 5;
+            if s == 3 {
+                return *d;
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn test_issue_59_runtime() {
+        let mut counts = [0u16; 16];
+        counts[0] = 9;
+        counts[1] = 1;
+        counts[2] = 2;
+        counts[3] = 4;
+        let mut next_code = [0u32; 17];
+        let total = prefix_codes(&counts, &mut next_code);
+        assert_eq!(total, 98304);
+        assert_eq!(next_code[0], 0);
+        assert_eq!(next_code[1], 0);
+        assert_eq!(next_code[2], 2);
+        assert_eq!(next_code[3], 8);
+        assert_eq!(next_code[4], 24);
+        assert_eq!(next_code[5], 48);
+        assert_eq!(next_code[16], 98304);
+
+        let mut w = [0u32, 0, 0, 0];
+        zip_whole_rhs_mut(&[1, 2, 3], &mut w);
+        assert_eq!(w, [4, 7, 10, 0]);
+
+        let mut r = [0u32; 7];
+        zip_range_rhs_mut(&[1, 2, 3, 4, 5], &mut r);
+        assert_eq!(r, [0, 0, 101, 102, 103, 0, 0]);
+
+        let mut ip = [0u32; 6];
+        zip_incl_and_prefix_rhs_mut(&[1, 2, 3, 4], &mut ip);
+        assert_eq!(ip, [21, 22, 12, 13, 0, 0]);
+
+        let mut ns = [0u32; 8];
+        zip_nested_slice_rhs_mut(&[1, 2, 3, 4], &mut ns);
+        assert_eq!(ns, [0, 0, 10, 20, 30, 0, 0, 0]);
+
+        let mut ts = [0u32; 7];
+        zip_rhs_mut_take_and_skip(&[1, 2, 3, 4, 5, 6], &mut ts);
+        assert_eq!(ts, [0, 0, 52, 53, 54, 0, 0]);
+
+        let mut en = [0u32; 5];
+        zip_rhs_mut_enumerate(&[1, 2, 3], &mut en);
+        assert_eq!(en, [0, 1, 102, 203, 0]);
+
+        let mut fl = [9u32; 6];
+        zip_rhs_mut_filter(&[1, 2, 3, 4, 5], &mut fl);
+        assert_eq!(fl, [9, 9, 4, 9, 8, 9]);
+
+        let mut cb = [0u32; 7];
+        let last = zip_rhs_mut_continue_break(&[1, 2, 3, 4, 5], &mut cb);
+        assert_eq!(last, 5);
+        assert_eq!(cb, [0, 102, 3, 104, 5, 0, 0]);
+
+        let mut er = [0u32; 6];
+        let ret = zip_rhs_mut_early_return(&[1, 2, 3, 4], &mut er);
+        assert_eq!(ret, 15);
+        assert_eq!(er, [0, 5, 10, 15, 0, 0]);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_reg_opts())
+    assert(out.parse_errors.is_empty())
+    assert(out.code.contains("next_code["))
+    assert(out.code.contains("] = next"))
+    assert(out.code.contains("defer {"))
+    provide { std.sys.Host } {
+        check_iter_reg_run("issue59_zip_rhs_mut", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}
+
+test "iter issue 44 nested zip writeback base mid tail multi e2e" {
+    let src = """
+    pub fn bitor_arr(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+        let mut result = [0u64; 4];
+        for ((r, x), y) in result.iter_mut().zip(a).zip(b) {
+            *r = *x | *y;
+        }
+        result
+    }
+
+    pub fn bitor_arr_iters(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+        let mut result = [0u64; 4];
+        for ((r, x), y) in result.iter_mut().zip(a.iter()).zip(b.iter()) {
+            *r = *x ^ *y;
+        }
+        result
+    }
+
+    pub fn mid_mut_zip3(a: &[u64], b: &mut [u64], c: &[u64]) {
+        for ((x, r), y) in a.iter().zip(b.iter_mut()).zip(c) {
+            *r = *x + *y;
+        }
+    }
+
+    pub fn tail_mut_zip3(a: &[u64], b: &[u64], c: &mut [u64]) {
+        for ((x, y), r) in a.iter().zip(b.iter()).zip(c.iter_mut()) {
+            *r = *x * *y;
+        }
+    }
+
+    pub fn both_mut_zip3(a: &mut [u64], b: &mut [u64], c: &[u64]) {
+        for ((ra, rb), x) in a.iter_mut().zip(b.iter_mut()).zip(c) {
+            *ra += *x;
+            *rb = *x * 2;
+        }
+    }
+
+    pub fn zip4_base_mut_sliced(dst: &mut [u64], a: &[u64], b: &[u64], c: &[u64]) {
+        for (((r, x), y), z) in dst[1..].iter_mut().zip(a).zip(b).zip(c) {
+            *r = *x + *y + *z;
+        }
+    }
+
+    pub fn zip3_base_mut_skip(dst: &mut [u64], a: &[u64], b: &[u64]) {
+        for ((r, x), y) in dst.iter_mut().zip(a).zip(b).skip(1) {
+            *r = *x + *y * 10;
+        }
+    }
+
+    pub fn zip3_base_mut_enumerate(dst: &mut [u64], a: &[u64], b: &[u64]) {
+        for (i, ((r, x), y)) in dst.iter_mut().zip(a).zip(b).enumerate() {
+            *r = *x + *y + (i as u64) * 100;
+        }
+    }
+
+    pub fn zip3_base_mut_continue(dst: &mut [u64], a: &[u64], b: &[u64]) {
+        for ((r, x), y) in dst.iter_mut().zip(a).zip(b) {
+            *r = *x + *y;
+            if *x == 2 {
+                continue;
+            }
+            *r += 1000;
+        }
+    }
+
+    pub fn zip_rhs_mut_enum_filter(src: &[u64], dst: &mut [u64]) {
+        for (i, (&s, d)) in src.iter().zip(dst.iter_mut()).enumerate().filter(|(i, _)| *i > 0) {
+            *d = s + (i as u64) * 10;
+        }
+    }
+
+    #[test]
+    fn test_issue_44_runtime() {
+        let a = [0x01u64, 0x02, 0x04, 0x08];
+        let b = [0x10u64, 0x03, 0x05, 0x09];
+        let r1 = bitor_arr(&a, &b);
+        assert_eq!(r1[0], 0x11);
+        assert_eq!(r1[1], 0x03);
+        assert_eq!(r1[2], 0x05);
+        assert_eq!(r1[3], 0x09);
+        let r2 = bitor_arr_iters(&a, &b);
+        assert_eq!(r2[0], 0x11);
+        assert_eq!(r2[1], 0x01);
+        assert_eq!(r2[2], 0x01);
+        assert_eq!(r2[3], 0x01);
+
+        let mut mid = [0u64; 4];
+        mid_mut_zip3(&[1, 2, 3, 4], &mut mid, &[10, 20, 30, 40]);
+        assert_eq!(mid, [11, 22, 33, 44]);
+
+        let mut tail = [0u64; 4];
+        tail_mut_zip3(&[2, 3, 4], &[5, 6, 7], &mut tail);
+        assert_eq!(tail, [10, 18, 28, 0]);
+
+        let mut ma = [10u64, 20, 30];
+        let mut mb = [0u64; 3];
+        both_mut_zip3(&mut ma, &mut mb, &[1, 2, 3]);
+        assert_eq!(ma, [11, 22, 33]);
+        assert_eq!(mb, [2, 4, 6]);
+
+        let mut d4 = [99u64; 5];
+        zip4_base_mut_sliced(&mut d4, &[1, 2, 3], &[10, 20, 30], &[100, 200, 300]);
+        assert_eq!(d4, [99, 111, 222, 333, 99]);
+
+        let mut ds = [7u64; 4];
+        zip3_base_mut_skip(&mut ds, &[1, 2, 3, 4], &[5, 6, 7, 8]);
+        assert_eq!(ds, [7, 62, 73, 84]);
+
+        let mut de = [0u64; 3];
+        zip3_base_mut_enumerate(&mut de, &[1, 2, 3], &[4, 5, 6]);
+        assert_eq!(de, [5, 107, 209]);
+
+        let mut dc = [0u64; 3];
+        zip3_base_mut_continue(&mut dc, &[1, 2, 3], &[10, 20, 30]);
+        assert_eq!(dc, [1011, 22, 1033]);
+
+        let mut ef = [5u64; 4];
+        zip_rhs_mut_enum_filter(&[1, 2, 3, 4], &mut ef);
+        assert_eq!(ef, [5, 12, 23, 34]);
+    }
+    """
+    let out = transpile_source(src.clone(), iter_reg_opts())
+    assert(out.parse_errors.is_empty())
+    assert(out.code.contains("result["))
+    assert(out.code.contains("] = r"))
+    provide { std.sys.Host } {
+        check_iter_reg_run("issue44_nested_zip_wb", src) catch { std.sys.IoError { .. } => assert(false) }
+    }
+}

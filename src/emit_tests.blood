@@ -7237,3 +7237,317 @@ test "emit and e2e blood check wave 62a itoa sealed assoc trait supertrait self 
         check_emitted_pkg("wave62a_itoa_fixes", src)?
     }
 }
+
+test "emit regression #53 and #64 local closure shadowing outer fn or param" {
+    let src = """
+    pub fn h(a: i32, b: i32) -> i32 {
+        a + b
+    }
+
+    pub fn f(x: i32) -> i32 {
+        let h = |b: i32| h(x, b);
+        h(x)
+    }
+
+    pub fn f_nested(x: i32) -> i32 {
+        let h = |b: i32| h(x, b);
+        h(h(x))
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("h(x, b)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue53_closure_shadow", src)?
+    }
+
+    let src64 = """
+    pub fn take_cb<F: FnMut(u32)>(mut f: F) {
+        f(1);
+    }
+
+    pub fn shadow_param(mut error: u32) {
+        let mut error = |err: u32| {
+            let _ = error + err;
+        };
+        take_cb(&mut error);
+    }
+    """
+    let out64 = transpile_source(src64.clone(), TranspileOptions {})
+    assert out64.parse_errors.is_empty()
+    assert out64.blocked_count == 0
+    assert out64.code.contains("error + err")
+}
+
+test "emit regression #54 parenthesized untyped int cast" {
+    let src = """
+    pub fn f(x: u32) -> usize {
+        (x + (4 * 2) as u32) as usize
+    }
+
+    pub fn g() -> usize {
+        (8 + 2) as usize
+    }
+
+    pub fn h() -> u64 {
+        42 as u64
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("(8 + 2)u64")
+    assert !out.code.contains("(4 * 2)u32")
+    assert out.code.contains("42u64")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue54_paren_int_cast", src)?
+    }
+}
+
+test "emit regression #43 slice get with open-ended and full ranges" {
+    let src = """
+    pub fn tail(data: &[u8], offset: usize) -> Option<&[u8]> {
+        data.get(offset..)
+    }
+
+    pub fn head(data: &[u8], end: usize) -> Option<&[u8]> {
+        data.get(..end)
+    }
+
+    pub fn head_inc(data: &[u8], end: usize) -> Option<&[u8]> {
+        data.get(..=end)
+    }
+
+    pub fn whole(data: &[u8]) -> Option<&[u8]> {
+        data.get(..)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("std.u64.MAX")
+    assert out.code.contains(".len()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue43_slice_get_ranges", src)?
+    }
+}
+
+test "emit regression #45 generic method turbofish preserved" {
+    let src = """
+    pub struct Foo {}
+    impl Foo {
+        pub fn read<T>(&self, off: usize) -> Option<T> {
+            let _ = off;
+            None
+        }
+    }
+
+    pub fn call_turbo(r: &Foo, base: u32, off: u32) -> Option<u32> {
+        let abs = base.checked_add(off)?;
+        let _v = r.read::<u16>(abs as usize)?;
+        Some(abs)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("r.read<u16>(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue45_method_turbofish", src)?
+    }
+}
+
+test "emit regression #46 super module path does not collide with local param" {
+    let src = """
+    mod path {
+        pub fn fill_impl(p: u32) -> u32 {
+            p + 1
+        }
+    }
+
+    mod inner {
+        pub fn fill(path: u32) -> u32 {
+            super::path::fill_impl(path)
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("path.fill_impl(")
+    assert out.code.contains("fill_impl(path)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue46_super_mod_collision", src)?
+    }
+}
+
+test "emit regression #38 bare Some Ok Err passed as value" {
+    let src = """
+    pub struct Size<T> {
+        pub width: T,
+        pub height: T,
+    }
+
+    impl<T> Size<T> {
+        pub fn map<R, F: Fn(T) -> R>(self, f: F) -> Size<R> {
+            Size { width: f(self.width), height: f(self.height) }
+        }
+    }
+
+    pub fn wrap(s: Size<f32>) -> Size<Option<f32>> {
+        s.map(Some)
+    }
+
+    pub fn wrap_ok(s: Size<f32>) -> Size<Result<f32, i32>> {
+        s.map(Ok)
+    }
+
+    pub fn wrap_err(s: Size<i32>) -> Size<Result<f32, i32>> {
+        s.map(Err)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains(".map(Some)")
+    assert !out.code.contains(".map(Ok)")
+    assert !out.code.contains(".map(Err)")
+    assert out.code.contains("=> .Some(")
+    assert out.code.contains("=> .Ok(")
+    assert out.code.contains("=> .Err(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue38_bare_variant_value", src)?
+    }
+}
+
+test "emit regression #39 Self assoc const in match arm" {
+    let src = """
+    pub struct CompactLength(u64);
+
+    impl CompactLength {
+        pub const MIN_CONTENT_TAG: u64 = 0x01;
+
+        pub fn tag(self) -> u64 {
+            self.0 & 0xFF
+        }
+
+        pub fn is_min_content(self) -> bool {
+            match self.tag() {
+                Self::MIN_CONTENT_TAG => true,
+                _ => false,
+            }
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Self_MIN_CONTENT_TAG")
+    assert out.code.contains("CompactLength_MIN_CONTENT_TAG")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue39_self_assoc_const_match", src)?
+    }
+}
+
+test "emit regression #41 nested subpatterns in slice match arms" {
+    let src = """
+    pub fn cleared(clear_bottoms: [Option<f32>; 2]) -> Option<f32> {
+        match clear_bottoms {
+            [Some(l), Some(r)] => Some(l.max(r)),
+            [l, r] => l.or(r),
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("is .Some(l)")
+    assert out.code.contains("is .Some(r)")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue41_slice_match_nested_pat", src)?
+    }
+}
+
+test "emit regression #58 labeled outer break and continue across nested loops" {
+    let src = """
+    pub fn example(cond: bool, x: u32) -> i32 {
+        let status: i32 = 'o: loop {
+            loop {
+                if cond { break 'o 1; }
+                if x > 10 { break; }
+            }
+            break 2;
+        };
+        status
+    }
+
+    pub fn cont_outer(mut n: u32) -> u32 {
+        let mut acc: u32 = 0;
+        'outer: while n > 0 {
+            n -= 1;
+            let mut j: u32 = 0;
+            while j < 3 {
+                j += 1;
+                if j == 2 { continue 'outer; }
+                acc += 1;
+            }
+            acc += 100;
+        }
+        acc
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("break 'o")
+    assert !out.code.contains("continue 'outer")
+    assert out.code.contains("if _lb_")
+    assert out.code.contains("if _lc_")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue58_labeled_loop_break", src)?
+    }
+}
+
+test "emit regression #49 map entry or_insert binding and writeback" {
+    let src = """
+    use std::collections::BTreeMap;
+
+    pub fn bump(m: &mut BTreeMap<String, i32>, key: &str, init: i32, delta: i32, lo: i32, hi: i32) {
+        let entry = m.entry(key.to_owned()).or_insert(init);
+        *entry = (*entry + delta).clamp(lo, hi);
+    }
+
+    pub fn push_item(m: &mut BTreeMap<String, Vec<i32>>, key: &str, x: i32) {
+        let entry = m.entry(key.to_owned()).or_default();
+        entry.push(x);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains(".get_cloned(")
+    assert out.code.contains(".insert(")
+    assert out.code.contains("entry = ")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue49_map_entry_writeback", src)?
+    }
+}
+
+test "emit regression #56 turbofish in struct lit and enum struct variant" {
+    let src = """
+    pub struct Wrapper<T> {
+        pub x: T,
+    }
+
+    pub enum Choice<T> {
+        SomeVal { x: T },
+        Empty,
+    }
+
+    pub fn make_both(v: u64) -> (Wrapper<u64>, Choice<u64>) {
+        let w = Wrapper::<u64> { x: v };
+        let c = Choice::<u64>::SomeVal { x: v };
+        (w, c)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains(".<u64>")
+    assert !out.code.contains("::<u64>")
+    assert out.code.contains("Wrapper { x: v }")
+    assert out.code.contains("Choice.SomeVal { x: v }")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue56_struct_lit_turbofish", src)?
+    }
+}
