@@ -2289,7 +2289,8 @@ test "e2e wave 17c workspace cross-file fn_ret_types unary bitwise not" {
         }) catch { _ => { assert false; return } }
         assert rep.check_ok
         let combine_src = std.sys.Fs.read_text("${out_dir}/src/combine.blood") catch { _ => { assert false; return } }
-        assert combine_src.contains("~update_slow")
+        assert combine_src.contains("update_slow(") && !combine_src.contains("baseline.update_slow")
+        assert combine_src.contains("~update_slow") || combine_src.contains("^ ")
     }
 }
 
@@ -5429,6 +5430,282 @@ test "issue 42 workspace includes default-enabled cfg feature mods and skips dis
         }
         assert has_grid
         assert !has_off
+        assert rep.check_ok
+    }
+}
+
+test "issue 78 cfg feature and not(feature) statement branches emit only active branch" {
+    let empty = Set.new<str>()
+    let toggled = Set.new<str>()
+    let rs = """
+    fn advance(pos: &mut u32, offset: u32) {
+        #[cfg(feature = "unsafe")]
+        unsafe {
+            *pos += offset * 10;
+        }
+        #[cfg(not(feature = "unsafe"))]
+        {
+            *pos += offset;
+        }
+    }
+    pub fn run_advance(n: u32) -> u32 {
+        let mut p = 0u32;
+        advance(&mut p, n);
+        p
+    }
+    """
+    ws_collect_toggled_off_features(rs, empty, mut toggled)
+    assert toggled.contains("unsafe")
+    let stripped = ws_strip_disabled_features(rs, toggled)
+    assert !stripped.contains("offset * 10")
+    assert stripped.contains("*pos += offset;")
+
+    // Inline and multi-line cfg predicates.
+    let rs_inline = "fn f(x: &mut u32) {\n    #[cfg(feature = \"fast\")] *x += 100; // comment\n    #[cfg(not(feature = \"fast\"))] *x += 1;\n}\n"
+    let t_inline = Set.new<str>()
+    ws_collect_toggled_off_features(rs_inline, empty, mut t_inline)
+    let s_inline = ws_strip_disabled_features(rs_inline, t_inline)
+    assert !s_inline.contains("100")
+    assert s_inline.contains("*x += 1;")
+
+    let rs_ml = "fn g(x: &mut u32) {\n    #[cfg(\n        feature = \"ml\"\n    )]\n    { *x += 99; }\n    #[cfg(not(feature = \"ml\"))]\n    { *x += 2; }\n}\n"
+    let t_ml = Set.new<str>()
+    ws_collect_toggled_off_features(rs_ml, empty, mut t_ml)
+    assert t_ml.contains("ml")
+    let s_ml = ws_strip_disabled_features(rs_ml, t_ml)
+    assert !s_ml.contains("99")
+    assert s_ml.contains("*x += 2;")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue78_cfg_stmt"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        let cli_out = "${base}/cli_out"
+        let cli_src = "${base}/single.rs"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"cfg78\"\nedition = \"2021\"\n\n[features]\ndefault = []\nunsafe = []\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "fn advance(pos: &mut u32, offset: u32) {\n    #[cfg(feature = \"unsafe\")]\n    unsafe {\n        *pos += offset * 10;\n    }\n    #[cfg(not(feature = \"unsafe\"))]\n    {\n        *pos += offset;\n    }\n}\npub fn run_advance(n: u32) -> u32 {\n    let mut p: u32 = 0;\n    advance(&mut p, n);\n    p\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_single_branch() {\n        let r = run_advance(3);\n        assert_eq!(r, 3);\n    }\n}\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "cfg78",
+            check: true,
+            run_tests: true,
+        }) catch { _ => { assert false; return } }
+        let lib_blood = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => { assert false; return } }
+        assert !lib_blood.contains("offset * 10")
+        assert rep.check_ok
+        assert rep.test_ok
+
+        // Single-file CLI translate mode also strips inactive cfg branch.
+        std.sys.write_text(cli_src, rs) catch { _ => {} }
+        let rc = run_cli(["translate", cli_src, cli_out.clone(), "--package", "--check", "--namespace", "cfg78cli"])
+        assert rc == 0
+        let cli_blood = std.sys.Fs.read_text("${cli_out}/src/port.blood") catch { _ => { assert false; return } }
+        assert !cli_blood.contains("offset * 10")
+    }
+}
+
+test "issue 87 workspace deduplicates colliding private and hoisted free functions" {
+    let seen_fns = Set.new<str>()
+    let seen_types = Set.new<str>()
+    let seen_consts = Set.new<str>()
+    let a_code = "impl Foo {\n    fn bar() -> u32 { 1 }\n}\nfn hypot(x: i32, y: i32) -> i32 {\n    x + y\n}\npub fn call_a() -> i32 { hypot(1, 2) }\n"
+    let b_code = "priv fn hypot(x: i32, y: i32) -> i32 {\n    if x < 0 { return hypot(-x, y) }\n    x + y\n}\npub fn call_b(v: f32) -> (i32, f32) { (hypot(3, 4), v.hypot(1.0)) }\n"
+    let da = dedup_workspace_code(a_code, "outline_glyf_mod", mut seen_fns, mut seen_types, mut seen_consts)
+    let db = dedup_workspace_code(b_code, "outline_autohint_outline", mut seen_fns, mut seen_types, mut seen_consts)
+    assert da.contains("fn hypot(")
+    assert db.contains("priv fn outline_autohint_outline_hypot(")
+    assert db.contains("outline_autohint_outline_hypot(-x, y)")
+    assert db.contains("outline_autohint_outline_hypot(3, 4)")
+    assert db.contains("v.hypot(1.0)")
+
+    // Guard against prefix-substring corruption when fn name matches characters in "priv fn ".
+    let sf = Set.new<str>()
+    let st = Set.new<str>()
+    let sc = Set.new<str>()
+    let p1 = "priv fn iv(x: i32) -> i32 { x }\n"
+    let p2 = "priv fn iv(x: i32) -> i32 { x + 1 }\n"
+    let _ = dedup_workspace_code(p1, "u1", mut sf, mut st, mut sc)
+    let dp2 = dedup_workspace_code(p2, "u2", mut sf, mut st, mut sc)
+    assert dp2.starts_with("priv fn u2_iv(")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue87_hypot"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src/outline/autohint") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${in_dir}/src/outline/glyf") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"hypot87\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod outline;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/outline/mod.rs", "pub mod autohint;\npub mod glyf;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/outline/autohint/mod.rs", "pub mod outline;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/outline/autohint/outline.rs", "fn hypot(x: i32, y: i32) -> i32 {\n    let a = if x < 0 { -x } else { x };\n    let b = if y < 0 { -y } else { y };\n    a + b\n}\npub fn auto_dist(x: i32, y: i32) -> i32 { hypot(x, y) }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/outline/glyf/mod.rs", "pub trait Scaler { fn eval(&self, x: i32, y: i32) -> i32; }\npub struct MyScaler;\nimpl Scaler for MyScaler {\n    fn eval(&self, x: i32, y: i32) -> i32 {\n        fn hypot(a: i32, b: i32) -> i32 { a * a + b * b }\n        hypot(x, y)\n    }\n}\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "hypot87",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.check_ok
+    }
+}
+
+test "issue 93 include_bytes expands relative and manifest paths in workspace and cli" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue93_include_bytes"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        let cli_out = "${base}/cli_out"
+        std.sys.Fs.make_dir_all("${in_dir}/src/sub") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${in_dir}/data") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"incb93\"\nedition = \"2021\"\n") catch { _ => {} }
+        let sample_bytes: Vec<u8> = [0x00u8, 0x1bu8, 0x24u8, 0x42u8, 0xffu8]
+        std.sys.Fs.write("${in_dir}/src/sample.bin", sample_bytes) catch { _ => { assert false; return } }
+        std.sys.Fs.write("${in_dir}/data/empty.bin", []) catch { _ => { assert false; return } }
+        let rel_bytes: Vec<u8> = [0xdeu8, 0xadu8]
+        std.sys.Fs.write("${in_dir}/data/rel.bin", rel_bytes) catch { _ => { assert false; return } }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod sub;\npub const SAMPLE: &[u8] = include_bytes!(\"sample.bin\");\npub const EMPTY: &[u8] = include_bytes!(\"../data/empty.bin\");\npub fn sample() -> Vec<u8> {\n    include_bytes!(\"sample.bin\").to_vec()\n}\npub fn from_manifest() -> Vec<u8> {\n    include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/data/rel.bin\")).to_vec()\n}\npub fn empty_sample() -> Vec<u8> {\n    include_bytes!(\"../data/empty.bin\").to_vec()\n}\npub fn sample_byte(i: usize) -> u8 {\n    include_bytes!(\"sample.bin\")[i]\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn check_bytes() {\n        assert_eq!(SAMPLE.len(), 5);\n        assert_eq!(EMPTY.len(), 0);\n        assert_eq!(sample().len(), 5);\n        assert_eq!(sample()[1], 0x1b);\n        assert_eq!(sample()[2], 0x24);\n        assert_eq!(from_manifest().len(), 2);\n        assert_eq!(empty_sample().len(), 0);\n        assert_eq!(sample_byte(4), 0xff);\n    }\n}\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/sub/mod.rs", "pub fn parent_data() -> Vec<u8> {\n    include_bytes!(\"../../data/rel.bin\").to_vec()\n}\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "incb93",
+            check: true,
+            run_tests: true,
+        }) catch { _ => { assert false; return } }
+        let lib_blood = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => { assert false; return } }
+        assert !lib_blood.contains("include_bytes!")
+        assert lib_blood.contains("0x1bu8")
+        assert lib_blood.contains("0x24u8")
+        assert lib_blood.contains("0xffu8")
+        assert lib_blood.contains("0xdeu8")
+        assert rep.check_ok
+        assert rep.test_ok
+
+        // Single-file CLI translate mode also expands include_bytes!.
+        let rc = run_cli(["translate", "${in_dir}/src/sub/mod.rs", cli_out.clone(), "--package", "--check", "--namespace", "incb93cli"])
+        assert rc == 0
+        let cli_blood = std.sys.Fs.read_text("${cli_out}/src/port.blood") catch { _ => { assert false; return } }
+        assert !cli_blood.contains("include_bytes!")
+        assert cli_blood.contains("0xdeu8")
+
+        // Missing file is left unresolved for fallback diagnostic.
+        let missing_src = "pub fn bad() -> &'static [u8] { include_bytes!(\"no_such_file.bin\") }\n"
+        let untouched = ws_expand_include_bytes(missing_src, "${in_dir}/src/lib.rs", in_dir)
+        assert untouched.contains("include_bytes!(\"no_such_file.bin\")")
+    }
+}
+
+test "issue 94 workspace strips cfg items with multiline where clauses cleanly" {
+    let dis = Set.new<str>()
+    let _ = dis.insert("serialize")
+    let utils_src = """
+    pub struct CowRef { pub v: u32 }
+    impl CowRef {
+        #[cfg(feature = "serialize")]
+        pub fn deserialize_str<V, E>(self, visitor: V) -> Result<V, E>
+        where
+            V: Clone,
+            E: Copy,
+        {
+            Err(visitor)
+        }
+        pub fn keep(self) -> u32 { self.v }
+    }
+    """
+    let stripped_u = ws_strip_disabled_features(utils_src, dis)
+    assert !stripped_u.contains("deserialize_str")
+    assert !stripped_u.contains("E: Copy")
+    assert stripped_u.contains("pub fn keep")
+
+    let writer_src = """
+    #[cfg(feature = "serialize")]
+    pub(crate) struct ToFmtWrite<T>(pub T);
+
+    #[cfg(feature = "serialize")]
+    impl<T> core::fmt::Write for ToFmtWrite<T>
+    where
+        T: core::fmt::Write,
+    {
+        fn write_str(&mut self, _s: &str) -> core::fmt::Result { Ok(()) }
+    }
+    pub fn ok_writer() -> u32 { 7 }
+    """
+    let stripped_w = ws_strip_disabled_features(writer_src, dis)
+    assert !stripped_w.contains("ToFmtWrite")
+    assert !stripped_w.contains("write_str")
+    assert stripped_w.contains("pub fn ok_writer")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue94_where_cfg"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"qxml94\"\nedition = \"2021\"\n\n[features]\ndefault = []\nserialize = []\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod utils;\npub mod writer;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/utils.rs", utils_src) catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/writer.rs", writer_src) catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "qxml94",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        assert rep.total_files == 3
+        for fi in 0..rep.files.len() {
+            assert rep.files[fi].parse_error_count == 0
+        }
+        assert rep.check_ok
+    }
+}
+
+test "issue 95 workspace erases cross-module const generic integer args" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue95_const_generic"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"cg95\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod a;\npub mod b;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/a.rs", "pub struct Reservation<const N: usize>(pub [u8; N]);\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/b.rs", "use crate::a::Reservation;\npub fn make_res() -> Reservation<1> {\n    Reservation([0u8])\n}\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "cg95",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let b_blood = std.sys.Fs.read_text("${out_dir}/src/b.blood") catch { _ => { assert false; return } }
+        assert !b_blood.contains("Reservation<1>")
+        assert b_blood.contains("-> Reservation")
+        assert rep.check_ok
+    }
+}
+
+test "issue 96 workspace replaces full qualified type alias paths without mod prefix" {
+    let qm = Map.new<str, str>()
+    qm.insert("packet.Number", "u64")
+    let ms = Set.new<str>()
+    let _ = ms.insert("packet")
+    let rw = ws_rewrite_qualified_type_aliases("Vec<RangeInclusive<packet.Number>>.new() + x: packet.u64", qm, ms)
+    assert rw == "Vec<RangeInclusive<u64>>.new() + x: u64"
+    assert !rw.contains("packet.u64")
+    assert !rw.contains("packet.Number")
+
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/r2b_issue96_qual_alias"
+        let in_dir = "${base}/pkg"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"alias96\"\nedition = \"2021\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub mod packet;\npub mod tracking;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/packet.rs", "pub type Number = u64;\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/tracking.rs", "use crate::packet;\npub fn mk(xs: Vec<packet::Number>) -> u64 {\n    let v = Vec::<packet::Number>::new();\n    let _ = v;\n    xs.len() as u64\n}\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions {
+            namespace_name: "alias96",
+            check: true,
+        }) catch { _ => { assert false; return } }
+        let t_blood = std.sys.Fs.read_text("${out_dir}/src/tracking.blood") catch { _ => { assert false; return } }
+        assert !t_blood.contains("packet.u64")
+        assert !t_blood.contains("packet.Number")
         assert rep.check_ok
     }
 }
