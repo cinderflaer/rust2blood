@@ -8229,3 +8229,104 @@ test "e2e #98 Option and Result struct unwrap without Default.default" {
         test_emitted_pkg("issue98_unwrap_struct", src)?
     }
 }
+
+test "e2e #101 core mem transmute lowered without empty callee" {
+    let src = """
+    pub fn invalid_mut<T>(addr: usize) -> *mut T {
+        unsafe { core::mem::transmute(addr) }
+    }
+
+    pub fn invalid_const<T>(addr: usize) -> *const T {
+        unsafe { core::mem::transmute(addr) }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("()(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("issue101_transmute_ptr", src)?
+    }
+}
+
+test "e2e #106 signed i32 for-range loop" {
+    let src = """
+    pub fn sum_squares(n: i32) -> i32 {
+        let mut total: i32 = 0;
+        for i in 0..n {
+            total += i * i;
+        }
+        total
+    }
+
+    pub fn sum_inclusive(lo: i32, hi: i32) -> i32 {
+        let mut total: i32 = 0;
+        for i in lo..=hi {
+            if i == 0 {
+                continue;
+            }
+            total += i;
+        }
+        total
+    }
+
+    #[test]
+    fn test_signed_range() {
+        assert_eq!(sum_squares(4), 14);
+        assert_eq!(sum_squares(-3), 0);
+        assert_eq!(sum_inclusive(-2, 2), 0);
+        assert_eq!(sum_inclusive(1, 5), 15);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("while ")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue106_signed_for_range", src)?
+    }
+}
+
+test "emit #107 wide_field u128 struct literal emits (lo, hi) pair" {
+    let src = """
+    pub struct Params { pub p: u128 }
+    pub const FP128: Params = Params { p: 340282366920938462946865773367900766209 };
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {
+        fn_ret_types: ["@wide_field:Params.p=u128"]
+    })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("(0x1u64, 0xffffffffffffffe4u64)")
+    assert !out.code.contains("p: 0 ")
+}
+
+test "e2e #108 parenthesize struct literal in if and while conditions" {
+    let src = """
+    #[derive(PartialEq)]
+    pub struct SectionIndex(pub usize);
+
+    pub fn is_zero(index: SectionIndex) -> bool {
+        if index == SectionIndex(0) { true } else { false }
+    }
+
+    pub fn count_down(mut index: SectionIndex) -> usize {
+        let mut n: usize = 0;
+        while index != SectionIndex(0) {
+            n += 1;
+            index = SectionIndex(index.0 - 1);
+        }
+        n
+    }
+
+    #[test]
+    fn test_struct_lit_cond() {
+        assert!(is_zero(SectionIndex(0)));
+        assert!(!is_zero(SectionIndex(3)));
+        assert_eq!(count_down(SectionIndex(3)), 3);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("(SectionIndex { f0: 0 })")
+    provide { std.sys.Host } {
+        test_emitted_pkg("issue108_struct_lit_cond", src)?
+    }
+}
