@@ -161,6 +161,22 @@ pub fn ws_sanitize_unit_name(raw: str) -> str {
     if s.len() == 0 { "mod_unit" } else { s }
 }
 
+priv fn ws_is_rs_file(path: str) -> bool {
+    let n = path.len()
+    let slash = n
+    for i in 0..n {
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' {
+            slash = i
+        }
+    }
+    let start: u64 = if slash < n { slash + 1 } else { 0 }
+    if n - start <= 3 {
+        return false
+    }
+    path.byte(n - 3) == '.' && path.byte(n - 2) == 'r' && path.byte(n - 1) == 's'
+}
+
 pub fn ws_strip_rs_ext(name: str) -> str {
     if name.ends_with(".rs") && name.len() > 3 {
         let cut: view str = name[0..name.len() - 3]
@@ -2081,6 +2097,9 @@ priv fn ws_collect_mod_files(
     let mod_name = decl.name
     if decl.path_override.len() > 0 {
         let ov = ws_normalize_rel_path(decl.path_override)
+        if !ws_is_rs_file(ov) {
+            return
+        }
         let ov_rel = ws_normalize_rel_path(if prefix.len() == 0 { ov.clone() } else { "${prefix}/${ov}" })
         let ov_abs = ws_normalize_rel_path(std.path.join(dir, ov))
         let resolved_abs = ov_abs.clone()
@@ -2273,6 +2292,9 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
     }
     for ti in 0..target_rels.len() {
         let trel = target_rels[ti]
+        if !ws_is_rs_file(trel) {
+            continue
+        }
         let tabs = std.path.join(root_dir, trel)
         if (std.sys.Fs.exists(tabs)?) && !ws_contains(seen, trel) {
             seen.push(trel.clone())
@@ -2324,7 +2346,7 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
         let bentries = std.sys.Fs.list(bin_dir)?
         for i in 0..bentries.len() {
             let bname = bentries[i].name
-            if bname.ends_with(".rs") {
+            if ws_is_rs_file(bname) {
                 let brel = "bin/${bname}"
                 let stem_v: view str = bname[0..(bname.len() - 3)]
                 let stem = stem_v.to_owned()
@@ -2347,7 +2369,7 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
     let entries = std.sys.Fs.list(root_dir)?
     for i in 0..entries.len() {
         let name = entries[i].name
-        if name.ends_with(".rs") && !ws_contains(seen, name) {
+        if ws_is_rs_file(name) && !ws_contains(seen, name) {
             let stem_v: view str = name[0..(name.len() - 3)]
             let stem = stem_v.to_owned()
             if disabled.contains(stem) || excluded_mods.contains(stem) || included_rels.contains(name) {
@@ -4619,7 +4641,7 @@ pub fn ws_parse_cargo_targets(cargo_txt: str) -> Vec<str> {
                     let sv: view str = norm[2..norm.len()]
                     norm = sv.to_owned()
                 }
-                if !norm.is_empty() {
+                if ws_is_rs_file(norm) {
                     targets.push(norm)
                 }
             }
