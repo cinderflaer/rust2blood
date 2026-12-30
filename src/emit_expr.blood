@@ -1426,7 +1426,7 @@ priv fn emit_pat_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32
         .Rest => ctx.out.push_str("..")
         .Ident { is_mut: _, is_ref: _, name, subpat } => {
             if subpat != NO_ID {
-                if collect_ranges && pat_has_range(ast, subpat) {
+                if collect_ranges && (pat_has_range(ast, subpat) || pat_has_arm_nested_range(ast, subpat)) {
                     let raw = span_str(ast.src, name)
                     let bname = if raw == "_" { ctx.fresh_tmp("rg") } else { escape_blood_ident(raw) }
                     ctx.out.push_str(bname)
@@ -1715,6 +1715,16 @@ priv fn emit_pat_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32
             ctx.out.push_str(lower_pat_path(praw, ctx.current_self_ty))
         }
         .Or { alts } => {
+            if collect_ranges && pat_has_arm_nested_range(ast, pat_id) {
+                let tmp = ctx.fresh_tmp("rg")
+                ctx.out.push_str(tmp)
+                let gbuf = std.bytes.Bytes.with_capacity(32)
+                let saved_g = std.mem.replace(mut ctx.out, gbuf)
+                emit_pat_guard_cond(mut ctx, ast, sema, tmp, pat_id, false)
+                let gstr = std.mem.replace(mut ctx.out, saved_g).to_str() catch { std.Malformed => "true" }
+                range_guards.push(gstr)
+                return
+            }
             for i in 0..alts.len {
                 if i > 0 {
                     ctx.out.push_str(" | ")
@@ -6748,7 +6758,7 @@ priv fn try_emit_deref_get_mut_assign(mut ctx: EmitCtx, ast: Ast, sema: SemaResu
                 }
                 gm_r = gr
                 gm_idx = ast.id_pool[ga.start.to_u64()]
-                let a0 = ast.id_pool[ta.start.to_u64()]
+                let a0 = unwrap_parens_id(ast, ast.id_pool[ta.start.to_u64()])
                 err_expr = a0
                 if tmn == "ok_or_else" && a0 != NO_ID && a0.to_u64() < ast.exprs.len() {
                     if ast.exprs[a0.to_u64()].kind is .Closure { body: cb, .. } {
@@ -6791,6 +6801,9 @@ priv fn try_emit_deref_get_mut_assign(mut ctx: EmitCtx, ast: Ast, sema: SemaResu
     }
     let rty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, gm_r)
     if !rty.starts_with("[") && !rty.starts_with("Vec<") {
+        return false
+    }
+    if place_contains_call(ast, gm_r) {
         return false
     }
     let idx_v = ctx.fresh_tmp("idx")
@@ -11596,6 +11609,21 @@ priv fn emit_for(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, iter: u
     ctx.out.push_byte('}')
 }
 
+priv fn flatten_or_pats(ast: Ast, pat_id: u32, mut out: Vec<u32>) {
+    if pat_id != NO_ID && pat_id.to_u64() < ast.pats.len() {
+        if ast.pats[pat_id.to_u64()].kind is .Or { alts } {
+            for i in 0..alts.len {
+                let idx = (alts.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    flatten_or_pats(ast, ast.id_pool[idx], mut out)
+                }
+            }
+            return
+        }
+    }
+    out.push(pat_id)
+}
+
 priv fn pat_has_arm_nested_range(ast: Ast, pat_id: u32) -> bool {
     if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
         return false
@@ -11604,6 +11632,15 @@ priv fn pat_has_arm_nested_range(ast: Ast, pat_id: u32) -> bool {
         .Range { .. } => true
         .Ident { subpat, .. } => subpat != NO_ID && (pat_has_range(ast, subpat) || pat_has_arm_nested_range(ast, subpat))
         .Ref { inner, .. } => pat_has_arm_nested_range(ast, inner)
+        .Or { alts } => {
+            for i in 0..alts.len {
+                let idx = (alts.start + i).to_u64()
+                if idx < ast.id_pool.len() && pat_has_arm_nested_range(ast, ast.id_pool[idx]) {
+                    return true
+                }
+            }
+            false
+        }
         .Tuple { elems } | .TupleStruct { elems, .. } => {
             for i in 0..elems.len {
                 let idx = (elems.start + i).to_u64()
@@ -12337,119 +12374,141 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
             continue
         }
         let arm = ast.arms[aid.to_u64()]
-        let pbinds: Vec<str> = []
-        collect_pat_bindings(ast, arm.pat, mut pbinds)
-        let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
-        if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
-        ctx.write_indent()
-        if arm.pat != NO_ID && arm.pat.to_u64() < ast.pats.len() {
-            let ap = ast.pats[arm.pat.to_u64()].kind
-            if ap is .Ident { is_mut: _, is_ref: _, name, subpat } && subpat != NO_ID {
-                let bname = escape_blood_ident(span_str(ast.src, name))
-                ctx.out.push_str(bname)
-                ctx.out.push_str(" if ")
-                emit_pat_guard_cond(mut ctx, ast, sema, bname, subpat, false)
-                if arm.guard != NO_ID {
-                    ctx.out.push_str(" && (")
-                    emit_expr(mut ctx, ast, sema, arm.guard)
-                    ctx.out.push_byte(')')
-                }
-            } else if pat_has_range(ast, arm.pat) || pat_has_const(ctx, ast, sema, arm.pat) {
-                let tmp = ctx.fresh_tmp("m")
-                ctx.out.push_str(tmp)
-                ctx.out.push_str(" if ")
-                emit_pat_guard_cond(mut ctx, ast, sema, tmp, arm.pat, false)
-                if arm.guard != NO_ID {
-                    ctx.out.push_str(" && (")
-                    emit_expr(mut ctx, ast, sema, arm.guard)
-                    ctx.out.push_byte(')')
-                }
-            } else if pat_has_arm_nested_range(ast, arm.pat) {
-                let rguards: Vec<str> = []
-                emit_pat_inner(mut ctx, ast, sema, arm.pat, true, mut rguards)
-                if rguards.len() > 0 || arm.guard != NO_ID {
-                    ctx.out.push_str(" if ")
-                    for gi in 0..rguards.len() {
-                        if gi > 0 {
-                            ctx.out.push_str(" && ")
-                        }
-                        if rguards.len() > 1 || arm.guard != NO_ID {
-                            ctx.out.push_byte('(')
-                            ctx.out.push_str(rguards[gi])
-                            ctx.out.push_byte(')')
-                        } else {
-                            ctx.out.push_str(rguards[gi])
+        let alt_pats: Vec<u32> = []
+        if arm.pat != NO_ID && arm.pat.to_u64() < ast.pats.len() && ast.pats[arm.pat.to_u64()].kind is .Or { .. } && !pat_has_range(ast, arm.pat) && !pat_has_const(ctx, ast, sema, arm.pat) && pat_has_arm_nested_range(ast, arm.pat) {
+            flatten_or_pats(ast, arm.pat, mut alt_pats)
+        } else {
+            alt_pats.push(arm.pat)
+        }
+        for ap_i in 0..alt_pats.len() {
+            let cur_pat = alt_pats[ap_i]
+            let pbinds: Vec<str> = []
+            collect_pat_bindings(ast, cur_pat, mut pbinds)
+            let saved_locals = if pbinds.len() > 0 { clone_locals_map(ctx.locals) } else { Map.new<str, str>() }
+            if pbinds.len() > 0 { insert_pat_locals(mut ctx, pbinds) }
+            if cur_pat != NO_ID && cur_pat.to_u64() < ast.pats.len() {
+                if ast.pats[cur_pat.to_u64()].kind is .TupleStruct { path: tp_p, elems: tse } && tse.len == 1 && tse.start.to_u64() < ast.id_pool.len() {
+                    let ep = ast.id_pool[tse.start.to_u64()]
+                    if ep != NO_ID && ep.to_u64() < ast.pats.len() && last_path_segment(span_str(ast.src, tp_p)) == "Some" {
+                        if ast.pats[ep.to_u64()].kind is .Ident { name: dnm, .. } {
+                            let st_p = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, scrutinee)
+                            if extract_generic_arg(st_p, "Option<") is .Some(it) && it.starts_with("(") {
+                                ctx.locals.insert(span_str(ast.src, dnm), it)
+                            }
                         }
                     }
+                }
+            }
+            ctx.write_indent()
+            if cur_pat != NO_ID && cur_pat.to_u64() < ast.pats.len() {
+                let ap = ast.pats[cur_pat.to_u64()].kind
+                if ap is .Ident { is_mut: _, is_ref: _, name, subpat } && subpat != NO_ID {
+                    let bname = escape_blood_ident(span_str(ast.src, name))
+                    ctx.out.push_str(bname)
+                    ctx.out.push_str(" if ")
+                    emit_pat_guard_cond(mut ctx, ast, sema, bname, subpat, false)
                     if arm.guard != NO_ID {
-                        if rguards.len() > 0 {
-                            ctx.out.push_str(" && (")
-                        }
+                        ctx.out.push_str(" && (")
                         emit_expr(mut ctx, ast, sema, arm.guard)
-                        if rguards.len() > 0 {
-                            ctx.out.push_byte(')')
+                        ctx.out.push_byte(')')
+                    }
+                } else if pat_has_range(ast, cur_pat) || pat_has_const(ctx, ast, sema, cur_pat) {
+                    let tmp = ctx.fresh_tmp("m")
+                    ctx.out.push_str(tmp)
+                    ctx.out.push_str(" if ")
+                    emit_pat_guard_cond(mut ctx, ast, sema, tmp, cur_pat, false)
+                    if arm.guard != NO_ID {
+                        ctx.out.push_str(" && (")
+                        emit_expr(mut ctx, ast, sema, arm.guard)
+                        ctx.out.push_byte(')')
+                    }
+                } else if pat_has_arm_nested_range(ast, cur_pat) {
+                    let rguards: Vec<str> = []
+                    emit_pat_inner(mut ctx, ast, sema, cur_pat, true, mut rguards)
+                    if rguards.len() > 0 || arm.guard != NO_ID {
+                        ctx.out.push_str(" if ")
+                        for gi in 0..rguards.len() {
+                            if gi > 0 {
+                                ctx.out.push_str(" && ")
+                            }
+                            if rguards.len() > 1 || arm.guard != NO_ID {
+                                ctx.out.push_byte('(')
+                                ctx.out.push_str(rguards[gi])
+                                ctx.out.push_byte(')')
+                            } else {
+                                ctx.out.push_str(rguards[gi])
+                            }
                         }
+                        if arm.guard != NO_ID {
+                            if rguards.len() > 0 {
+                                ctx.out.push_str(" && (")
+                            }
+                            emit_expr(mut ctx, ast, sema, arm.guard)
+                            if rguards.len() > 0 {
+                                ctx.out.push_byte(')')
+                            }
+                        }
+                    }
+                } else {
+                    emit_pat(mut ctx, ast, sema, cur_pat)
+                    if arm.guard != NO_ID {
+                        ctx.out.push_str(" if ")
+                        emit_expr(mut ctx, ast, sema, arm.guard)
                     }
                 }
             } else {
-                emit_pat(mut ctx, ast, sema, arm.pat)
-                if arm.guard != NO_ID {
-                    ctx.out.push_str(" if ")
-                    emit_expr(mut ctx, ast, sema, arm.guard)
+                ctx.out.push_byte('_')
+            }
+            ctx.out.push_str(" => ")
+            let wrap_jump = arm.body != NO_ID && arm.body.to_u64() < ast.exprs.len() && (
+                ast.exprs[arm.body.to_u64()].kind is .Continue { .. }
+                || ast.exprs[arm.body.to_u64()].kind is .Break { .. }
+                || ast.exprs[arm.body.to_u64()].kind is .Return { .. }
+                || ast.exprs[arm.body.to_u64()].kind is .Yeet { .. }
+            )
+            if wrap_jump {
+                ctx.out.push_str("{ ")
+                emit_expr(mut ctx, ast, sema, arm.body)
+                ctx.out.push_str(" }")
+            } else if !move_mut_name.is_empty() && cur_pat != NO_ID && cur_pat.to_u64() < ast.pats.len() && ast.pats[cur_pat.to_u64()].kind is .TupleStruct { path: ts_p, elems: ts_e } && ts_e.len == 1 && ts_e.start.to_u64() < ast.id_pool.len() {
+                let mmr = ctx.fresh_tmp("mmr")
+                let pbuf = std.bytes.Bytes.with_capacity(32)
+                let saved_p = std.mem.replace(mut ctx.out, pbuf)
+                emit_pat(mut ctx, ast, sema, cur_pat)
+                let recon = ctx.out.to_str() catch { std.Malformed => "" }
+                ctx.out = saved_p
+                if recon.starts_with(".") && !move_mut_ty.is_empty() {
+                    recon = "${move_mut_ty}${recon}"
                 }
+                let bind_raw = ""
+                let bpid = ast.id_pool[ts_e.start.to_u64()]
+                if bpid != NO_ID && bpid.to_u64() < ast.pats.len() && ast.pats[bpid.to_u64()].kind is .Ident { name: bn, .. } {
+                    bind_raw = span_str(ast.src, bn)
+                }
+                let added_mut = !bind_raw.is_empty() && !ctx.mut_vars.contains(bind_raw)
+                if added_mut {
+                    let _ = ctx.mut_vars.insert(bind_raw.clone())
+                }
+                ctx.out.push_str("{ let ")
+                ctx.out.push_str(mmr)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, arm.body)
+                ctx.out.push_str("; ")
+                ctx.out.push_str(escape_blood_ident(move_mut_name))
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(recon)
+                ctx.out.push_str("; ")
+                ctx.out.push_str(mmr)
+                ctx.out.push_str(" }")
+                if added_mut {
+                    let _ = ctx.mut_vars.remove(bind_raw)
+                }
+            } else {
+                emit_expr(mut ctx, ast, sema, arm.body)
             }
-        } else {
-            ctx.out.push_byte('_')
+            if pbinds.len() > 0 { ctx.locals = saved_locals }
+            ctx.out.push_byte('\n')
         }
-        ctx.out.push_str(" => ")
-        let wrap_jump = arm.body != NO_ID && arm.body.to_u64() < ast.exprs.len() && (
-            ast.exprs[arm.body.to_u64()].kind is .Continue { .. }
-            || ast.exprs[arm.body.to_u64()].kind is .Break { .. }
-            || ast.exprs[arm.body.to_u64()].kind is .Return { .. }
-            || ast.exprs[arm.body.to_u64()].kind is .Yeet { .. }
-        )
-        if wrap_jump {
-            ctx.out.push_str("{ ")
-            emit_expr(mut ctx, ast, sema, arm.body)
-            ctx.out.push_str(" }")
-        } else if !move_mut_name.is_empty() && arm.pat != NO_ID && arm.pat.to_u64() < ast.pats.len() && ast.pats[arm.pat.to_u64()].kind is .TupleStruct { path: ts_p, elems: ts_e } && ts_e.len == 1 && ts_e.start.to_u64() < ast.id_pool.len() {
-            let mmr = ctx.fresh_tmp("mmr")
-            let pbuf = std.bytes.Bytes.with_capacity(32)
-            let saved_p = std.mem.replace(mut ctx.out, pbuf)
-            emit_pat(mut ctx, ast, sema, arm.pat)
-            let recon = ctx.out.to_str() catch { std.Malformed => "" }
-            ctx.out = saved_p
-            if recon.starts_with(".") && !move_mut_ty.is_empty() {
-                recon = "${move_mut_ty}${recon}"
-            }
-            let bind_raw = ""
-            let bpid = ast.id_pool[ts_e.start.to_u64()]
-            if bpid != NO_ID && bpid.to_u64() < ast.pats.len() && ast.pats[bpid.to_u64()].kind is .Ident { name: bn, .. } {
-                bind_raw = span_str(ast.src, bn)
-            }
-            let added_mut = !bind_raw.is_empty() && !ctx.mut_vars.contains(bind_raw)
-            if added_mut {
-                let _ = ctx.mut_vars.insert(bind_raw.clone())
-            }
-            ctx.out.push_str("{ let ")
-            ctx.out.push_str(mmr)
-            ctx.out.push_str(" = ")
-            emit_expr(mut ctx, ast, sema, arm.body)
-            ctx.out.push_str("; ")
-            ctx.out.push_str(escape_blood_ident(move_mut_name))
-            ctx.out.push_str(" = ")
-            ctx.out.push_str(recon)
-            ctx.out.push_str("; ")
-            ctx.out.push_str(mmr)
-            ctx.out.push_str(" }")
-            if added_mut {
-                let _ = ctx.mut_vars.remove(bind_raw)
-            }
-        } else {
-            emit_expr(mut ctx, ast, sema, arm.body)
-        }
-        if pbinds.len() > 0 { ctx.locals = saved_locals }
-        ctx.out.push_byte('\n')
     }
     ctx.indent -= 1
     ctx.write_indent()
