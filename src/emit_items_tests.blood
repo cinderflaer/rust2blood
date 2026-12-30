@@ -194,3 +194,263 @@ test "issue 52 method receiver avoids collision with local val bindings" {
         check_items_emitted_pkg("issue52_self_val_collision", src)?
     }
 }
+
+priv fn run_items_emitted_test(name: str, rust_src: str, blood_test_src: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let opts = TranspileOptions {
+        namespace_name: "e2e_items"
+        emit_tests: true
+        emit_docs: true
+        strict: false
+    }
+    let out = transpile_source(rust_src.clone(), opts)
+    let td = std.r#test.TempDir.with_prefix("r2b_items_rt_${name}")?
+    let dir = td.path().clone()
+    let src_dir = std.path.join(dir, "src")
+    defer { td.close_quiet() }
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e_items\"\n}\n")?
+    std.sys.write_text(std.path.join(src_dir, "lib.blood"), "${out.code}\n${blood_test_src}\n")?
+    let cmd = std.sys.command("blood")
+    cmd.args.push("test")
+    cmd.cwd = dir
+    let ok = true
+    let err_msg = ""
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            ok = false
+            err_msg = output.stderr.clone()
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            err_msg = "failed to spawn blood test"
+            std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
+    }
+    if !ok {
+        dbg(out.code)
+        dbg(err_msg)
+        assert(false)
+    }
+}
+
+test "issue 66 impl IntoIterator<Item = B> with B: Into<u32> lowers consistently" {
+    let src = """
+    pub struct Seq { pub items: Vec<u32> }
+    impl Seq {
+        pub fn from_items<B: Into<u32>>(it: impl IntoIterator<Item = B>) -> Seq {
+            Seq { items: it.into_iter().map(|x| x.into()).collect() }
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Vec<B>")
+    assert out.code.contains("pub fn Seq.from_items(it: Vec<u32>) -> Seq")
+}
+
+test "issue 69 vec macro locals never emit Vec<_> placeholder" {
+    let src = """
+    pub fn f() {
+        let mut src = vec![0u16, 1u16];
+        let reference = vec![0u16, 2u16];
+        let _ = &mut src[..];
+        assert_eq!(src, reference);
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Vec<_>")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue69_vec_placeholder", src)?
+    }
+}
+
+test "issue 72 IntoIterator<Item = P> with P: AsRef<[u8]> resolves P transitively" {
+    let src = """
+    pub struct S;
+    impl S {
+        pub fn new<I, P>(patterns: I) -> S
+        where
+            I: IntoIterator<Item = P>,
+            P: AsRef<[u8]>,
+        {
+            let _ = patterns;
+            S
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Vec<P>")
+    assert out.code.contains("patterns: Vec<[u8]>")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue72_into_iter_asref", src)?
+    }
+}
+
+test "issue 73 const generic impl strips const param from return type" {
+    let src = """
+    pub struct Slim<const BYTES: usize> {
+        pub n: usize,
+    }
+    impl<const BYTES: usize> Slim<BYTES> {
+        pub fn new() -> Slim<BYTES> {
+            Slim { n: BYTES }
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Slim<BYTES>")
+    assert out.code.contains("pub fn Slim.new(BYTES: u64) -> Slim")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue73_const_generic_ret", src)?
+    }
+}
+
+test "issue 76 const nested slices lower recursively to Vec avoiding view_escapes" {
+    let src = """
+    pub const ALPHA: &[(char, char)] = &[('a', 'z')];
+    pub const BY_NAME: &[(&str, &[(char, char)])] = &[("Alpha", ALPHA)];
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("Vec<(str, Vec<(u32, u32)>)>")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue76_const_nested_slices", src)?
+    }
+}
+
+test "issue 77 enum discriminants evaluate byte/const literals without collision" {
+    let src = """
+    const APOSTROPHE: u8 = b'\\'';
+    const QUOTATION_MARK: u8 = b'"';
+    #[repr(u8)]
+    pub enum Encoding {
+        LiteralString = APOSTROPHE,
+        BasicString = QUOTATION_MARK,
+        MlLiteralString = 1,
+        MlBasicString,
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains(".LiteralString => 39")
+    assert out.code.contains(".BasicString => 34")
+    assert out.code.contains(".MlLiteralString => 1")
+    assert out.code.contains(".MlBasicString => 2")
+    let rt = """
+    test "encoding discriminants runtime" {
+        assert(Encoding.to_discriminant(.LiteralString) == 39)
+        assert(Encoding.to_discriminant(.BasicString) == 34)
+        assert(Encoding.to_discriminant(.MlLiteralString) == 1)
+        assert(Encoding.to_discriminant(.MlBasicString) == 2)
+        assert(Encoding.from_discriminant(39) == .Some(.LiteralString))
+        assert(Encoding.from_discriminant(34) == .Some(.BasicString))
+        assert(Encoding.from_discriminant(1) == .Some(.MlLiteralString))
+        assert(Encoding.from_discriminant(2) == .Some(.MlBasicString))
+    }
+    """
+    provide { std.sys.Host } {
+        run_items_emitted_test("issue77_enum_discrs", src, rt)?
+    }
+}
+
+test "issue 80 forwarding impl Trait for T skipped in favor of real impl Trait for &T" {
+    let src = """
+    pub struct Source { pub tag: u32 }
+    pub struct Span { pub s: usize }
+    pub struct Raw { pub v: u32 }
+    pub trait SourceIndex {
+        fn get(self, source: &Source) -> Option<Raw>;
+    }
+    impl SourceIndex for Span {
+        fn get(self, source: &Source) -> Option<Raw> {
+            (&self).get(source)
+        }
+    }
+    impl SourceIndex for &Span {
+        fn get(self, source: &Source) -> Option<Raw> {
+            Some(Raw { v: source.tag + (self.s as u32) })
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("(val).get(source)")
+    let rt = """
+    test "source index non-recursive runtime" {
+        let s = Source { tag: 10u32 }
+        let sp = Span { s: 7u64 }
+        let r = SourceIndex.get(sp, s)
+        assert(r is .Some(raw) && raw.v == 17u32)
+    }
+    """
+    provide { std.sys.Host } {
+        run_items_emitted_test("issue80_forwarding_ref_impl", src, rt)?
+    }
+}
+
+test "issue 81 RangeInclusive maps to std.InclusiveRange in const and tuple" {
+    let src = """
+    use core::ops::RangeInclusive;
+    pub const NON_ASCII: RangeInclusive<u8> = 0x80..=0xff;
+    pub const NON_EOL: (u8, RangeInclusive<u8>, RangeInclusive<u8>) = (0x09, 0x20..=0x7E, NON_ASCII);
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("std.InclusiveRange")
+    assert !out.code.contains("RangeInclusive")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue81_range_inclusive", src)?
+    }
+}
+
+test "issue 88 non-ASCII const identifier encoded deterministically to ASCII" {
+    let src = """
+    pub const ḤESHVAN: u8 = 2;
+    pub fn get_heshvan() -> u8 {
+        ḤESHVAN
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub const _u1e24_ESHVAN: u8 = 2")
+    assert !out.code.contains("ḤESHVAN")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue88_unicode_ident", src)?
+    }
+}
+
+test "issue 89 external const-generic field type TinyAsciiStr<16> stripped" {
+    let src = """
+    pub struct TinyAsciiStr;
+    pub struct EraInfo {
+        pub era: TinyAsciiStr<16>,
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("<16>")
+    assert out.code.contains("pub era: TinyAsciiStr")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue89_ext_const_generic", src)?
+    }
+}
+
+test "issue 99 core::convert::Infallible lowers to unit type" {
+    let src = """
+    use core::convert::Infallible;
+    pub fn ok(x: u32) -> Result<u32, Infallible> {
+        Ok(x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("Infallible")
+    assert out.code.contains("Result<u32, ()>")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue99_infallible", src)?
+    }
+}

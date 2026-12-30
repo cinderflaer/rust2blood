@@ -25,6 +25,7 @@ test "escape_blood_ident escapes keywords and strips r#" {
     assert(escape_blood_ident("r#type") == "type")
     assert(escape_blood_ident("r#view") == "r#view")
     assert(escape_blood_ident("count") == "count")
+    assert(escape_blood_ident("ḤESHVAN") == "_u1e24_ESHVAN")
     assert(is_blood_keyword("recur"))
     assert(!is_blood_keyword("foo"))
 }
@@ -76,6 +77,18 @@ test "map_rust_type handles primitives, collections, refs, tuples, and aliases" 
     assert(map_rust_type(ast, sema, t_opt) == "Option<str>")
     assert(map_rust_type(ast, sema, t_res) == "Result<i32, str>")
     assert(map_rust_type(ast, sema, t_box) == "i32")
+
+    // RangeInclusive, Infallible, and external const-generic stripping (#81, #99, #89)
+    let src2 = "RangeInclusive u8 Infallible TinyAsciiStr 16"
+    let ast2 = Ast.new(src2)
+    let t_u8 = push_path_ty(mut ast2, "u8")
+    let t_ri = push_generic_path_ty(mut ast2, "RangeInclusive", [t_u8])
+    let t_inf = push_path_ty(mut ast2, "Infallible")
+    let t_16 = push_path_ty(mut ast2, "16")
+    let t_tas = push_generic_path_ty(mut ast2, "TinyAsciiStr", [t_16])
+    assert(map_rust_type(ast2, sema, t_ri) == "std.InclusiveRange")
+    assert(map_rust_type(ast2, sema, t_inf) == "()")
+    assert(map_rust_type(ast2, sema, t_tas) == "TinyAsciiStr")
 
     // Reference & slice mapping
     let sp_str = make_span(ast.src, "str")

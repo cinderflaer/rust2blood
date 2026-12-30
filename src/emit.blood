@@ -847,7 +847,7 @@ priv fn is_const_generic_ast_ty(ast: Ast, ty_id: u32) -> bool {
     if ast.tys[ty_id.to_u64()].kind is .Path { path, args } {
         if args.len == 0 {
             let s = span_str(ast.src, path).trim()
-            if s == "true" || s == "false" || s.starts_with("{") {
+            if s == "true" || s == "false" || s.starts_with("{") || s.starts_with("'") || s.starts_with("b'") {
                 return true
             }
             if !s.is_empty() {
@@ -855,6 +855,24 @@ priv fn is_const_generic_ast_ty(ast: Ast, ty_id: u32) -> bool {
                 if (b >= '0' && b <= '9') || b == '-' {
                     return true
                 }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_const_generic_arg(ctx: EmitCtx, ast: Ast, ty_id: u32) -> bool {
+    if is_const_generic_ast_ty(ast, ty_id) {
+        return true
+    }
+    if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
+        return false
+    }
+    if ast.tys[ty_id.to_u64()].kind is .Path { path, args } {
+        if args.len == 0 && !ctx.const_generic_params.is_empty() {
+            let s = span_str(ast.src, path).trim()
+            if ctx.const_generic_params.contains(s) {
+                return true
             }
         }
     }
@@ -1068,6 +1086,12 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     return
                 }
             }
+            if args.len == 0 && !ctx.fn_bound_substs.is_empty() {
+                if ctx.fn_bound_substs.get_view(raw_path) is .Some(mapped_fb) {
+                    ctx.out.push_str(mapped_fb)
+                    return
+                }
+            }
             if args.len == 0 && raw_path.starts_with("Self::") && !ctx.impl_assoc_types.is_empty() {
                 let tail_v: view str = raw_path[6..raw_path.len()]
                 if ctx.impl_assoc_types.get_view(tail_v.to_owned()) is .Some(target) {
@@ -1193,7 +1217,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                             let aidx = (args.start + ai).to_u64()
                             if aidx < ast.id_pool.len() {
                                 let aid = ast.id_pool[aidx]
-                                if aid != NO_ID && aid.to_u64() < ast.tys.len() && !is_const_generic_ast_ty(ast, aid) {
+                                if aid != NO_ID && aid.to_u64() < ast.tys.len() && !is_const_generic_arg(ctx, ast, aid) {
                                     if emitted_a > 0 { ctx.out.push_str(", ") }
                                     ctx.emit_type(ast, sema, aid)
                                     emitted_a += 1
@@ -1240,7 +1264,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                         let aidx = (args.start + ai).to_u64()
                         if aidx < ast.id_pool.len() {
                             let aid = ast.id_pool[aidx]
-                            if aid != NO_ID && aid.to_u64() < ast.tys.len() && !is_const_generic_ast_ty(ast, aid) {
+                            if aid != NO_ID && aid.to_u64() < ast.tys.len() && !is_const_generic_arg(ctx, ast, aid) {
                                 if emitted_a > 0 { ctx.out.push_str(", ") }
                                 ctx.emit_type(ast, sema, aid)
                                 emitted_a += 1
@@ -1613,10 +1637,11 @@ priv fn is_const_generic_lit_arg(arg: str) -> bool {
     if t.is_empty() {
         return false
     }
-    if t == "true" || t == "false" || t == "_" {
+    if t == "true" || t == "false" || t == "_" || t.starts_with("'") || t.starts_with("b'") || t.starts_with("{") {
         return true
     }
-    for i in 0..t.len() {
+    let start: u64 = if t.starts_with("-") && t.len() > 1 { 1 } else { 0 }
+    for i in start..t.len() {
         let b = t.byte(i)
         if b < '0' || b > '9' {
             return false
@@ -1631,46 +1656,36 @@ priv fn strip_const_generic_args(s: str) -> str {
     }
     let out = std.bytes.Bytes.with_capacity(s.len())
     let n = s.len()
-    let angle: u64 = 0
-    let bracket: u64 = 0
     let i: u64 = 0
     while i < n {
         let b = s.byte(i)
-        if b == '[' {
-            bracket += 1
-            out.push_byte(b)
-            i += 1
-        } else if b == ']' {
-            if bracket > 0 { bracket -= 1 }
-            out.push_byte(b)
-            i += 1
-        } else if b == '<' && bracket == 0 {
-            angle += 1
-            out.push_byte(b)
-            i += 1
-        } else if b == '>' && bracket == 0 {
-            if angle > 0 { angle -= 1 }
-            out.push_byte(b)
-            i += 1
-        } else if angle > 0 && bracket == 0 && b == ',' {
+        if b == '<' {
+            let depth_a: u64 = 1
+            let depth_b: u64 = 0
             let j = i + 1
-            let sub_angle: u64 = 0
-            let sub_bracket: u64 = 0
-            while j < n {
+            while j < n && depth_a > 0 {
                 let c = s.byte(j)
-                if c == '[' { sub_bracket += 1 }
-                else if c == ']' && sub_bracket > 0 { sub_bracket -= 1 }
-                else if c == '<' && sub_bracket == 0 { sub_angle += 1 }
-                else if c == '>' && sub_bracket == 0 {
-                    if sub_angle == 0 { break }
-                    sub_angle -= 1
-                } else if c == ',' && sub_angle == 0 && sub_bracket == 0 {
-                    break
-                }
+                if c == '[' { depth_b += 1 }
+                else if c == ']' && depth_b > 0 { depth_b -= 1 }
+                else if c == '<' && depth_b == 0 { depth_a += 1 }
+                else if c == '>' && depth_b == 0 { depth_a -= 1 }
                 j += 1
             }
-            let seg: view str = s[(i + 1)..j]
-            if is_const_generic_lit_arg(seg.to_owned()) {
+            if depth_a == 0 && j > i + 1 {
+                let inner_v: view str = s[(i + 1)..(j - 1)]
+                let parts = split_top_level_commas(inner_v.to_owned())
+                let kept: Vec<str> = []
+                for pi in 0..parts.len() {
+                    let pt = parts[pi].trim()
+                    if !is_const_generic_lit_arg(pt) {
+                        kept.push(strip_const_generic_args(pt))
+                    }
+                }
+                if !kept.is_empty() {
+                    out.push_byte('<')
+                    out.push_str(std.text.join(kept, ", "))
+                    out.push_byte('>')
+                }
                 i = j
                 continue
             }
@@ -2248,7 +2263,19 @@ priv fn emit_enum_discriminant_helpers(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
     ctx.indent += 1
     ctx.push_line("match d {")
     ctx.indent += 1
+    let seen_dvals: Vec<i64> = []
     for i in 0..names.len() {
+        let dup = false
+        for si in 0..seen_dvals.len() {
+            if seen_dvals[si] == vals[i] {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            continue
+        }
+        seen_dvals.push(vals[i])
         ctx.write_indent()
         ctx.out.push_i64(vals[i])
         ctx.out.push_str(" => .Some(")
@@ -2418,6 +2445,64 @@ pub fn is_interior_mut_ty(raw: str) -> bool {
     }
 }
 
+priv fn own_slice_types_in_const(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return s.clone()
+    }
+    if s.starts_with("[") && s.ends_with("]") {
+        let inner_v: view str = s[1..(s.len() - 1)]
+        let inner = inner_v.trim()
+        // Leave fixed-size array syntax `[T; N]` intact if present at top level.
+        let pd: i64 = 0
+        let bd: i64 = 0
+        let ad: i64 = 0
+        let has_semi = false
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if b == '(' { pd += 1 }
+            else if b == ')' && pd > 0 { pd -= 1 }
+            else if b == '[' { bd += 1 }
+            else if b == ']' && bd > 0 { bd -= 1 }
+            else if b == '<' { ad += 1 }
+            else if b == '>' && ad > 0 { ad -= 1 }
+            else if b == ';' && pd == 0 && bd == 0 && ad == 0 {
+                has_semi = true
+                break
+            }
+        }
+        if !has_semi {
+            return "Vec<${own_slice_types_in_const(inner)}>"
+        }
+    }
+    if s.starts_with("(") && s.ends_with(")") {
+        let inner_v: view str = s[1..(s.len() - 1)]
+        let parts = split_top_level_commas(inner_v.to_owned())
+        if parts.is_empty() {
+            return s.clone()
+        }
+        let owned_parts: Vec<str> = []
+        for pi in 0..parts.len() {
+            owned_parts.push(own_slice_types_in_const(parts[pi]))
+        }
+        return "(${std.text.join(owned_parts, ", ")})"
+    }
+    if s.contains("<") && s.ends_with(">") {
+        let lt = s.find("<") catch { NotFound => s.len() }
+        if lt < s.len() {
+            let head_v: view str = s[0..lt]
+            let inner_v: view str = s[(lt + 1)..(s.len() - 1)]
+            let parts = split_top_level_commas(inner_v.to_owned())
+            let owned_parts: Vec<str> = []
+            for pi in 0..parts.len() {
+                owned_parts.push(own_slice_types_in_const(parts[pi]))
+            }
+            return "${head_v}<${std.text.join(owned_parts, ", ")}>"
+        }
+    }
+    s.clone()
+}
+
 pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) {
     if c_id.to_u64() >= ast.consts.len() {
         return
@@ -2500,14 +2585,7 @@ pub fn emit_const_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, c_id: u32) 
         let rt = std.mem.replace(mut ctx.out, saved_t).to_str() catch { std.Malformed => "" }
         let rtrim = rt.trim()
         ctx.out.push_str(": ")
-        if rtrim.starts_with("[") && rtrim.ends_with("]") && !rtrim.contains(";") {
-            let inner_v: view str = rtrim[1..(rtrim.len() - 1)]
-            ctx.out.push_str("Vec<")
-            ctx.out.push_str(inner_v)
-            ctx.out.push_byte('>')
-        } else {
-            ctx.out.push_str(rt)
-        }
+        ctx.out.push_str(own_slice_types_in_const(rtrim))
     }
     ctx.out.push_str(" = ")
     if cd.value != NO_ID {
@@ -3187,6 +3265,59 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
     }
 }
 
+priv fn is_forwarding_to_ref_impl(ast: Ast, imp: ImplDecl) -> bool {
+    if imp.target_ty == NO_ID || imp.target_ty.to_u64() >= ast.tys.len() {
+        return false
+    }
+    if ast.tys[imp.target_ty.to_u64()].kind is .Ref { .. } {
+        return false
+    }
+    let fn_count: u64 = 0
+    for i in 0..imp.items.len {
+        let idx = (imp.items.start + i).to_u64()
+        if idx >= ast.id_pool.len() { continue }
+        let item_id = ast.id_pool[idx]
+        if item_id.to_u64() >= ast.items.len() { continue }
+        if ast.items[item_id.to_u64()].kind is .Fn(fid) && fid.to_u64() < ast.fns.len() {
+            let fd = ast.fns[fid.to_u64()]
+            if fd.body == NO_ID || fd.body.to_u64() >= ast.exprs.len() {
+                return false
+            }
+            let btxt = span_str(ast.src, ast.exprs[fd.body.to_u64()].span)
+            let mname = span_str(ast.src, fd.name)
+            let fwd_ref = btxt.contains("(&self).${mname}(") || btxt.contains("(&mut self).${mname}(")
+            if !fwd_ref {
+                return false
+            }
+            fn_count += 1
+        }
+    }
+    fn_count > 0
+}
+
+priv fn has_sibling_ref_impl(ast: Ast, sema: SemaResult, imp: ImplDecl, trait_base: str, target_base: str) -> bool {
+    if trait_base.is_empty() || target_base.is_empty() {
+        return false
+    }
+    for ii in 0..ast.impls.len() {
+        let other = ast.impls[ii]
+        if other.target_ty == NO_ID || other.target_ty.to_u64() >= ast.tys.len() {
+            continue
+        }
+        if ast.tys[other.target_ty.to_u64()].kind is .Ref { is_mut: _, inner } {
+            let ot_raw = if other.trait_path.start < other.trait_path.end {
+                strip_self_prefix(strip_generic_args(span_str(ast.src, other.trait_path)))
+            } else {
+                ""
+            }
+            if ot_raw == trait_base && strip_generic_args(map_rust_type(ast, sema, inner)) == target_base {
+                return true
+            }
+        }
+    }
+    false
+}
+
 pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32, mut reports: Vec<FnReport>, mut uses_stdio: bool, mut uses_env: bool) {
     if impl_id.to_u64() >= ast.impls.len() {
         return
@@ -3431,6 +3562,14 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     }
     let saved_impl_where = std.mem.replace(mut ctx.impl_where_bounds, extract_impl_where_bounds(ast, imp.span))
     if matched_trait_idx < ast.traits.len() || matched_macro_generic_trait {
+        if is_forwarding_to_ref_impl(ast, imp) && has_sibling_ref_impl(ast, sema, imp, trait_base, target_base) {
+            ctx.impl_assoc_types = saved_assoc
+            ctx.impl_extra_generics = saved_extra_g
+            ctx.impl_where_bounds = saved_impl_where
+            ctx.current_self_ty = saved_self
+            ctx.is_foreign_impl = saved_foreign
+            return
+        }
         let impl_dup_key = "__impl__${trait_impl_hdr}_for_${target_ty}"
         if ctx.emitted_fns.contains(impl_dup_key) {
             ctx.impl_assoc_types = saved_assoc
@@ -3781,6 +3920,15 @@ priv fn extract_str_conv_bound(bounds: str) -> str {
         }
         if t == "AsRef<[u8]>" || t == "Borrow<[u8]>" {
             return "[u8]"
+        }
+        if t.starts_with("Into<") && t.ends_with(">") {
+            let inner_v: view str = t[5..(t.len() - 1)]
+            let inner = inner_v.trim()
+            if map_rust_prim(inner) is .Some(prim) {
+                if is_numeric_blood_type(prim) || prim == "bool" {
+                    return prim
+                }
+            }
         }
     }
     ""
@@ -5052,6 +5200,55 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    // Resolve transitive substitutions in fn_bound_substs (e.g. I -> Vec<P>, P -> [u8] => I -> Vec<[u8]>).
+    if ctx.fn_bound_substs.len() > 1 {
+        let fb_keys: Vec<str> = []
+        for (fk, _) in ctx.fn_bound_substs.entries() {
+            fb_keys.push(fk.clone())
+        }
+        for _ in 0..4 {
+            let changed_fb = false
+            for ki in 0..fb_keys.len() {
+                let k = fb_keys[ki].clone()
+                if ctx.fn_bound_substs.get_view(k) is .Some(cur_v) {
+                    let next_v = cur_v.to_owned()
+                    for kj in 0..fb_keys.len() {
+                        let k2 = fb_keys[kj]
+                        if k2 == k { continue }
+                        if ctx.fn_bound_substs.get_view(k2) is .Some(v2) {
+                            let rep_v = replace_ident_word(next_v, k2, v2.to_owned())
+                            if rep_v != next_v {
+                                next_v = rep_v
+                                changed_fb = true
+                            }
+                        }
+                    }
+                    if next_v != cur_v {
+                        ctx.fn_bound_substs.insert(k.clone(), next_v)
+                    }
+                }
+            }
+            if !changed_fb { break }
+        }
+    }
+    // Seed const generic params before emitting return/parameter types so e.g. `Slim<BYTES>` strips `<BYTES>`.
+    let cg_pre_ranges: Vec<IdRange> = [owner_generics, fn_d.generics]
+    for cgri in 0..cg_pre_ranges.len() {
+        let cgr = cg_pre_ranges[cgri]
+        for gi in 0..cgr.len {
+            let gidx = (cgr.start + gi).to_u64()
+            if gidx >= ast.id_pool.len() { continue }
+            let gid = ast.id_pool[gidx]
+            if gid.to_u64() >= ast.generic_params.len() { continue }
+            let gp = ast.generic_params[gid.to_u64()]
+            if gp.is_const {
+                let cgn = span_str(ast.src, gp.name)
+                if !cgn.is_empty() {
+                    let _ = ctx.const_generic_params.insert(cgn.clone())
                 }
             }
         }

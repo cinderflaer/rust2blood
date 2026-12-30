@@ -49,6 +49,27 @@ priv fn push_unique_u32(mut xs: Vec<u32>, needle: u32) -> bool {
     true
 }
 
+priv fn is_const_generic_ast_ty_sema(ast: Ast, ty_id: u32) -> bool {
+    if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
+        return false
+    }
+    if ast.tys[ty_id.to_u64()].kind is .Path { path, args } {
+        if args.len == 0 {
+            let s = span_str(ast.src, path).trim()
+            if s == "true" || s == "false" || s.starts_with("{") || s.starts_with("'") || s.starts_with("b'") {
+                return true
+            }
+            if !s.is_empty() {
+                let b = s.byte(0)
+                if (b >= '0' && b <= '9') || b == '-' {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Maps a Rust AST type node to its Blood v0.0.26 type name.
 pub fn map_rust_type(ast: Ast, sema: SemaResult, ty_id: u32) -> str {
     map_rust_type_depth(ast, sema, ty_id, 0)
@@ -229,6 +250,9 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                 "Range" => {
                     return "std.Range"
                 }
+                "RangeInclusive" => {
+                    return "std.InclusiveRange"
+                }
                 "PhantomData" => {
                     return "()"
                 }
@@ -251,15 +275,24 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                     if args.len == 0 {
                         return escaped
                     }
+                    let emitted_args: u32 = 0
                     let buf = std.bytes.Bytes.with_capacity(escaped.len() + 32)
                     buf.push_str(escaped)
                     buf.push_byte('<')
                     for i in 0..args.len {
-                        if i > 0 {
+                        let aid = pool_id(ast, args, i)
+                        if is_const_generic_ast_ty_sema(ast, aid) {
+                            continue
+                        }
+                        if emitted_args > 0 {
                             buf.push_str(", ")
                         }
-                        let arg_t = map_rust_type_depth(ast, sema, pool_id(ast, args, i), depth + 1)
+                        let arg_t = map_rust_type_depth(ast, sema, aid, depth + 1)
                         buf.push_str(arg_t)
+                        emitted_args += 1
+                    }
+                    if emitted_args == 0 {
+                        return escaped
                     }
                     buf.push_byte('>')
                     return buf.to_str() catch { Malformed => escaped }
@@ -640,24 +673,94 @@ priv fn scan_type_flags(ast: Ast, ty_id: u32, mut sema: SemaResult) {
     }
 }
 
-/// Evaluates simple integer discriminant expressions (e.g., `0`, `-1`, `1 + 2`, `1 << 3`).
-priv fn eval_const_i64(ast: Ast, expr_id: u32) -> Option<i64> {
-    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+/// Parses a Rust char/byte literal (e.g. `'a'`, `b'\''`, `b'\x27'`) to `i64`.
+priv fn parse_rust_byte_or_char_i64(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let start: u64 = if s.starts_with("b'") {
+        2
+    } else if s.starts_with("'") {
+        1
+    } else {
+        return .None
+    }
+    let n = s.len()
+    if n < start + 2 || s.byte(n - 1) != '\'' {
+        return .None
+    }
+    let body_v: view str = s[start..(n - 1)]
+    let body = body_v.to_owned()
+    if body.is_empty() {
+        return .None
+    }
+    if body.byte(0) != '\\' {
+        return .Some(body.byte(0).to_i64())
+    }
+    if body.len() < 2 {
+        return .None
+    }
+    match body.byte(1) {
+        '\'' => .Some(39)
+        '"' => .Some(34)
+        '\\' => .Some(92)
+        'n' => .Some(10)
+        'r' => .Some(13)
+        't' => .Some(9)
+        '0' => .Some(0)
+        'x' => {
+            if body.len() >= 4 {
+                let acc: i64 = 0
+                for hi in 2..4 {
+                    let c = body.byte(hi)
+                    let d: i64 = if c >= '0' && c <= '9' {
+                        (c - '0').to_i64()
+                    } else if c >= 'a' && c <= 'f' {
+                        (c - 'a').to_i64() + 10
+                    } else if c >= 'A' && c <= 'F' {
+                        (c - 'A').to_i64() + 10
+                    } else {
+                        return .None
+                    }
+                    acc = acc * 16 + d
+                }
+                return .Some(acc)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Evaluates simple integer discriminant expressions (e.g., `0`, `-1`, `b'\''`, `CONST`, `1 + 2`, `1 << 3`).
+priv fn eval_const_i64(ast: Ast, expr_id: u32, const_vals: Map<str, i64>, depth: u32) -> Option<i64> {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 16 {
         return .None
     }
     let e = ast.exprs[expr_id.to_u64()]
     match e.kind {
         .IntLit { span } => parse_rust_int_i64(span_str(ast.src, span))
+        .ByteLit { span } => parse_rust_byte_or_char_i64(span_str(ast.src, span))
+        .CharLit { span } => parse_rust_byte_or_char_i64(span_str(ast.src, span))
+        .Path { path, turbofish: _ } => {
+            let pname = last_path_segment(span_str(ast.src, path))
+            if const_vals.lookup(pname) is .Some(cv) {
+                return .Some(cv)
+            }
+            if const_vals.lookup(escape_blood_ident(pname)) is .Some(cv2) {
+                return .Some(cv2)
+            }
+            .None
+        }
+        .Cast { expr, ty: _ } => eval_const_i64(ast, expr, const_vals, depth + 1)
         .Unary { op, operand } => {
             match op {
                 .Neg => {
-                    if eval_const_i64(ast, operand) is .Some(v) {
+                    if eval_const_i64(ast, operand, const_vals, depth + 1) is .Some(v) {
                         return .Some(-v)
                     }
                     .None
                 }
                 .Not => {
-                    if eval_const_i64(ast, operand) is .Some(v) {
+                    if eval_const_i64(ast, operand, const_vals, depth + 1) is .Some(v) {
                         return .Some(v ^ -1)
                     }
                     .None
@@ -666,7 +769,7 @@ priv fn eval_const_i64(ast: Ast, expr_id: u32) -> Option<i64> {
             }
         }
         .Binary { op, lhs, rhs } => {
-            if eval_const_i64(ast, lhs) is .Some(a) && eval_const_i64(ast, rhs) is .Some(b) {
+            if eval_const_i64(ast, lhs, const_vals, depth + 1) is .Some(a) && eval_const_i64(ast, rhs, const_vals, depth + 1) is .Some(b) {
                 match op {
                     .Add => return .Some(a + b)
                     .Sub => return .Some(a - b)
@@ -697,7 +800,7 @@ priv fn eval_const_i64(ast: Ast, expr_id: u32) -> Option<i64> {
             }
             .None
         }
-        .Paren { inner } => eval_const_i64(ast, inner)
+        .Paren { inner } => eval_const_i64(ast, inner, const_vals, depth + 1)
         _ => .None
     }
 }
@@ -733,6 +836,9 @@ priv fn parse_rust_int_i64(raw: str) -> Option<i64> {
                 } else {
                     return .None
                 }
+                if acc > (0x7FFFFFFFFFFFFFFFi64 - d) / 16 {
+                    return .None
+                }
                 acc = acc * 16 + d
                 i += 1
             }
@@ -751,8 +857,14 @@ priv fn parse_rust_int_i64(raw: str) -> Option<i64> {
                     break
                 }
                 if c == '0' {
+                    if acc > 0x7FFFFFFFFFFFFFFFi64 / 2 {
+                        return .None
+                    }
                     acc = acc * 2
                 } else if c == '1' {
+                    if acc > (0x7FFFFFFFFFFFFFFFi64 - 1) / 2 {
+                        return .None
+                    }
                     acc = acc * 2 + 1
                 } else {
                     return .None
@@ -774,7 +886,11 @@ priv fn parse_rust_int_i64(raw: str) -> Option<i64> {
                     break
                 }
                 if c >= '0' && c <= '7' {
-                    acc = acc * 8 + (c - '0').to_i64()
+                    let od = (c - '0').to_i64()
+                    if acc > (0x7FFFFFFFFFFFFFFFi64 - od) / 8 {
+                        return .None
+                    }
+                    acc = acc * 8 + od
                 } else {
                     return .None
                 }
@@ -1382,6 +1498,35 @@ pub fn analyze_ast(ast: Ast) -> SemaResult {
     let all_items: Vec<u32> = []
     collect_all_item_ids(ast, ast.root_items, mut all_items)
 
+    // Pass 0: evaluate scalar integer consts so enum discriminants can reference them.
+    let const_vals: Map<str, i64> = Map.new<str, i64>()
+    let const_changed = true
+    let const_iters: u64 = 0
+    while const_changed && const_iters < 4 {
+        const_changed = false
+        const_iters += 1
+        for idx in 0..all_items.len() {
+            let item_id = all_items[idx]
+            if ast.items[item_id.to_u64()].kind is .Const(cid) {
+                if cid.to_u64() < ast.consts.len() {
+                    let c = ast.consts[cid.to_u64()]
+                    let raw_cn = span_str(ast.src, c.name)
+                    if !raw_cn.is_empty() && raw_cn != "_" && !const_vals.contains_str(raw_cn) && c.value != NO_ID {
+                        let cty_raw = if c.ty != NO_ID { span_str(ast.src, ast.tys[c.ty.to_u64()].span) } else { "" }
+                        if cty_raw == "u128" || cty_raw == "i128" {
+                            continue
+                        }
+                        if eval_const_i64(ast, c.value, const_vals, 0) is .Some(cv) {
+                            const_vals.insert(raw_cn.clone(), cv)
+                            const_vals.insert(escape_blood_ident(raw_cn), cv)
+                            const_changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Pass 1: register type aliases, structs, and enums (names & shapes).
     for idx in 0..all_items.len() {
         let item_id = all_items[idx]
@@ -1432,7 +1577,7 @@ pub fn analyze_ast(ast: Ast) -> SemaResult {
                             _ => fieldless = false
                         }
                         if v.discr != NO_ID {
-                            if eval_const_i64(ast, v.discr) is .Some(dv) {
+                            if eval_const_i64(ast, v.discr, const_vals, 0) is .Some(dv) {
                                 discrs.insert(vname, dv)
                                 next_discr = dv + 1
                             }
@@ -2115,12 +2260,12 @@ priv fn infer_expr_depth(
             }
             infer_std_method_ret(recv_t, mname)
         }
-        .MacroCall { name, body_start: _, body_end: _, args: _ } => {
+        .MacroCall { name, body_start, body_end, args } => {
             let mname = strip_raw_ident(last_path_segment(span_str(ast.src, name)))
             match mname {
                 "format" => "str"
                 "matches" => "bool"
-                "vec" => "Vec<_>"
+                "vec" => infer_vec_macro_type(ast, sema, locals, self_ty, body_start, body_end, args, depth)
                 "println" => "()"
                 "eprintln" => "()"
                 "print" => "()"
@@ -2159,13 +2304,81 @@ priv fn infer_expr_depth(
             }
             ""
         }
-        .Range { lo: _, hi: _, inclusive: _ } => "Range"
+        .Range { lo: _, hi: _, inclusive } => {
+            if inclusive { "std.InclusiveRange" } else { "std.Range" }
+        }
         .Return { val: _ } => "()"
         .Yeet { val: _ } => "()"
         .Break { label: _, val: _ } => "()"
         .Continue { label: _ } => "()"
         _ => ""
     }
+}
+
+priv fn infer_vec_macro_type(ast: Ast, sema: SemaResult, locals: Map<str, str>, self_ty: str, body_start: u32, body_end: u32, args: IdRange, depth: u32) -> str {
+    if args.len >= 1 {
+        let a0 = infer_expr_depth(ast, sema, locals, self_ty, pool_id(ast, args, 0), depth + 1)
+        if !a0.is_empty() && a0 != "_" && !a0.contains("<_>") && !a0.contains("_,") && !a0.contains(", _") {
+            return format_generic_1("Vec", a0)
+        }
+    }
+    let bs = body_start.to_u64()
+    let be = body_end.to_u64()
+    if bs < be && be <= ast.src.len() {
+        let raw_v: view str = ast.src[bs..be]
+        let raw = raw_v.trim()
+        if !raw.is_empty() {
+            let cut = raw.len()
+            let pd: i64 = 0
+            let bd: i64 = 0
+            let ad: i64 = 0
+            for i in 0..raw.len() {
+                let b = raw.byte(i)
+                if b == '(' { pd += 1 }
+                else if b == ')' && pd > 0 { pd -= 1 }
+                else if b == '[' { bd += 1 }
+                else if b == ']' && bd > 0 { bd -= 1 }
+                else if b == '<' { ad += 1 }
+                else if b == '>' && ad > 0 { ad -= 1 }
+                else if (b == ',' || b == ';') && pd == 0 && bd == 0 && ad == 0 {
+                    cut = i
+                    break
+                }
+            }
+            let elem_v: view str = raw[0..cut]
+            let elem = elem_v.trim()
+            if !elem.is_empty() {
+                let ety = if elem == "true" || elem == "false" {
+                    "bool"
+                } else if elem.starts_with("\"") || elem.starts_with("r\"") || elem.starts_with("r#\"") {
+                    "str"
+                } else if elem.starts_with("b\"") || elem.starts_with("br\"") {
+                    "Vec<u8>"
+                } else if elem.starts_with("b'") {
+                    "u8"
+                } else if elem.starts_with("'") {
+                    "u32"
+                } else if (elem.byte(0) >= '0' && elem.byte(0) <= '9') || (elem.byte(0) == '-' && elem.len() > 1 && elem.byte(1) >= '0' && elem.byte(1) <= '9') {
+                    let sfx = rust_int_suffix(elem)
+                    if !sfx.is_empty() {
+                        sfx
+                    } else if elem.contains(".") {
+                        rust_float_suffix(elem)
+                    } else {
+                        ""
+                    }
+                } else if locals.get_view(elem) is .Some(lty) {
+                    if !lty.is_empty() && lty != "_" && !lty.contains("<_>") && !lty.contains("_,") && !lty.contains(", _") { lty.to_owned() } else { "" }
+                } else {
+                    ""
+                }
+                if !ety.is_empty() {
+                    return format_generic_1("Vec", ety)
+                }
+            }
+        }
+    }
+    ""
 }
 
 priv fn strip_path_prefix(full: str) -> str {
