@@ -7617,3 +7617,159 @@ test "emit regression #55 unknown stmt macro inside trait impl does not poison m
         check_emitted_pkg("issue55_unknown_stmt_macro", src)?
     }
 }
+
+test "emit regression prof-1 #49 non-copy multi-push writeback and shadowing" {
+    let src = """
+    use std::collections::BTreeMap;
+
+    pub fn push_two(m: &mut BTreeMap<String, Vec<i32>>, key: &str, a: i32, b: i32) {
+        let entry = m.entry(key.to_owned()).or_default();
+        entry.push(a);
+        entry.push(b);
+    }
+
+    pub fn shadow_entry(m: &mut BTreeMap<String, i32>, key: &str) -> i32 {
+        let entry = m.entry(key.to_owned()).or_insert(1);
+        *entry = 2;
+        let entry = 99;
+        let mut x = entry;
+        x = x + 1;
+        x
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("entry.clone()")
+    provide { std.sys.Host } {
+        check_emitted_pkg("prof1_map_entry_multi_push_shadow", src)?
+    }
+}
+
+test "emit regression prof-2 #59 labeled exit inside zip iter_mut uses defer" {
+    let src = """
+    pub fn zip_labeled_continue(a: &[i32], b: &mut [i32]) {
+        'outer: for (x, y) in a.iter().zip(b.iter_mut()) {
+            let mut k = 0;
+            while k < 2 {
+                k += 1;
+                if *x == 0 {
+                    *y = 7;
+                    continue 'outer;
+                }
+            }
+            *y = *x;
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("defer {")
+}
+
+test "emit regression prof-3 #64 shadowed closure in iterator map" {
+    let src = """
+    pub fn f(x: i32) -> i32 {
+        x + 1
+    }
+
+    pub fn apply(xs: &[i32]) -> Vec<i32> {
+        let f = |x: i32| f(x);
+        xs.iter().map(|x| f(*x)).collect()
+    }
+
+    pub fn apply_direct(xs: &[i32]) -> Vec<i32> {
+        let f = |x: i32| f(x);
+        xs.iter().copied().map(f).collect()
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("f(")
+    provide { std.sys.Host } {
+        check_emitted_pkg("prof3_iter_closure_shadow", src)?
+    }
+}
+
+test "emit regression prof-4 #58 inner value loop and non-int labeled break" {
+    let src = """
+    pub fn nested_val_loop(c: bool) -> i32 {
+        'o: loop {
+            let y: i32 = loop {
+                if c { break 'o 1; }
+                break 2;
+            };
+            break y + 10;
+        }
+    }
+
+    pub fn break_bool(c: bool) -> bool {
+        'o: loop {
+            loop {
+                if c { break 'o true; }
+                break;
+            }
+            break false;
+        }
+    }
+
+    pub fn break_str(c: bool) -> &'static str {
+        'o: loop {
+            loop {
+                if c { break 'o "hi"; }
+                break;
+            }
+            break "bye";
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("let _lr_")
+    assert out.code.contains(": bool = false")
+    assert out.code.contains(": str = \"\"")
+    provide { std.sys.Host } {
+        check_emitted_pkg("prof4_labeled_val_and_non_int", src)?
+    }
+}
+
+test "emit regression prof-5 #57 wrapped interior-mut statics and match const rename" {
+    let src_wrap = """
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex, OnceLock};
+
+    pub fn wrapped() {
+        static A: Option<AtomicUsize> = None;
+        static B: [AtomicUsize; 4] = [AtomicUsize::new(0); 4];
+        static C: (u64, Mutex<i32>) = (0, Mutex::new(0));
+        static D: Result<OnceLock<u32>, ()> = Err(());
+        let _ = (A, B, C, D);
+    }
+    """
+    let out_wrap = transpile_source(src_wrap.clone(), TranspileOptions {})
+    assert out_wrap.parse_errors.is_empty()
+    assert out_wrap.blocked_count == 1
+    assert out_wrap.code.contains("unsupported local static")
+    assert !out_wrap.code.contains("const wrapped_A")
+    assert !out_wrap.code.contains("const wrapped_B")
+    assert !out_wrap.code.contains("const wrapped_C")
+    assert !out_wrap.code.contains("const wrapped_D")
+    assert out_wrap.diagnostics.len() >= 4
+
+    let src_match = """
+    pub fn check_tag(x: u64) -> i32 {
+        static TARGET: u64 = 42;
+        match x {
+            TARGET => 1,
+            _ => 0,
+        }
+    }
+    """
+    let out_match = transpile_source(src_match.clone(), TranspileOptions {})
+    assert out_match.parse_errors.is_empty()
+    assert out_match.blocked_count == 0
+    assert out_match.code.contains("const check_tag_TARGET: u64 = 42")
+    assert out_match.code.contains("== check_tag_TARGET")
+    provide { std.sys.Host } {
+        check_emitted_pkg("prof5_local_static_match_rename", src_match)?
+    }
+}

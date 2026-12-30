@@ -2354,22 +2354,60 @@ pub fn strip_generic_args(s: str) -> str {
 }
 
 pub fn is_interior_mut_ty(raw: str) -> bool {
-    let base = strip_generic_args(raw.trim())
-    while base.starts_with("&") {
-        let after: view str = base[1..base.len()]
-        base = after.trim()
-        if base.starts_with("'") {
-            let sp = base.find(" ") catch { NotFound => base.len() }
-            if sp < base.len() {
-                let a2: view str = base[sp..base.len()]
-                base = a2.trim()
+    let cur = raw.trim()
+    while cur.starts_with("&") {
+        let after: view str = cur[1..cur.len()]
+        cur = after.trim()
+        if cur.starts_with("'") {
+            let sp = cur.find(" ") catch { NotFound => cur.len() }
+            if sp < cur.len() {
+                let a2: view str = cur[sp..cur.len()]
+                cur = a2.trim()
             }
         }
-        if base.starts_with("mut ") {
-            let a2: view str = base[4..base.len()]
-            base = a2.trim()
+        if cur.starts_with("mut ") {
+            let a2: view str = cur[4..cur.len()]
+            cur = a2.trim()
         }
     }
+    if cur.starts_with("[") && cur.ends_with("]") && cur.len() >= 2 {
+        let inner: view str = cur[1..(cur.len() - 1)]
+        let semi = inner.find(";") catch { NotFound => inner.len() }
+        let elem: view str = inner[0..semi]
+        return is_interior_mut_ty(elem.trim())
+    }
+    if cur.starts_with("(") && cur.ends_with(")") && cur.len() >= 2 {
+        let inner: view str = cur[1..(cur.len() - 1)]
+        let parts = split_top_level_commas(inner.to_owned())
+        for pi in 0..parts.len() {
+            if is_interior_mut_ty(parts[pi]) {
+                return true
+            }
+        }
+        return false
+    }
+    let lt = cur.find("<") catch { NotFound => cur.len() }
+    if lt < cur.len() {
+        let gt = cur.len()
+        let gi = cur.len()
+        while gi > lt {
+            gi -= 1
+            if cur.byte(gi) == '>' {
+                gt = gi
+                break
+            }
+        }
+        if gt > lt + 1 {
+            let args_v: view str = cur[(lt + 1)..gt]
+            let parts = split_top_level_commas(args_v.to_owned())
+            for pi in 0..parts.len() {
+                if is_interior_mut_ty(parts[pi]) {
+                    return true
+                }
+            }
+        }
+    }
+    let base = strip_generic_args(cur)
     let seg = last_path_segment(base.replace(".", "::"))
     match seg {
         "AtomicBool" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicIsize"

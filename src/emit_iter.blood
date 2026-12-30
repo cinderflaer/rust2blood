@@ -3171,7 +3171,7 @@ priv fn expr_has_loop_exit(ast: Ast, expr_id: u32, in_inner_loop: bool, depth: u
     }
     match ast.exprs[expr_id.to_u64()].kind {
         .Return { .. } | .TryOp { .. } => true
-        .Continue { .. } | .Break { .. } => !in_inner_loop
+        .Continue { label } | .Break { label, .. } => !in_inner_loop || label.start < label.end
         .Closure { .. } => false
         .Block { stmts, tail, is_unsafe: _ } => {
             for i in 0..stmts.len {
@@ -10097,8 +10097,10 @@ priv fn emit_unary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_expr
                     ctx.out.push_str("{\n")
                     ctx.indent += 1
                     emit_closure_param_pat(mut ctx, ast, sema, cid, 0, arg_var)
+                    let _ = ctx.local_closures.remove(praw)
                     ctx.write_indent()
                     emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.local_closures.insert(praw.clone(), cid)
                     ctx.out.push_byte('\n')
                     ctx.indent -= 1
                     ctx.write_indent()
@@ -10223,8 +10225,10 @@ priv fn emit_binary_fn_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_exp
                     ctx.indent += 1
                     emit_closure_param_pat(mut ctx, ast, sema, cid, 0, lhs_var)
                     emit_closure_param_pat(mut ctx, ast, sema, cid, 1, rhs_var)
+                    let _ = ctx.local_closures.remove(praw)
                     ctx.write_indent()
                     emit_closure_body_expr(mut ctx, ast, sema, body_id, false)
+                    ctx.local_closures.insert(praw.clone(), cid)
                     ctx.out.push_byte('\n')
                     ctx.indent -= 1
                     ctx.write_indent()

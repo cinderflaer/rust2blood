@@ -1205,6 +1205,11 @@ priv fn record_pat_local(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u
     if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
         return
     }
+    let shadow_binds: Vec<str> = []
+    collect_pat_bindings(ast, pat_id, mut shadow_binds)
+    for sbi in 0..shadow_binds.len() {
+        let _ = ctx.ext_fn_ret_types.remove("@map_entry:${shadow_binds[sbi]}")
+    }
     let p = ast.pats[pat_id.to_u64()]
     match p.kind {
         .Ident { is_mut, is_ref: _, name, subpat: _ } => {
@@ -2282,7 +2287,13 @@ pub fn emit_expr(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
                                 ctx.out.push_str("; ")
                             }
                         }
-                        ctx.out.push_str("break }")
+                        if ctx.ext_fn_ret_types.get_view("@lbl_inner_brk_val:${cur_d}") is .Some(ibv) && !ibv.is_empty() {
+                            ctx.out.push_str("break ")
+                            ctx.out.push_str(ibv)
+                            ctx.out.push_str(" }")
+                        } else {
+                            ctx.out.push_str("break }")
+                        }
                         return
                     }
                 }
@@ -3334,6 +3345,7 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
                     let map_s = map_s_v.to_owned()
                     let ek_s = ek_s_v.to_owned()
                     let _ = ctx.ext_fn_ret_types.remove(me_key)
+                    let me_vty = match ctx.locals.get_view(me_raw) { .Some(v) => v.to_owned(), .None => "" }
                     ctx.out.push_str("{ ")
                     emit_binary(mut ctx, ast, sema, op, lhs, rhs)
                     ctx.out.push_str("; ")
@@ -3342,6 +3354,9 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
                     ctx.out.push_str(ek_s)
                     ctx.out.push_str(".clone(), ")
                     ctx.out.push_str(escape_blood_ident(me_raw))
+                    if !me_vty.is_empty() && !is_copy_type(sema, me_vty) {
+                        ctx.out.push_str(".clone()")
+                    }
                     ctx.out.push_str(") }")
                     ctx.ext_fn_ret_types.insert(me_key, me_info)
                     return
@@ -9036,6 +9051,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
     let me_wb_map = ""
     let me_wb_ek = ""
     let me_wb_var = ""
+    let me_wb_vty = ""
     if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
         let is_mut_m = mraw == "push" || mraw == "push_str" || mraw == "pop" || mraw == "insert" || mraw == "remove" || mraw == "clear" || mraw == "extend" || mraw == "reverse" || mraw == "sort" || mraw == "truncate" || mraw == "retain" || mraw == "swap" || mraw == "append" || mraw == "push_back" || mraw == "push_front" || mraw == "pop_back" || mraw == "pop_front" || mraw == "drain" || mraw == "split_off" || mraw == "resize"
         if is_mut_m {
@@ -9057,6 +9073,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                         me_wb_map = mv.to_owned()
                         me_wb_ek = ev.to_owned()
                         me_wb_var = escape_blood_ident(mr_raw)
+                        me_wb_vty = match ctx.locals.get_view(mr_raw) { .Some(v) => v.to_owned(), .None => "" }
                     }
                 }
             }
@@ -9220,6 +9237,9 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         ctx.out.push_str(me_wb_ek)
         ctx.out.push_str(".clone(), ")
         ctx.out.push_str(me_wb_var)
+        if !me_wb_vty.is_empty() && !is_copy_type(sema, me_wb_vty) {
+            ctx.out.push_str(".clone()")
+        }
         ctx.out.push_str(") }")
     }
 }
@@ -11122,6 +11142,11 @@ priv fn resolve_const_pat(ctx: EmitCtx, sema: SemaResult, raw: str) -> str {
         return ""
     }
     let esc = escape_blood_ident(raw)
+    if ctx.local_fn_renames.get_view(raw) is .Some(renamed) {
+        if ctx.local_consts.contains(raw) || ctx.local_consts.contains(esc) || ctx.emitted_consts.contains(renamed) {
+            return renamed.to_owned()
+        }
+    }
     if ctx.local_consts.contains(raw) || ctx.local_consts.contains(esc) || ctx.emitted_consts.contains(esc) || sema.consts.contains_str(esc) || sema.consts.contains_str(raw) {
         return esc
     }
@@ -11453,6 +11478,79 @@ priv fn parse_lbl_u64(s: str) -> u64 {
     n
 }
 
+priv fn find_direct_break_val(ast: Ast, expr_id: u32, inner_lbl: str, depth: u32) -> u32 {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 32 {
+        return NO_ID
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Break { label, val } => {
+            if val != NO_ID {
+                let bl = span_str(ast.src, label)
+                if bl.is_empty() || (!inner_lbl.is_empty() && bl == inner_lbl) {
+                    return val
+                }
+            }
+            NO_ID
+        }
+        .Loop { .. } | .While { .. } | .WhileLet { .. } | .For { .. } | .Closure { .. } => NO_ID
+        .Block { stmts, tail, .. } => {
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let sid = ast.id_pool[idx]
+                    if sid.to_u64() < ast.stmts.len() {
+                        match ast.stmts[sid.to_u64()].kind {
+                            .Expr { expr, .. } => {
+                                let r = find_direct_break_val(ast, expr, inner_lbl, depth + 1)
+                                if r != NO_ID { return r }
+                            }
+                            .Let { init, else_br, .. } => {
+                                let r1 = find_direct_break_val(ast, init, inner_lbl, depth + 1)
+                                if r1 != NO_ID { return r1 }
+                                let r2 = find_direct_break_val(ast, else_br, inner_lbl, depth + 1)
+                                if r2 != NO_ID { return r2 }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            find_direct_break_val(ast, tail, inner_lbl, depth + 1)
+        }
+        .If { cond, then_br, else_br } => {
+            let r1 = find_direct_break_val(ast, cond, inner_lbl, depth + 1)
+            if r1 != NO_ID { return r1 }
+            let r2 = find_direct_break_val(ast, then_br, inner_lbl, depth + 1)
+            if r2 != NO_ID { return r2 }
+            find_direct_break_val(ast, else_br, inner_lbl, depth + 1)
+        }
+        .IfLet { scrutinee, then_br, else_br, .. } => {
+            let r1 = find_direct_break_val(ast, scrutinee, inner_lbl, depth + 1)
+            if r1 != NO_ID { return r1 }
+            let r2 = find_direct_break_val(ast, then_br, inner_lbl, depth + 1)
+            if r2 != NO_ID { return r2 }
+            find_direct_break_val(ast, else_br, inner_lbl, depth + 1)
+        }
+        .Match { scrutinee, arms } => {
+            let r0 = find_direct_break_val(ast, scrutinee, inner_lbl, depth + 1)
+            if r0 != NO_ID { return r0 }
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let aid = ast.id_pool[idx]
+                    if aid.to_u64() < ast.arms.len() {
+                        let r = find_direct_break_val(ast, ast.arms[aid.to_u64()].body, inner_lbl, depth + 1)
+                        if r != NO_ID { return r }
+                    }
+                }
+            }
+            NO_ID
+        }
+        .Paren { inner } => find_direct_break_val(ast, inner, inner_lbl, depth + 1)
+        _ => NO_ID
+    }
+}
+
 priv fn loop_label_usage(ast: Ast, expr_id: u32, target: str, depth: u32) -> (bool, bool, u32) {
     if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() || target.is_empty() {
         return (false, false, NO_ID)
@@ -11639,9 +11737,33 @@ priv fn emit_loop_with_label(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, kind:
                 lv_var = ctx.fresh_tmp("lv")
                 let vty = if !saved_hint_val.is_empty() {
                     saved_hint_val.clone()
+                } else if cur_d == 0 && is_untyped_int_expr(ast, sample_val) && is_int_blood_type(ctx.current_fn_ret) {
+                    ctx.current_fn_ret.clone()
                 } else {
                     let t1 = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, sample_val)
-                    if !t1.is_empty() { t1 } else { numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, sample_val, 0) }
+                    if !t1.is_empty() {
+                        t1
+                    } else {
+                        let t2 = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, sample_val, 0)
+                        if !t2.is_empty() {
+                            t2
+                        } else {
+                            let sv_u = unwrap_parens_id(ast, sample_val)
+                            if sv_u != NO_ID && sv_u.to_u64() < ast.exprs.len() {
+                                match ast.exprs[sv_u.to_u64()].kind {
+                                    .BoolLit { .. } => "bool"
+                                    .StrLit { .. } => "str"
+                                    .ByteLit { .. } => "u8"
+                                    .CharLit { .. } => "u32"
+                                    .FloatLit { .. } => "f64"
+                                    .Tuple { elems: te } if te.len == 0 => "()"
+                                    _ => ""
+                                }
+                            } else {
+                                ""
+                            }
+                        }
+                    }
                 }
                 ctx.write_indent()
                 ctx.out.push_str("let ")
@@ -11651,8 +11773,11 @@ priv fn emit_loop_with_label(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, kind:
                     ctx.out.push_str(vty)
                     ctx.out.push_str(" = ")
                     ctx.out.push_str(default_expr_for_blood_type(vty))
-                } else {
+                } else if is_untyped_int_expr(ast, sample_val) {
                     ctx.out.push_str(" = 0")
+                } else {
+                    ctx.mark_unsupported("labeled break value type could not be inferred")
+                    ctx.out.push_str(": () = ()")
                 }
                 ctx.out.push_byte('\n')
             }
@@ -11702,10 +11827,35 @@ priv fn emit_loop_with_label(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, kind:
         }
     }
     let wrap_inner = !post_checks.is_empty()
+    let inner_val_expr = if wrap_inner && kind == 2 {
+        find_direct_break_val(ast, body, lbl, 0)
+    } else {
+        NO_ID
+    }
+    let inner_lr = ""
+    let inner_ibv_key = "@lbl_inner_brk_val:${cur_d + 1}"
     if wrap_inner {
         ctx.out.push_str("{\n")
         ctx.indent += 1
         ctx.write_indent()
+        if inner_val_expr != NO_ID {
+            inner_lr = ctx.fresh_tmp("lr")
+            let ivty = if !saved_hint_val.is_empty() {
+                saved_hint_val.clone()
+            } else {
+                let it1 = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, inner_val_expr)
+                if !it1.is_empty() { it1 } else { numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, inner_val_expr, 0) }
+            }
+            let ibv_def = if !ivty.is_empty() { default_expr_for_blood_type(ivty) } else { "0" }
+            ctx.ext_fn_ret_types.insert(inner_ibv_key.clone(), ibv_def)
+            ctx.out.push_str("let ")
+            ctx.out.push_str(inner_lr)
+            if !ivty.is_empty() {
+                ctx.out.push_str(": ")
+                ctx.out.push_str(ivty)
+            }
+            ctx.out.push_str(" = ")
+        }
     }
     ctx.ext_fn_ret_types.insert("@lbl_depth", "${cur_d + 1}")
     match kind {
@@ -11715,11 +11865,19 @@ priv fn emit_loop_with_label(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, kind:
         _ => emit_for(mut ctx, ast, sema, pat, iter, body)
     }
     ctx.ext_fn_ret_types.insert("@lbl_depth", "${cur_d}")
+    if !inner_lr.is_empty() {
+        let _ = ctx.ext_fn_ret_types.remove(inner_ibv_key)
+    }
     if wrap_inner {
         ctx.out.push_byte('\n')
         for pci in 0..post_checks.len() {
             ctx.write_indent()
             ctx.out.push_str(post_checks[pci].0)
+            ctx.out.push_byte('\n')
+        }
+        if !inner_lr.is_empty() {
+            ctx.write_indent()
+            ctx.out.push_str(inner_lr)
             ctx.out.push_byte('\n')
         }
         ctx.indent -= 1
