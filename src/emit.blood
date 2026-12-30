@@ -5331,6 +5331,13 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     } else {
         "()"
     }
+    if fn_d.ret_ty != NO_ID && fn_d.ret_ty.to_u64() < ast.tys.len() && ret_str.starts_with("[") && ret_str.ends_with("]") && !ret_str.contains(";") {
+        let r_src = span_str(ast.src, ast.tys[fn_d.ret_ty.to_u64()].span).trim()
+        if r_src.starts_with("&'static ") {
+            let elem_v: view str = ret_str[1..(ret_str.len() - 1)]
+            ret_str = "Vec<${elem_v}>"
+        }
+    }
     ctx.current_fn_ret = ret_str.clone()
     // Populate parameterized trait bounds before rendering the body (needed before emit_merged_generics).
     let pre_where = extract_where_bounds(ast.src, fn_d.span, fn_d.body, ast)

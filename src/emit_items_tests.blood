@@ -454,3 +454,17 @@ test "issue 99 core::convert::Infallible lowers to unit type" {
         check_items_emitted_pkg("issue99_infallible", src)?
     }
 }
+
+test "issue 93 static byte slice return lowers to owned Vec<u8> avoiding view_escapes" {
+    let src = """
+    pub fn sample() -> &'static [u8] {
+        &[0x01u8, 0x02u8, 0x03u8]
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
+    assert out.parse_errors.is_empty()
+    assert out.code.contains("pub fn sample() -> Vec<u8>")
+    provide { std.sys.Host } {
+        check_items_emitted_pkg("issue93_static_slice_ret", src)?
+    }
+}
