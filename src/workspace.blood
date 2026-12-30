@@ -2777,7 +2777,7 @@ priv fn ws_rewrite_cg_type_args(code: str, cg_structs: Set<str>) -> str {
                     if c2 == '[' { br += 1 }
                     else if c2 == ']' && br > 0 { br -= 1 }
                     else if c2 == '<' && br == 0 { d += 1 }
-                    else if c2 == '>' && br == 0 { d -= 1 }
+                    else if c2 == '>' && br == 0 && !(k > 0 && code.byte(k - 1) == '-') { d -= 1 }
                     else if c2 == '\n' { break }
                     k += 1
                 }
@@ -2931,6 +2931,128 @@ priv fn ws_rewrite_qualified_type_aliases(code: str, qual_aliases: Map<str, str>
         i += 1
     }
     if changed { ws_bytes_str(move out) } else { code.clone() }
+}
+
+priv fn ws_wide_int_kind(ast: Ast, ty_id: u32) -> str {
+    if ty_id == NO_ID || ty_id.to_u64() >= ast.tys.len() {
+        return ""
+    }
+    if ast.tys[ty_id.to_u64()].kind is .Path { path, args } && args.len == 0 {
+        let leaf = last_path_segment(span_str(ast.src, path))
+        if leaf == "u128" { return "u128" }
+        if leaf == "i128" { return "i128" }
+    }
+    ""
+}
+
+priv fn ws_is_wide_int_expr(ast: Ast, expr_id: u32, depth: u32) -> bool {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 8 {
+        return false
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .IntLit { span } => {
+            let p = parse_u128_lit(span_str(ast.src, span))
+            p.valid && p.exceeds_u64
+        }
+        .Paren { inner } => ws_is_wide_int_expr(ast, inner, depth + 1)
+        .Unary { op: _, operand } => ws_is_wide_int_expr(ast, operand, depth + 1)
+        .Cast { expr, ty: _ } => ws_is_wide_int_expr(ast, expr, depth + 1)
+        _ => false
+    }
+}
+
+priv fn ws_expr_collect_wide_inits(ast: Ast, expr_id: u32, depth: u32, mut wide_inits: Set<str>) {
+    if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 16 {
+        return
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .StructLit { path, fields, rest } => {
+            let sname = escape_blood_ident(last_path_segment(span_str(ast.src, path)))
+            for fi in 0..fields.len {
+                let fidx = (fields.start + fi).to_u64()
+                if fidx >= ast.id_pool.len() { continue }
+                let fid = ast.id_pool[fidx]
+                if fid.to_u64() >= ast.field_inits.len() { continue }
+                let init = ast.field_inits[fid.to_u64()]
+                if init.value == NO_ID { continue }
+                let raw_fnm = span_str(ast.src, init.name)
+                let fnm = escape_blood_ident(raw_fnm)
+                if ws_is_wide_int_expr(ast, init.value, 0) {
+                    let _ = wide_inits.insert("${sname}.${fnm}")
+                }
+                ws_expr_collect_wide_inits(ast, init.value, depth + 1, mut wide_inits)
+            }
+            if rest != NO_ID {
+                ws_expr_collect_wide_inits(ast, rest, depth + 1, mut wide_inits)
+            }
+        }
+        .Array { elems } | .Tuple { elems } => {
+            for ei in 0..elems.len {
+                let eidx = (elems.start + ei).to_u64()
+                if eidx < ast.id_pool.len() {
+                    ws_expr_collect_wide_inits(ast, ast.id_pool[eidx], depth + 1, mut wide_inits)
+                }
+            }
+        }
+        .ArrayRepeat { val, count: _ } => {
+            ws_expr_collect_wide_inits(ast, val, depth + 1, mut wide_inits)
+        }
+        .Call { callee: _, args } => {
+            for ai in 0..args.len {
+                let aidx = (args.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    ws_expr_collect_wide_inits(ast, ast.id_pool[aidx], depth + 1, mut wide_inits)
+                }
+            }
+        }
+        .Paren { inner } => ws_expr_collect_wide_inits(ast, inner, depth + 1, mut wide_inits)
+        .Block { stmts: _, tail, is_unsafe: _ } => {
+            if tail != NO_ID {
+                ws_expr_collect_wide_inits(ast, tail, depth + 1, mut wide_inits)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ws_collect_wide_struct_fields_from_ast(ast: Ast, mut wide_ty_fields: Map<str, str>, mut wide_inits: Set<str>) {
+    for si in 0..ast.structs.len() {
+        let sd = ast.structs[si]
+        let sbname = escape_blood_ident(span_str(ast.src, sd.name))
+        if sbname.is_empty() { continue }
+        for fi in 0..sd.fields.len {
+            let fidx = (sd.fields.start + fi).to_u64()
+            if fidx >= ast.id_pool.len() { continue }
+            let fid = ast.id_pool[fidx]
+            if fid.to_u64() >= ast.fields.len() { continue }
+            let fd = ast.fields[fid.to_u64()]
+            let wkind = ws_wide_int_kind(ast, fd.ty)
+            if !wkind.is_empty() {
+                let fnm = if !sd.is_tuple { escape_blood_ident(span_str(ast.src, fd.name)) } else { "f${fi}" }
+                if !fnm.is_empty() {
+                    wide_ty_fields.insert("${sbname}.${fnm}", wkind)
+                }
+            }
+        }
+    }
+    for ci in 0..ast.consts.len() {
+        let cd = ast.consts[ci]
+        if cd.value != NO_ID {
+            ws_expr_collect_wide_inits(ast, cd.value, 0, mut wide_inits)
+        }
+    }
+}
+
+pub fn ws_emit_wide_field_entries(wide_ty_fields: Map<str, str>, wide_inits: Set<str>, mut seen: Set<str>, mut out: Vec<str>) {
+    for fk in wide_inits.items_view() {
+        if wide_ty_fields.get_view(fk) is .Some(wkind) {
+            let entry_key = "@wide_field:${fk}"
+            if !seen.contains(entry_key) {
+                let _ = seen.insert(entry_key.clone())
+                out.push("${entry_key}=${wkind}")
+            }
+        }
+    }
 }
 
 priv fn ws_collect_cg_structs(ast: Ast, mut seen: Set<str>, mut out: Vec<str>) {
@@ -6411,6 +6533,12 @@ priv fn run_single_crate_into(
         }
     }
     ws_propagate_noncopy_structs(mut sc_fn_ret_seen, mut sc_fn_ret_types)
+    let sc_wide_ty_fields = Map.new<str, str>()
+    let sc_wide_inits = Set.new<str>()
+    for ki in 0..parsed_asts.len() {
+        ws_collect_wide_struct_fields_from_ast(parsed_asts[ki], mut sc_wide_ty_fields, mut sc_wide_inits)
+    }
+    ws_emit_wide_field_entries(sc_wide_ty_fields, sc_wide_inits, mut sc_fn_ret_seen, mut sc_fn_ret_types)
     let crate_t_opts = TranspileOptions {
         namespace_name: pkg_name.clone(),
         emit_tests: opts.emit_tests,
@@ -7677,6 +7805,8 @@ pub fn run_workspace(
 
         // Index free-function return types per crate for cross-file/cross-crate unary `!` disambiguation.
         let crate_fn_rets = Map.new<str, Vec<str>>()
+        let ws_wide_ty_fields = Map.new<str, str>()
+        let ws_wide_inits = Set.new<str>()
         for i in 0..members.len() {
             let mpkg = member_pkgs[i].clone()
             let r_seen = Set.new<str>()
@@ -7685,9 +7815,13 @@ pub fn run_workspace(
                 ws_collect_fn_ret_types(parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
                 ws_collect_type_aliases(parsed_by_idx[i].files[fi].ast, parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
                 ws_collect_cg_structs(parsed_by_idx[i].files[fi].ast, mut r_seen, mut r_list)
+                ws_collect_wide_struct_fields_from_ast(parsed_by_idx[i].files[fi].ast, mut ws_wide_ty_fields, mut ws_wide_inits)
             }
             crate_fn_rets.insert(mpkg, r_list)
         }
+        let ws_wide_seen = Set.new<str>()
+        let ws_wide_entries: Vec<str> = []
+        ws_emit_wide_field_entries(ws_wide_ty_fields, ws_wide_inits, mut ws_wide_seen, mut ws_wide_entries)
 
         // 3-pass fixed point over `crate_globs` so 2-hop `pub use crate_b::*;` resolves `crate_a::Sym`.
         for _ in 0..3 {
@@ -8017,6 +8151,17 @@ pub fn run_workspace(
                 }
             }
             ws_propagate_noncopy_structs(mut fn_ret_seen, mut fn_ret_list)
+            for wi in 0..ws_wide_entries.len() {
+                let we = ws_wide_entries[wi]
+                let eq_w = we.find("=") catch { NotFound => we.len() }
+                if eq_w > 0 {
+                    let wkv: view str = we[0..eq_w]
+                    if !fn_ret_seen.contains(wkv) {
+                        let _ = fn_ret_seen.insert(wkv.to_owned())
+                        fn_ret_list.push(we.clone())
+                    }
+                }
+            }
             let mout = std.path.join(out_dir, mpkg)
             let self_local_defs: Vec<str> = []
             if crate_def_lists.get_view(mpkg) is .Some(sdl) {
