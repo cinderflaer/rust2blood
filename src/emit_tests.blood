@@ -8588,6 +8588,11 @@ test "e2e #118 deref get_mut ok_or assign and compound assign" {
         Ok(())
     }
 
+    pub fn add_byte_else_paren(d: &mut [u8], i: usize, y: u8) -> Result<(), i32> {
+        *d.get_mut(i).ok_or_else((|| -9))? += y;
+        Ok(())
+    }
+
     pub fn set_byte_opt(d: &mut [u8], i: usize, y: u8) -> Option<()> {
         *d.get_mut(i)? = y;
         Some(())
@@ -8616,6 +8621,7 @@ test "e2e #118 deref get_mut ok_or assign and compound assign" {
         assert_eq!(add_byte_else(&mut buf, 0, 5), Ok(()));
         assert_eq!(buf[0], 15);
         assert_eq!(add_byte_else(&mut buf, 9, 5), Err(-7));
+        assert_eq!(add_byte_else_paren(&mut buf, 9, 5), Err(-9));
         assert_eq!(set_byte_opt(&mut buf, 2, 77), Some(()));
         assert_eq!(buf[2], 77);
         assert_eq!(set_byte_opt(&mut buf, 9, 1), None);
@@ -8630,6 +8636,17 @@ test "e2e #118 deref get_mut ok_or assign and compound assign" {
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
     assert !out.code.contains(") = ")
+    // Verify side-effecting receiver is NOT double-evaluated by try_emit_deref_get_mut_assign
+    let recv_src = """
+    pub fn get_buf<'a>(b: &'a mut [u8], c: &mut usize) -> &'a mut [u8] { *c += 1; b }
+    pub fn f(b: &mut [u8], c: &mut usize, i: usize, y: u8) -> Result<(), ()> {
+        *get_buf(b, c).get_mut(i).ok_or(())? = y;
+        Ok(())
+    }
+    """
+    let recv_out = transpile_source(recv_src, TranspileOptions {})
+    assert recv_out.parse_errors.is_empty()
+    assert !recv_out.code.contains("get_buf(mut b, mut c).len()")
     provide { std.sys.Host } {
         test_emitted_pkg("issue_118_get_mut_assign", src)?
     }
@@ -8659,6 +8676,27 @@ test "e2e #119 match arm range binding patterns" {
         match b {
             Some(d @ (b'a'..=b'z' | b'A'..=b'Z')) => d > 0,
             _ => false,
+        }
+    }
+
+    pub fn decode_or_no_bind(b: Option<u8>) -> i32 {
+        match b {
+            Some(b'a'..=b'z' | b'A'..=b'Z') => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn decode_top_or_range_bind(b: Option<u8>) -> u8 {
+        match b {
+            Some(d @ b'a'..=b'z') | Some(d @ b'0'..=b'9') => d,
+            _ => 0,
+        }
+    }
+
+    pub fn decode_tuple_bind_range(b: Option<(u8, u8)>) -> u8 {
+        match b {
+            Some(d @ (1..=3, 4)) => d.0,
+            _ => 0,
         }
     }
 
@@ -8706,6 +8744,16 @@ test "e2e #119 match arm range binding patterns" {
         assert!(decode_or_range(Some(b'q')));
         assert!(decode_or_range(Some(b'Q')));
         assert!(!decode_or_range(Some(b'5')));
+        assert_eq!(decode_or_no_bind(Some(b'a')), 1);
+        assert_eq!(decode_or_no_bind(Some(b'Z')), 1);
+        assert_eq!(decode_or_no_bind(Some(0u8)), 0);
+        assert_eq!(decode_or_no_bind(Some(b'5')), 0);
+        assert_eq!(decode_top_or_range_bind(Some(b'm')), b'm');
+        assert_eq!(decode_top_or_range_bind(Some(b'7')), b'7');
+        assert_eq!(decode_top_or_range_bind(Some(b'!')), 0);
+        assert_eq!(decode_tuple_bind_range(Some((2, 4))), 2);
+        assert_eq!(decode_tuple_bind_range(Some((5, 4))), 0);
+        assert_eq!(decode_tuple_bind_range(Some((2, 9))), 0);
         assert_eq!(decode_enum_tuple_struct(Msg::Pair(10, 5)), 15);
         assert_eq!(decode_enum_tuple_struct(Msg::Pair(10, 0)), -1);
         assert_eq!(decode_wrap(Wrap { v: 7 }), 7);
