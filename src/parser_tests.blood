@@ -1377,3 +1377,67 @@ pub fn new_item(a: u32, Wrapper(x): Wrapper, Pair(l, r): Pair) -> u32 {
         assert elems.len == 2
     }
 }
+
+test "parse wave 5 turbofish calls or-pattern at-binders and double-qualified ufcs" {
+    let src = """
+pub fn simd_calls(output: &mut [u8], o: usize, packed: u64, x1: u32, x2: u32) -> u32 {
+    let x3 = vorrq_u32(vshlq_n_u32::<18>(x1), vshrq_n_u32::<10>(x1));
+    let tail = vgetq_lane_u32::<2>(vreinterpretq_u32_u8(packed));
+    core::ptr::write_unaligned(output.as_mut_ptr().add(o + 8).cast::<u32>(), tail);
+    let _ = avx2::encode_bulk::<Standard>(output, output);
+    x3 + tail
+}
+
+pub fn or_at_pats(opt: Opt, ch: char) -> u32 {
+    let a = match opt {
+        options @ With(_) | options @ Plain(_) => { let _ = options; 1 }
+    };
+    let b = match ch {
+        c @ 'B' | c @ 'b' => c as u32,
+        _ => 0,
+    };
+    a + b
+}
+
+pub fn double_ufcs<T: Trait1>(x: &<<T as Trait1>::Assoc as Trait2>::Item) -> u32 {
+    <<T as Trait1>::Assoc as Trait2>::method::<u32>(x)
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 3
+
+    // Verify Or-pattern arms preserve @ binders via Ast.find_at_pat_binder
+    let or_pat_with_at: u64 = 0
+    for p in ast.pats {
+        if p.kind is .Or { alts } {
+            let all_at = alts.len >= 2
+            let i: u64 = 0
+            while i < alts.len.to_u64() {
+                let aid = ast.id_pool[alts.start.to_u64() + i]
+                if ast.find_at_pat_binder(aid) is .None {
+                    all_at = false
+                }
+                i += 1
+            }
+            if all_at {
+                or_pat_with_at += 1
+            }
+        }
+    }
+    assert or_pat_with_at == 2
+
+    // Verify nested double-qualified UFCS in both type and expr positions
+    let saw_inner_ty = false
+    let saw_outer_ty = false
+    let saw_outer_expr = false
+    for q in ast.qpaths {
+        let item_s = span_str(ast.src, q.item)
+        if q.is_type && item_s == "Assoc" { saw_inner_ty = true }
+        if q.is_type && item_s == "Item" { saw_outer_ty = true }
+        if !q.is_type && item_s == "method" { saw_outer_expr = true }
+    }
+    assert saw_inner_ty
+    assert saw_outer_ty
+    assert saw_outer_expr
+}
