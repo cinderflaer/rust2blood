@@ -292,3 +292,63 @@ test "fn-local macro_rules expands cleanly inside function body" {
     assert out.blocked_count == 0
     assert !out.code.contains("unsupported local item")
 }
+
+test "format and write escape Blood keywords and flatten crate prefix in interpolation" {
+    let src = r#"pub fn fmt_kw(namespace: &str, name: &str) -> String {
+    let a = format!("{namespace}:{name}");
+    let mut buf = String::new();
+    write!(buf, " {namespace}");
+    let b = format!("{}", crate::sub::MY_CONST);
+    format!("{a}|{buf}|{b}")
+}
+"#
+    let out = transpile_source(src, default_opts())
+    assert out.code.contains(r#"${r#namespace}:${name}"#)
+    assert out.code.contains(r#"${r#namespace}"#)
+    assert !out.code.contains(r#"${namespace}"#)
+    assert !out.code.contains(r#"${crate.sub.MY_CONST}"#)
+    assert out.code.contains(r#"${MY_CONST}"#)
+}
+
+test "expand_macro_call_items expands define_keywords enum const and impl macro" {
+    let defs = Map.new<str, MacroRuleDef>()
+    let msrc = r#"macro_rules! define_keywords {
+    ( $( $ident:ident ),* $(,)? ) => {
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum Keyword {
+            NoKeyword,
+            $( $ident, )*
+        }
+        pub const ALL_KEYWORDS: &[Keyword] = &[
+            $( Keyword::$ident, )*
+        ];
+        pub const ALL_KEYWORDS_STRING: &[&str] = &[
+            $( stringify!($ident), )*
+        ];
+        impl Keyword {
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    Keyword::NoKeyword => "",
+                    $( Keyword::$ident => stringify!($ident), )*
+                }
+            }
+        }
+    };
+}"#
+    if parse_macro_rules_def(msrc, Span { start: 0, end: msrc.len().to_u32() }, "kw", true) is .Some(def) {
+        register_macro_def(mut defs, def)
+    } else {
+        assert false
+        return
+    }
+    let exp = expand_macro_call_items(defs, "define_keywords", "ALPHA, BETA, GAMMA,", 8)
+    assert exp.is_some()
+    if exp is .Some(s) {
+        assert s.contains("pub enum Keyword")
+        assert s.contains("ALPHA ,") || s.contains("ALPHA,")
+        assert s.contains("BETA ,") || s.contains("BETA,")
+        assert s.contains("GAMMA")
+        assert s.contains("ALL_KEYWORDS_STRING")
+        assert s.contains("stringify")
+    }
+}

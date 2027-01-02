@@ -869,6 +869,51 @@ is_assoc = true
 probe = ""
 
 [[method_map]]
+receiver = "std::io::Error"
+rust = "new"
+blood = "std.sys.IoError"
+template = "std.sys.IoError { kind: ({0}), path: ({1}) }"
+mut_self = false
+is_assoc = true
+probe = "let _e: std.sys.IoError = std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: \"err\" }"
+
+[[method_map]]
+receiver = "io::Error"
+rust = "new"
+blood = "std.sys.IoError"
+template = "std.sys.IoError { kind: ({0}), path: ({1}) }"
+mut_self = false
+is_assoc = true
+probe = ""
+
+[[method_map]]
+receiver = "Result"
+rust = "unwrap_err"
+blood = "unwrap_err"
+template = "match ({recv}) { .Err(_e) => _e, .Ok(_) => { assert(false) } }"
+mut_self = false
+is_assoc = false
+probe = "let _r: Result<i32, str> = .Err(\"boom\"); let _e: str = match (_r) { .Err(_e) => _e, .Ok(_) => { assert(false) } }"
+
+[[method_map]]
+receiver = "String"
+rust = "new"
+blood = "\"\""
+template = "\"\""
+mut_self = false
+is_assoc = true
+probe = "let _s: str = \"\""
+
+[[method_map]]
+receiver = "char"
+rust = "default"
+blood = "0u32"
+template = "0u32"
+mut_self = false
+is_assoc = true
+probe = "let _c: u32 = 0u32"
+
+[[method_map]]
 receiver = "std::env"
 rust = "args_os"
 blood = "std.os.args"
@@ -1227,3 +1272,11 @@ reason = "Blood v0.0.30 has no std.io.BufReader wrapper (read via std.sys.Fs or 
 [[unsupported]]
 rust = "BufReader"
 reason = "Blood v0.0.30 has no std.io.BufReader wrapper (read via std.sys.Fs or buffered Vec<u8>)"
+
+[[unsupported]]
+rust = "core::array::from_fn"
+reason = "core::array::from_fn requires fixed-length array init lowering (lower as Vec loop when length is known)"
+
+[[unsupported]]
+rust = "std::array::from_fn"
+reason = "std::array::from_fn requires fixed-length array init lowering (lower as Vec loop when length is known)"

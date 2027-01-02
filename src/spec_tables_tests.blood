@@ -130,4 +130,34 @@ test "spec_tables macro_map rules, template dump, and Wave 4 std entries" {
     assert ep.contains("std.time.Timestamp")
     assert lookup_unsupported(rs, "std::ops::RangeToInclusive").is_some()
     assert lookup_unsupported(rs, "std::io::BufReader").is_some()
+    assert lookup_unsupported(rs, "core::array::from_fn").is_some()
+}
+
+test "spec_tables Wave 5 template placeholders, wildcard receiver, trait_map overlay, and IoError" {
+    let tmpl = dump_overlay_rules_template_toml()
+    assert tmpl.contains("{recv}")
+    assert tmpl.contains("{0}")
+    assert tmpl.contains("{args}")
+    assert tmpl.contains("receiver = \"*\"")
+    assert tmpl.contains("is_assoc = true")
+    assert tmpl.contains("[[trait_map]]")
+    assert tmpl.contains("Type::method")
+    assert load_overlay_rules_toml(tmpl).is_ok()
+
+    let ov_toml = "[[trait_map]]\nrust = \"MyMarker\"\nblood = \"\"\nmode = \"erase_marker\"\n\n[[method_map]]\nreceiver = \"*\"\nrust = \"custom_len\"\nblood = \"len\"\ntemplate = \"{recv}.len()\"\nmut_self = false\nis_assoc = false\nprobe = \"\"\n"
+    let .Ok(ov) = load_overlay_rules_toml(ov_toml) else { assert false; return }
+    let merged = merge_overlay_rules(default_rust_spec(), ov)
+    let .Some(tm) = lookup_trait_map(merged, "MyMarker") else { assert false; return }
+    assert tm.mode == "erase_marker"
+    let .Some(wm) = lookup_method_map(merged, "AnyStruct", "custom_len") else { assert false; return }
+    assert wm.receiver == "*" && wm.template == "{recv}.len()"
+
+    let rs = default_rust_spec()
+    let .Some(ioe) = lookup_method_map(rs, "std::io::Error", "new") else { assert false; return }
+    assert ioe.is_assoc && ioe.template.contains("std.sys.IoError { kind:") && ioe.template.contains("path:")
+    assert lookup_method_map(rs, "Result", "unwrap_err").is_some()
+    let .Some(sn) = lookup_method_map(rs, "String", "new") else { assert false; return }
+    assert sn.template == "\"\""
+    let .Some(cd) = lookup_method_map(rs, "char", "default") else { assert false; return }
+    assert cd.template == "0u32"
 }

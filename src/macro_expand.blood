@@ -694,7 +694,7 @@ priv fn me_match_seq(
             let nested_vars: Vec<str> = []
             me_collect_pattern_vars_split(matcher, m_pos + 2, sub_end, mut direct_vars, mut nested_vars)
             let min_count: u64 = if op == "+" { 1 } else { 0 }
-            let max_count: u64 = if op == "?" { 1 } else { 512 }
+            let max_count: u64 = if op == "?" { 1 } else { 4096 }
             let cur_pos = i_pos
             let cur_reps = me_clone_reps(reps)
             let cur_nested = me_clone_nested(nested_reps)
@@ -1295,7 +1295,7 @@ pub fn expand_macro_call(def: MacroRuleDef, args_src: str) -> Option<str> {
         let singles = Map.new<str, str>()
         let reps = Map.new<str, Vec<str>>()
         let nested = Map.new<str, Vec<Vec<str>>>()
-        let fuel: u32 = 65536
+        let fuel: u32 = 262144
         let res = me_match_seq(arm.matcher, 0, arm.matcher.len(), input, 0, input.len(), move singles, move reps, move nested, "", mut fuel)
         if res.ok && res.i_pos == input.len() {
             let out_toks: Vec<str> = []

@@ -389,6 +389,11 @@ pub fn default_rust_spec() -> RustMappingSpec {
             MethodMapEntry { receiver: "PartialEq", rust: "eq", blood: "==", template: "({0}) == ({1})", mut_self: false, is_assoc: true, probe: "" },
             MethodMapEntry { receiver: "PartialEq", rust: "ne", blood: "!=", template: "({0}) != ({1})", mut_self: false, is_assoc: true, probe: "" },
             MethodMapEntry { receiver: "PartialOrd", rust: "partial_cmp", blood: "cmp", template: "Option.Some(({0}).cmp({1}))", mut_self: false, is_assoc: true, probe: "" },
+            MethodMapEntry { receiver: "std::io::Error", rust: "new", blood: "std.sys.IoError", template: "std.sys.IoError { kind: ({0}), path: ({1}) }", mut_self: false, is_assoc: true, probe: "let _e: std.sys.IoError = std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: \"err\" }" },
+            MethodMapEntry { receiver: "io::Error", rust: "new", blood: "std.sys.IoError", template: "std.sys.IoError { kind: ({0}), path: ({1}) }", mut_self: false, is_assoc: true, probe: "" },
+            MethodMapEntry { receiver: "Result", rust: "unwrap_err", blood: "unwrap_err", template: "match ({recv}) { .Err(_e) => _e, .Ok(_) => { assert(false) } }", mut_self: false, is_assoc: false, probe: "let _r: Result<i32, str> = .Err(\"boom\"); let _e: str = match (_r) { .Err(_e) => _e, .Ok(_) => { assert(false) } }" },
+            MethodMapEntry { receiver: "String", rust: "new", blood: "\"\"", template: "\"\"", mut_self: false, is_assoc: true, probe: "let _s: str = \"\"" },
+            MethodMapEntry { receiver: "char", rust: "default", blood: "0u32", template: "0u32", mut_self: false, is_assoc: true, probe: "let _c: u32 = 0u32" },
             MethodMapEntry { receiver: "std::env", rust: "args_os", blood: "std.os.args", template: "std.os.args()", mut_self: false, is_assoc: true, probe: "" },
             MethodMapEntry { receiver: "i8", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}).to_i64(); let _b = ({0}).to_i64(); if _a >= _b { (_a - _b).to_u8() } else { (_b - _a).to_u8() } }", mut_self: false, is_assoc: false, probe: "let _p: u8 = { let _a = (3i8).to_i64(); let _b = (-2i8).to_i64(); if _a >= _b { (_a - _b).to_u8() } else { (_b - _a).to_u8() } }" },
             MethodMapEntry { receiver: "i16", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}).to_i64(); let _b = ({0}).to_i64(); if _a >= _b { (_a - _b).to_u16() } else { (_b - _a).to_u16() } }", mut_self: false, is_assoc: false, probe: "let _p: u16 = { let _a = (3i16).to_i64(); let _b = (-2i16).to_i64(); if _a >= _b { (_a - _b).to_u16() } else { (_b - _a).to_u16() } }" },
@@ -461,6 +466,8 @@ pub fn default_rust_spec() -> RustMappingSpec {
             UnsupportedEntry { rust: "RangeToInclusive", reason: "Blood v0.0.30 has std.Range and std.InclusiveRange, not RangeToInclusive (lower as 0..=end when lower bound is known)" },
             UnsupportedEntry { rust: "std::io::BufReader", reason: "Blood v0.0.30 has no std.io.BufReader wrapper (read via std.sys.Fs or buffered Vec<u8>)" },
             UnsupportedEntry { rust: "BufReader", reason: "Blood v0.0.30 has no std.io.BufReader wrapper (read via std.sys.Fs or buffered Vec<u8>)" },
+            UnsupportedEntry { rust: "core::array::from_fn", reason: "core::array::from_fn requires fixed-length array init lowering (lower as Vec loop when length is known)" },
+            UnsupportedEntry { rust: "std::array::from_fn", reason: "std::array::from_fn requires fixed-length array init lowering (lower as Vec loop when length is known)" },
         ],
     }
 }
@@ -558,6 +565,20 @@ pub fn lookup_method_map(spec: RustMappingSpec, receiver: str, method: str) -> O
     for i in 0..spec.method_map.len() {
         let e = spec.method_map[i]
         if e.receiver == r && e.rust == m {
+            return .Some(MethodMapEntry {
+                receiver: e.receiver.clone(),
+                rust: e.rust.clone(),
+                blood: e.blood.clone(),
+                template: e.template.clone(),
+                mut_self: e.mut_self,
+                is_assoc: e.is_assoc,
+                probe: e.probe.clone(),
+            })
+        }
+    }
+    for i in 0..spec.method_map.len() {
+        let e = spec.method_map[i]
+        if e.receiver == "*" && e.rust == m {
             return .Some(MethodMapEntry {
                 receiver: e.receiver.clone(),
                 rust: e.rust.clone(),
@@ -1159,8 +1180,12 @@ pub fn dump_overlay_rules_template_toml() -> str {
 # Apply per-project overrides without editing generated .blood files.
 # Uncomment and edit only the sections you need.
 
+# Scoped skip entries:
+#   "StructName"   -> skips struct/enum AND cascades to all of its impl blocks
+#   "TraitName"    -> skips trait definition
+#   "Type::method" -> skips only that method on Type (not free fn `method`)
 # [skip]
-# items = ["legacy_helper", "unused_shim"]
+# items = ["legacy_helper", "LegacyStruct", "MyType::unused_method"]
 
 # [[rename]]
 # from = "old_name"
@@ -1174,18 +1199,34 @@ pub fn dump_overlay_rules_template_toml() -> str {
 # is_copy = false
 # probe_expr = ""
 
+# Override or erase traits in bounds, derives, and impl headers:
 # [[trait_map]]
 # rust = "MyMarker"
 # blood = ""
 # mode = "erase_marker"   # "map" | "show" | "erase_marker"
 
+# Method & associated function template placeholders:
+#   {recv}        -> receiver expression (method calls)
+#   {0}, {1}, ... -> positional call arguments
+#   {args}        -> full comma-separated argument list
+#   receiver = "*" matches any receiver type as a wildcard fallback
+#   is_assoc = true matches associated/qualified calls (e.g. `io::Error::new`)
 # [[method_map]]
-# receiver = "MyType"
+# receiver = "MyType"     # or "*" for wildcard receiver
 # rust = "to_text"
 # blood = "to_str"
-# template = "{recv}.to_str()"
+# template = "{recv}.to_str({args})"
 # mut_self = false
 # is_assoc = false
+# probe = ""
+
+# [[method_map]]
+# receiver = "std::io::Error"
+# rust = "new"
+# blood = "std.sys.IoError"
+# template = "std.sys.IoError { kind: ({0}), path: ({1}) }"
+# mut_self = false
+# is_assoc = true
 # probe = ""
 
 # [[const_map]]

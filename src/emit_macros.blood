@@ -1960,6 +1960,71 @@ priv fn rewrite_fmt_self_target(target: str, self_ident: str) -> str {
     target.clone()
 }
 
+priv fn fmt_is_crate_path_expr(ast: Ast, expr_id: u32) -> bool {
+    let u = unwrap_parens_id(ast, expr_id)
+    if u != NO_ID && u.to_u64() < ast.exprs.len() {
+        if ast.exprs[u.to_u64()].kind is .Path { path, .. } {
+            return span_str(ast.src, path).trim().starts_with("crate::")
+        }
+    }
+    false
+}
+
+priv fn flatten_fmt_crate_prefix(expr_s: str, known_crate_path: bool) -> str {
+    let t = expr_s.trim()
+    let rest = if t.starts_with("crate.") {
+        let rv: view str = t[6..t.len()]
+        rv.to_owned()
+    } else if known_crate_path {
+        t.clone()
+    } else {
+        return expr_s.clone()
+    }
+    let last_dot: u64 = 0
+    let found_dot = false
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '.' {
+            last_dot = i + 1
+            found_dot = true
+        } else if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return expr_s.clone()
+        }
+    }
+    if found_dot && last_dot < rest.len() {
+        let lv: view str = rest[last_dot..rest.len()]
+        return lv.to_owned()
+    }
+    rest
+}
+
+priv fn escape_fmt_target_kw(target: str, blood_spec: BloodTargetSpec) -> str {
+    let t = target.trim()
+    if t.is_empty() {
+        return t.clone()
+    }
+    let dot = t.find(".") catch { NotFound => t.len() }
+    if dot < t.len() {
+        let head_v: view str = t[0..dot]
+        let tail_v: view str = t[dot..t.len()]
+        let head = head_v.to_owned()
+        if !head.starts_with("r#") && head != "self" && is_blood_keyword_spec(blood_spec, head) {
+            return "r#${head}${tail_v}"
+        }
+        return t.clone()
+    }
+    if !t.starts_with("r#") && t != "self" && is_blood_keyword_spec(blood_spec, t) {
+        return "r#${t}"
+    }
+    t.clone()
+}
+
+priv fn rewrite_fmt_target_blood(target: str, self_ident: str, blood_spec: BloodTargetSpec) -> str {
+    let self_rw = rewrite_fmt_self_target(target, self_ident)
+    let flat = flatten_fmt_crate_prefix(self_rw, false)
+    escape_fmt_target_kw(flat, blood_spec)
+}
+
 priv fn lookup_fmt_target_type(sema: SemaResult, locals: Map<str, str>, self_ty: str, self_ident: str, target: str) -> str {
     if !self_ident.is_empty() && target == "self" {
         if locals.get_view(self_ident) is .Some(tv) {
@@ -2058,7 +2123,7 @@ priv fn build_fmt_from_segments(segs: Vec<(bool, str)>) -> str {
     out.to_str() catch { std.Malformed => "\"\"" }
 }
 
-priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<str, str>, self_ty: str, self_ident: str, fmt_raw: str) -> str {
+priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<str, str>, self_ty: str, self_ident: str, blood_spec: BloodTargetSpec, fmt_raw: str) -> str {
     if !fmt_raw.contains("{") {
         return fmt_raw.clone()
     }
@@ -2117,7 +2182,7 @@ priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<s
                 let inner_v: view str = fmt_raw[(i + 1)..close]
                 let (target, spec) = split_fmt_target_spec(inner_v.to_owned())
                 if is_fmt_ident_or_field(target) {
-                    let rewritten = rewrite_fmt_self_target(target, self_ident)
+                    let rewritten = rewrite_fmt_target_blood(target, self_ident, blood_spec)
                     let t_ty = lookup_fmt_target_type(sema, locals, self_ty, self_ident, target)
                     let rendered = format_with_rust_spec(ast, sema, rewritten, t_ty, spec)
                     if is_quoted && is_complex_fmt_expr(rendered) {
@@ -2897,7 +2962,7 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
         if fmt_id.to_u64() < ast.exprs.len() && ast.exprs[fmt_id.to_u64()].kind is .StrLit { span, is_raw } {
             if !is_raw {
                 let raw = strip_str_continuations(span_str(ast.src, span))
-                ctx.out.push_str(format_named_captures_to_blood(ast, sema, ctx.locals, ctx.current_self_ty, active_self, raw))
+                ctx.out.push_str(format_named_captures_to_blood(ast, sema, ctx.locals, ctx.current_self_ty, active_self, ctx.blood_spec, raw))
                 return
             }
         }
@@ -2991,11 +3056,11 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                             let tmp_buf = std.bytes.Bytes.with_capacity(32)
                             let saved = std.mem.replace(mut ctx.out, tmp_buf)
                             emit_expr(mut ctx, ast, sema, n_id)
-                            let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
+                            let arg_str = flatten_fmt_crate_prefix(ctx.out.to_str() catch { std.Malformed => "" }, fmt_is_crate_path_expr(ast, n_id))
                             ctx.out = saved
                             format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, arg_str, arg_ty, spec)
                         } else {
-                            let rewritten = rewrite_fmt_self_target(target, active_self)
+                            let rewritten = rewrite_fmt_target_blood(target, active_self, ctx.blood_spec)
                             let t_ty = lookup_fmt_target_type(sema, ctx.locals, ctx.current_self_ty, active_self, target)
                             format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, rewritten, t_ty, spec)
                         }
@@ -3025,7 +3090,7 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                             let tmp_buf = std.bytes.Bytes.with_capacity(32)
                             let saved = std.mem.replace(mut ctx.out, tmp_buf)
                             emit_expr(mut ctx, ast, sema, arg_id)
-                            let arg_str = ctx.out.to_str() catch { std.Malformed => "" }
+                            let arg_str = flatten_fmt_crate_prefix(ctx.out.to_str() catch { std.Malformed => "" }, fmt_is_crate_path_expr(ast, arg_id))
                             ctx.out = saved
                             let rendered_arg = format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, arg_str, arg_ty, spec)
                             if is_quoted && is_complex_fmt_expr(rendered_arg) {
