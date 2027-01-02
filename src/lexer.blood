@@ -108,13 +108,115 @@ priv fn lex_quoted(src: str, start_pos: u64, quote: u8, n: u64) -> u64 {
     n
 }
 
+priv fn is_ascii_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn push_hex_lower(mut out: std.bytes.Bytes, cp: u32) {
+    let digits = "0123456789abcdef"
+    let width: i64 = if cp <= 0xFFFF { 4 } else if cp <= 0xFFFFF { 5 } else { 6 }
+    let shift = (width - 1) * 4
+    while shift >= 0 {
+        let nib = ((cp >> shift.to_u32()) & 0xF).to_u64()
+        out.push_byte(digits.byte(nib))
+        shift -= 4
+    }
+}
+
+/// Deterministic ASCII mangling for non-ASCII Unicode Rust identifiers (`#133`).
+/// Pure ASCII strings are returned unchanged. Adjacent non-ASCII codepoints are
+/// separated by `_` (e.g. `בחג` -> `u05d1_u05d7_u05d2`).
+pub fn sanitize_unicode_ident(s: str) -> str {
+    let n = s.len()
+    let has_non_ascii = false
+    for k in 0..n {
+        if s.byte(k) >= 128 {
+            has_non_ascii = true
+            break
+        }
+    }
+    if !has_non_ascii {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n * 3)
+    let i: u64 = 0
+    let prev_non_ascii = false
+    let prev_underscore = true
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 128 {
+            if prev_non_ascii && b0 != '_' && is_ascii_ident_byte(b0) {
+                out.push_byte('_')
+            }
+            out.push_byte(b0)
+            prev_non_ascii = false
+            prev_underscore = b0 == '_'
+            i += 1
+            continue
+        }
+        let cp: u32 = 0
+        let step: u64 = 1
+        if b0 >= 0xF0 && i + 3 < n {
+            cp = ((b0.to_u32() & 0x07) << 18)
+                | ((s.byte(i + 1).to_u32() & 0x3F) << 12)
+                | ((s.byte(i + 2).to_u32() & 0x3F) << 6)
+                | (s.byte(i + 3).to_u32() & 0x3F)
+            step = 4
+        } else if b0 >= 0xE0 && i + 2 < n {
+            cp = ((b0.to_u32() & 0x0F) << 12)
+                | ((s.byte(i + 1).to_u32() & 0x3F) << 6)
+                | (s.byte(i + 2).to_u32() & 0x3F)
+            step = 3
+        } else if b0 >= 0xC0 && i + 1 < n {
+            cp = ((b0.to_u32() & 0x1F) << 6) | (s.byte(i + 1).to_u32() & 0x3F)
+            step = 2
+        } else {
+            cp = b0.to_u32()
+            step = 1
+        }
+        if !prev_underscore && out.len() > 0 {
+            out.push_byte('_')
+        }
+        out.push_byte('u')
+        push_hex_lower(mut out, cp)
+        prev_non_ascii = true
+        prev_underscore = false
+        i += step
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Applies `sanitize_unicode_ident` to each `::`-separated segment of a path.
+pub fn sanitize_unicode_path(s: str) -> str {
+    let has_non_ascii = false
+    for k in 0..s.len() {
+        if s.byte(k) >= 128 {
+            has_non_ascii = true
+            break
+        }
+    }
+    if !has_non_ascii {
+        return s.clone()
+    }
+    let parts = s.split("::")
+    let out = std.Vec.with_capacity<str>(parts.len())
+    for part in parts {
+        out.push(sanitize_unicode_ident(part))
+    }
+    std.text.join(out, "::")
+}
+
 pub fn lex(src: str) -> Vec<Token> {
     let n = src.len()
     let cap = n / 4 + 16
     let toks = Vec.with_capacity<Token>(cap)
     let i: u64 = 0
+    // Skip optional UTF-8 BOM
+    if n >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
+        i = 3
+    }
     // Skip Rust shebang line `#!/usr/bin/env ...` (not `#![...]` inner attribute)
-    if n >= 2 && src.byte(0) == '#' && src.byte(1) == '!' && !(n >= 3 && src.byte(2) == '[') {
+    if i + 1 < n && src.byte(i) == '#' && src.byte(i + 1) == '!' && !(i + 2 < n && src.byte(i + 2) == '[') {
         while i < n && src.byte(i) != '\n' {
             i += 1
         }

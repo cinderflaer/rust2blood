@@ -2,7 +2,7 @@ namespace twoblood
 
 pub fn Parser.parse_item(mut p: Parser) -> u32 {
     let start = p.peek().start
-    let (derives, doc) = p.parse_attrs_and_docs()
+    let (derives, doc, cfgs) = p.parse_attrs_and_docs_with_cfgs()
     if p.is_eof() || p.peek_kind() is .RBrace {
         return NO_ID
     }
@@ -11,6 +11,7 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
     let is_unsafe = false
     let is_async = false
     let is_extern = false
+    let abi_span = Span { start: 0, end: 0 }
     loop {
         match p.peek_kind() {
             .KwConst => {
@@ -35,7 +36,7 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                 is_extern = true
                 let _ = p.bump()
                 if p.peek_kind() is .StrLit {
-                    let _ = p.bump()
+                    abi_span = tok_span(p.bump())
                 }
             }
             .Ident => {
@@ -66,7 +67,7 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
             }
         }
     }
-    match p.peek_kind() {
+    let out_item = match p.peek_kind() {
         .KwFn => p.parse_fn_decl(start, vis, derives, doc, is_const, is_unsafe, is_async, is_extern)
         .KwStruct => p.parse_struct_decl(start, vis, derives, doc)
         .KwEnum => p.parse_enum_decl(start, vis, derives, doc)
@@ -98,41 +99,66 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                     path: Span { start: crate_start, end: crate_end }
                     span: p.span_from(start)
                 })
-                return p.ast.push_item(Item { kind: .Use(uid), span: p.span_from(start) })
-            }
-            // Path-based macro item: `crate::thread_local! { ... }`
-            let path = p.parse_path_span()
-            if p.eat(.Bang) {
-                if p.peek_kind() is .Ident {
-                    let _ = p.bump()
+                p.ast.push_item(Item { kind: .Use(uid), span: p.span_from(start) })
+            } else {
+                // Path-based macro item: `crate::thread_local! { ... }`
+                let path = p.parse_path_span()
+                if p.eat(.Bang) {
+                    if p.peek_kind() is .Ident {
+                        let _ = p.bump()
+                    }
+                    match p.peek_kind() {
+                        .LParen => { p.skip_balanced(.LParen, .RParen); p.eat(.Semi) }
+                        .LBracket => { p.skip_balanced(.LBracket, .RBracket); p.eat(.Semi) }
+                        .LBrace => { p.skip_balanced(.LBrace, .RBrace) }
+                        _ => {}
+                    }
+                    p.ast.push_item(Item {
+                        kind: .Unsupported(path)
+                        span: p.span_from(start)
+                    })
+                } else {
+                    p.error_here("unexpected `crate` at item position")
+                    p.skip_to_item_sync()
+                    NO_ID
                 }
-                match p.peek_kind() {
-                    .LParen => { p.skip_balanced(.LParen, .RParen); p.eat(.Semi) }
-                    .LBracket => { p.skip_balanced(.LBracket, .RBracket); p.eat(.Semi) }
-                    .LBrace => { p.skip_balanced(.LBrace, .RBrace) }
-                    _ => {}
-                }
-                return p.ast.push_item(Item {
-                    kind: .Unsupported(path)
-                    span: p.span_from(start)
-                })
             }
-            p.error_here("unexpected `crate` at item position")
-            p.skip_to_item_sync()
-            NO_ID
         }
         .LBrace => {
-            // extern "C" { ... } block
+            // extern "C" { ... } block with structured inner items
             if is_extern {
+                let _ = p.bump()
+                let eitems: Vec<u32> = []
+                while !p.is_eof() && !(p.peek_kind() is .RBrace) {
+                    let before = p.pos
+                    let sub = p.parse_item()
+                    if sub != NO_ID {
+                        if sub.to_u64() < p.ast.items.len() {
+                            match p.ast.items[sub.to_u64()].kind {
+                                .Fn(fid) => {
+                                    if fid.to_u64() < p.ast.fns.len() {
+                                        p.ast.fns[fid.to_u64()].is_extern = true
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        eitems.push(sub)
+                    } else if p.pos == before && !(p.peek_kind() is .RBrace) && !p.is_eof() {
+                        let _ = p.bump()
+                    }
+                }
+                p.expect(.RBrace, "expected `}` after extern block")
+                let erange = p.ast.push_ids(eitems)
+                let esp = p.span_from(start)
+                let item_id = p.ast.push_item(Item { kind: .Unsupported(esp), span: esp })
+                p.ast.extern_blocks.push(ExternBlock { item_id, abi: abi_span, items: erange })
+                item_id
+            } else {
+                p.error_here("unexpected `{` at item position")
                 p.skip_balanced(.LBrace, .RBrace)
-                return p.ast.push_item(Item {
-                    kind: .Unsupported(Span { start, end: p.prev_end() })
-                    span: p.span_from(start)
-                })
+                NO_ID
             }
-            p.error_here("unexpected `{` at item position")
-            p.skip_balanced(.LBrace, .RBrace)
-            NO_ID
         }
         _ => {
             // Contextual `macro name { ... }` / `macro name(...) { ... }` (Macros 2.0)
@@ -145,27 +171,47 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                 if p.peek_kind() is .LBrace {
                     p.skip_balanced(.LBrace, .RBrace)
                 }
-                return p.ast.push_item(Item {
+                p.ast.push_item(Item {
                     kind: .Unsupported(mname)
                     span: p.span_from(start)
                 })
-            }
-            // Contextual `union Name { ... }` item declaration
-            if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "union" && p.peek_kind_at(1) is .Ident {
+            } else if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "union" && p.peek_kind_at(1) is .Ident {
+                // Contextual `union Name<T> { ... }` preserving fields & #[cfg]
                 let _ = p.bump()
                 let uname = p.parse_ident_span()
-                let _ = p.parse_generics()
+                let ugen = p.parse_generics()
                 p.skip_where_clause()
-                if p.peek_kind() is .LBrace {
-                    p.skip_balanced(.LBrace, .RBrace)
+                let ufids: Vec<u32> = []
+                if p.eat(.LBrace) {
+                    while !p.is_eof() && !(p.peek_kind() is .RBrace) {
+                        let fs = p.peek().start
+                        let (_, _, fcfgs) = p.parse_attrs_and_docs_with_cfgs()
+                        if p.peek_kind() is .RBrace {
+                            break
+                        }
+                        let fvis = p.parse_visibility()
+                        let fname = p.parse_ident_span()
+                        p.expect(.Colon, "expected `:` in union field")
+                        let fty = p.parse_type()
+                        let fid = p.ast.fields.len().to_u32()
+                        p.ast.fields.push(FieldDef { vis: fvis, name: fname, ty: fty, span: p.span_from(fs) })
+                        if !fcfgs.is_empty() {
+                            p.ast.record_cfg_spans(1, fid, fcfgs)
+                        }
+                        ufids.push(fid)
+                        if !p.eat(.Comma) {
+                            break
+                        }
+                    }
+                    p.expect(.RBrace, "expected `}` after union fields")
                 }
-                return p.ast.push_item(Item {
-                    kind: .Unsupported(uname)
-                    span: p.span_from(start)
-                })
-            }
-            // Macro invocation at item position (e.g. `macro_rules!`, `bitflags!`, etc.)
-            if Parser.is_path_segment_tok(p.peek_kind()) {
+                let ufields = p.ast.push_ids(ufids)
+                let usp = p.span_from(start)
+                let item_id = p.ast.push_item(Item { kind: .Unsupported(uname), span: usp })
+                p.ast.unions.push(UnionDecl { item_id, vis, derives, name: uname, generics: ugen, fields: ufields, doc, span: usp })
+                item_id
+            } else if Parser.is_path_segment_tok(p.peek_kind()) {
+                // Macro invocation at item position (e.g. `macro_rules!`, `bitflags!`, etc.)
                 let path = p.parse_path_span()
                 if p.eat(.Bang) {
                     if p.peek_kind() is .Ident {
@@ -177,20 +223,26 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                         .LBrace => { p.skip_balanced(.LBrace, .RBrace) }
                         _ => {}
                     }
-                    return p.ast.push_item(Item {
+                    p.ast.push_item(Item {
                         kind: .Unsupported(path)
                         span: p.span_from(start)
                     })
+                } else {
+                    p.error_here("expected item after path")
+                    p.skip_to_item_sync()
+                    NO_ID
                 }
-                p.error_here("expected item after path")
+            } else {
+                p.error_here("expected item")
                 p.skip_to_item_sync()
-                return NO_ID
+                NO_ID
             }
-            p.error_here("expected item")
-            p.skip_to_item_sync()
-            NO_ID
         }
     }
+    if out_item != NO_ID && !cfgs.is_empty() {
+        p.ast.record_cfg_spans(0, out_item, cfgs)
+    }
+    out_item
 }
 
 pub fn Parser.parse_fn_decl(
@@ -365,7 +417,7 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
     if p.eat(.LBrace) {
         while !p.is_eof() && !(p.peek_kind() is .RBrace) {
             let fs = p.peek().start
-            let _ = p.parse_attrs_and_docs()
+            let (_, _, fcfgs) = p.parse_attrs_and_docs_with_cfgs()
             if p.peek_kind() is .RBrace {
                 break
             }
@@ -379,6 +431,9 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
             }
             let fid = p.ast.fields.len().to_u32()
             p.ast.fields.push(FieldDef { vis: fvis, name: fname, ty: fty, span: p.span_from(fs) })
+            if !fcfgs.is_empty() {
+                p.ast.record_cfg_spans(1, fid, fcfgs)
+            }
             fids.push(fid)
             if !p.eat(.Comma) {
                 break
@@ -389,7 +444,7 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
         is_tuple = true
         while !p.is_eof() && !(p.peek_kind() is .RParen) {
             let fs = p.peek().start
-            let _ = p.parse_attrs_and_docs()
+            let (_, _, tcfgs) = p.parse_attrs_and_docs_with_cfgs()
             if p.peek_kind() is .RParen {
                 break
             }
@@ -397,6 +452,9 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
             let fty = p.parse_type()
             let fid = p.ast.fields.len().to_u32()
             p.ast.fields.push(FieldDef { vis: fvis, name: Span { start: fs, end: fs }, ty: fty, span: p.span_from(fs) })
+            if !tcfgs.is_empty() {
+                p.ast.record_cfg_spans(1, fid, tcfgs)
+            }
             fids.push(fid)
             if !p.eat(.Comma) {
                 break
@@ -435,7 +493,7 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
     if p.eat(.LBrace) {
         while !p.is_eof() && !(p.peek_kind() is .RBrace) {
             let vs = p.peek().start
-            let _ = p.parse_attrs_and_docs()
+            let (_, _, vcfgs) = p.parse_attrs_and_docs_with_cfgs()
             if p.peek_kind() is .RBrace {
                 break
             }
@@ -456,7 +514,7 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
                 let fids = Vec.new<u32>()
                 while !p.is_eof() && !(p.peek_kind() is .RBrace) {
                     let fs = p.peek().start
-                    let _ = p.parse_attrs_and_docs()
+                    let (_, _, efcfgs) = p.parse_attrs_and_docs_with_cfgs()
                     if p.peek_kind() is .RBrace {
                         break
                     }
@@ -469,6 +527,9 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
                     }
                     let fid = p.ast.fields.len().to_u32()
                     p.ast.fields.push(FieldDef { vis: fvis, name: fname, ty: fty, span: p.span_from(fs) })
+                    if !efcfgs.is_empty() {
+                        p.ast.record_cfg_spans(1, fid, efcfgs)
+                    }
                     fids.push(fid)
                     if !p.eat(.Comma) {
                         break
@@ -480,6 +541,9 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
             let discr = if p.eat(.Eq) { p.parse_expr(0) } else { NO_ID }
             let vid = p.ast.variants.len().to_u32()
             p.ast.variants.push(VariantDef { name: vname, shape, discr, span: p.span_from(vs) })
+            if !vcfgs.is_empty() {
+                p.ast.record_cfg_spans(2, vid, vcfgs)
+            }
             vids.push(vid)
             if !p.eat(.Comma) {
                 break
@@ -508,7 +572,36 @@ pub fn Parser.parse_trait_decl(mut p: Parser, start: u32, vis: Visibility, doc: 
     let generics = p.parse_generics()
     // Skip supertraits `: SuperA + SuperB`
     if p.eat(.Colon) {
-        while !p.is_eof() && !(p.peek_kind() is .LBrace) && !(p.peek_kind() is .KwWhere) {
+        let angle: u64 = 0
+        let paren: u64 = 0
+        let bracket: u64 = 0
+        while !p.is_eof() {
+            let sk = p.peek_kind()
+            if angle == 0 && paren == 0 && bracket == 0 && (sk is .LBrace || sk is .KwWhere || sk is .Eq || sk is .Semi) {
+                break
+            }
+            match sk {
+                .Lt => { angle += 1 }
+                .Shl => { angle += 2 }
+                .Gt => { if angle > 0 { angle -= 1 } }
+                .Shr => {
+                    if angle == 1 && p.pos < p.toks.len() {
+                        let t = p.toks[p.pos]
+                        p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                        angle = 0
+                        continue
+                    } else if angle >= 2 {
+                        angle -= 2
+                    } else {
+                        angle = 0
+                    }
+                }
+                .LParen => { paren += 1 }
+                .RParen => { if paren > 0 { paren -= 1 } }
+                .LBracket => { bracket += 1 }
+                .RBracket => { if bracket > 0 { bracket -= 1 } }
+                _ => {}
+            }
             let _ = p.bump()
         }
     }
@@ -566,7 +659,7 @@ pub fn Parser.parse_impl_decl(mut p: Parser, start: u32) -> u32 {
     p.expect(.KwImpl, "expected `impl`")
     let generics = p.parse_generics()
     // Optional `!` for negative impls
-    p.eat(.Bang)
+    let is_neg = p.eat(.Bang)
     let first_ty_start = p.peek().start
     let first_ty = p.parse_type()
     let trait_path = Span { start: 0, end: 0 }
@@ -596,6 +689,9 @@ pub fn Parser.parse_impl_decl(mut p: Parser, start: u32) -> u32 {
     let span = p.span_from(start)
     let iid = p.ast.impls.len().to_u32()
     p.ast.impls.push(ImplDecl { generics, trait_path, target_ty, items: range, span })
+    if is_neg {
+        p.ast.neg_impl_ids.push(iid)
+    }
     p.ast.push_item(Item { kind: .Impl(iid), span })
 }
 
@@ -630,7 +726,18 @@ pub fn Parser.parse_type_alias_decl(mut p: Parser, start: u32, vis: Visibility) 
                 .Lt => { angle += 1 }
                 .Shl => { angle += 2 }
                 .Gt => { if angle > 0 { angle -= 1 } }
-                .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+                .Shr => {
+                    if angle == 1 && p.pos < p.toks.len() {
+                        let t = p.toks[p.pos]
+                        p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                        angle = 0
+                        continue
+                    } else if angle >= 2 {
+                        angle -= 2
+                    } else {
+                        angle = 0
+                    }
+                }
                 .LParen => { paren += 1 }
                 .RParen => { if paren > 0 { paren -= 1 } }
                 .LBracket => { bracket += 1 }
@@ -716,14 +823,21 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         if p.eat(.Semi) {
             continue
         }
+        let stmt_cfgs: Vec<Span> = []
         if (p.peek_kind() is .Pound && (p.peek_kind_at(1) is .LBracket || p.peek_kind_at(1) is .Bang)) || p.peek_kind() is .DocComment {
-            let _ = p.parse_attrs_and_docs()
-            continue
+            let (_, _, sc) = p.parse_attrs_and_docs_with_cfgs()
+            stmt_cfgs = sc
+            if p.peek_kind() is .RBrace {
+                break
+            }
         }
         let k = p.peek_kind()
         // `let` statement
         if k is .KwLet {
             let sid = p.parse_let_stmt()
+            if !stmt_cfgs.is_empty() {
+                p.ast.record_cfg_spans(4, sid, stmt_cfgs)
+            }
             stmts.push(sid)
             continue
         }
@@ -764,6 +878,9 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
             let it = p.parse_item()
             if it != NO_ID {
                 let sid = p.ast.push_stmt(Stmt { kind: .Item { item: it }, span: p.ast.items[it.to_u64()].span })
+                if !stmt_cfgs.is_empty() {
+                    p.ast.record_cfg_spans(4, sid, stmt_cfgs)
+                }
                 stmts.push(sid)
                 continue
             }
@@ -776,10 +893,16 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
                 kind: .Expr { expr, has_semi: true }
                 span: p.span_from(es)
             })
+            if !stmt_cfgs.is_empty() {
+                p.ast.record_cfg_spans(4, sid, stmt_cfgs)
+            }
             stmts.push(sid)
             continue
         }
         if p.peek_kind() is .RBrace {
+            if !stmt_cfgs.is_empty() {
+                p.ast.record_cfg_spans(5, expr, stmt_cfgs)
+            }
             tail = expr
             break
         }
@@ -789,6 +912,9 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
                 kind: .Expr { expr, has_semi: false }
                 span: p.span_from(es)
             })
+            if !stmt_cfgs.is_empty() {
+                p.ast.record_cfg_spans(4, sid, stmt_cfgs)
+            }
             stmts.push(sid)
             continue
         }

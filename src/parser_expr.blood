@@ -109,9 +109,19 @@ priv fn Parser.can_start_expr(k: TokKind) -> bool {
 }
 
 pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
+    let expr_cfgs: Vec<Span> = []
     while p.peek_kind() is .Pound && p.peek_kind_at(1) is .LBracket {
-        let _ = p.parse_attrs_and_docs()
+        let (_, _, ec) = p.parse_attrs_and_docs_with_cfgs()
+        for sp in ec { expr_cfgs.push(sp) }
     }
+    let out = p.parse_prefix_expr_inner()
+    if !expr_cfgs.is_empty() {
+        p.ast.record_cfg_spans(5, out, expr_cfgs)
+    }
+    out
+}
+
+priv fn Parser.parse_prefix_expr_inner(mut p: Parser) -> u32 {
     let start = p.peek().start
     let k = p.peek_kind()
     // Labeled loop/while/for/block: `'a: loop { ... }`
@@ -179,16 +189,18 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
         }
         return p.parse_closure_expr(start)
     }
-    // Qualified trait path `<Type as Trait>::Item` or `<<F as Float>::Int as DInt>::H`
+    // Qualified trait path `<Type as Trait>::Item` or `<_>::method` or `<<F as Float>::Int as DInt>::H` (`#131`/`#132`)
     if k is .Lt || k is .Shl {
         let _ = p.eat_angle_lt()
-        let _ = p.parse_type()
-        if p.eat(.KwAs) {
-            let _ = p.parse_type()
+        let self_ty = p.parse_type()
+        let trait_ty = if p.eat(.KwAs) {
+            p.parse_type()
+        } else {
+            NO_ID
         }
         p.eat_angle_gt()
         p.expect(.ColonColon, "expected `::` after `>` in qualified path expression")
-        let _ = p.parse_path_span()
+        let item_sp = p.parse_path_span()
         let full_span = p.span_from(start)
         let turbofish = if p.peek_kind() is .ColonColon && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
             let _ = p.bump()
@@ -196,6 +208,14 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
         } else {
             empty_range()
         }
+        p.ast.qpaths.push(QPath {
+            self_ty
+            trait_ty
+            item: item_sp
+            args: turbofish
+            span: full_span
+            is_type: false
+        })
         return p.ast.push_expr(Expr { kind: .Path { path: full_span, turbofish }, span: p.span_from(start) })
     }
     // Literals
@@ -356,10 +376,12 @@ pub fn Parser.parse_prefix_expr(mut p: Parser) -> u32 {
         if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "gen" {
             let _ = p.bump()
         }
-        let _ = p.eat(.KwMove)
+        let is_move = p.eat(.KwMove)
         if p.peek_kind() is .LBrace {
             let blk = p.parse_block(false)
-            return p.ast.push_expr(Expr { kind: .Unsupported { reason: p.ast.exprs[blk.to_u64()].span }, span: p.span_from(start) })
+            let eid = p.ast.push_expr(Expr { kind: .Unsupported { reason: p.ast.exprs[blk.to_u64()].span }, span: p.span_from(start) })
+            p.ast.async_blocks.push(AsyncBlockInfo { expr_id: eid, body: blk, is_move })
+            return eid
         }
         if p.peek_kind() is .Or || p.peek_kind() is .OrOr {
             let cl = p.parse_closure_expr(start)
@@ -466,7 +488,9 @@ pub fn Parser.parse_postfix(mut p: Parser, init: u32, start: u32) -> u32 {
             let _ = p.bump()
             if p.peek_kind() is .KwAwait {
                 let aw = tok_span(p.bump())
+                let inner = lhs
                 lhs = p.ast.push_expr(Expr { kind: .Unsupported { reason: aw }, span: p.span_from(start) })
+                p.ast.awaits.push(AwaitInfo { expr_id: lhs, inner })
                 continue
             }
             if p.peek_kind() is .IntLit {
@@ -489,7 +513,7 @@ pub fn Parser.parse_postfix(mut p: Parser, init: u32, start: u32) -> u32 {
                 continue
             }
             let name = p.parse_ident_span()
-            let turbofish = if p.peek_kind() is .ColonColon && p.peek_kind_at(1) is .Lt {
+            let turbofish = if p.peek_kind() is .ColonColon && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
                 let _ = p.bump()
                 p.parse_type_args()
             } else {
@@ -826,9 +850,13 @@ pub fn Parser.parse_match_expr(mut p: Parser, start: u32) -> u32 {
     let arms = Vec.new<u32>()
     p.expect(.LBrace, "expected `{` in `match` expression")
     while !p.is_eof() && !(p.peek_kind() is .RBrace) {
-        if (p.peek_kind() is .Pound && (p.peek_kind_at(1) is .LBracket || p.peek_kind_at(1) is .Bang)) || p.peek_kind() is .DocComment {
-            let _ = p.parse_attrs_and_docs()
-            continue
+        let arm_cfgs: Vec<Span> = []
+        while (p.peek_kind() is .Pound && (p.peek_kind_at(1) is .LBracket || p.peek_kind_at(1) is .Bang)) || p.peek_kind() is .DocComment {
+            let (_, _, ac) = p.parse_attrs_and_docs_with_cfgs()
+            for sp in ac { arm_cfgs.push(sp) }
+        }
+        if p.peek_kind() is .RBrace {
+            break
         }
         let a_start = p.peek().start
         let pat = p.parse_pat()
@@ -845,6 +873,9 @@ pub fn Parser.parse_match_expr(mut p: Parser, start: u32) -> u32 {
         let body = p.parse_expr_mode(0, true)
         let aid = p.ast.arms.len().to_u32()
         p.ast.arms.push(MatchArm { pat, guard, body, span: p.span_from(a_start) })
+        if !arm_cfgs.is_empty() {
+            p.ast.record_cfg_spans(3, aid, arm_cfgs)
+        }
         arms.push(aid)
         if !p.eat(.Comma) {
             // Arms ending in a block do not require a trailing comma

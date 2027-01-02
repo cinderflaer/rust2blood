@@ -552,6 +552,56 @@ pub struct Item {
     pub span: Span
 }
 
+@derive(Copy, Eq)
+pub struct QPath {
+    pub self_ty: u32
+    pub trait_ty: u32
+    pub item: Span
+    pub args: IdRange
+    pub span: Span
+    pub is_type: bool
+}
+
+/// target_kind: 0=Item, 1=Field, 2=Variant, 3=Arm, 4=Stmt, 5=Expr
+@derive(Copy, Eq)
+pub struct CfgAttr {
+    pub target_kind: u8
+    pub target_id: u32
+    pub span: Span
+}
+
+@derive(Copy, Eq)
+pub struct AwaitInfo {
+    pub expr_id: u32
+    pub inner: u32
+}
+
+@derive(Copy, Eq)
+pub struct AsyncBlockInfo {
+    pub expr_id: u32
+    pub body: u32
+    pub is_move: bool
+}
+
+@derive(Copy, Eq)
+pub struct ExternBlock {
+    pub item_id: u32
+    pub abi: Span
+    pub items: IdRange
+}
+
+@derive(Copy, Eq)
+pub struct UnionDecl {
+    pub item_id: u32
+    pub vis: Visibility
+    pub derives: DeriveFlags
+    pub name: Span
+    pub generics: IdRange
+    pub fields: IdRange
+    pub doc: Span
+    pub span: Span
+}
+
 pub struct Ast {
     pub src: str
     pub items: Vec<Item>
@@ -577,6 +627,13 @@ pub struct Ast {
     pub generic_params: Vec<GenericParam>
     pub id_pool: Vec<u32>
     pub parse_errors: Vec<str>
+    pub qpaths: Vec<QPath>
+    pub cfg_attrs: Vec<CfgAttr>
+    pub awaits: Vec<AwaitInfo>
+    pub async_blocks: Vec<AsyncBlockInfo>
+    pub extern_blocks: Vec<ExternBlock>
+    pub unions: Vec<UnionDecl>
+    pub neg_impl_ids: Vec<u32>
 }
 
 pub fn Ast.new(move src: str) -> Ast {
@@ -606,7 +663,67 @@ pub fn Ast.new(move src: str) -> Ast {
         generic_params: Vec.with_capacity<GenericParam>(16)
         id_pool: Vec.with_capacity<u32>(est * 2)
         parse_errors: []
+        qpaths: []
+        cfg_attrs: []
+        awaits: []
+        async_blocks: []
+        extern_blocks: []
+        unions: []
+        neg_impl_ids: []
     }
+}
+
+pub fn Ast.find_qpath_by_span(ast: Ast, sp: Span) -> u32 {
+    for i in 0..ast.qpaths.len() {
+        let q = ast.qpaths[i]
+        if q.span.start == sp.start && q.span.end == sp.end {
+            return i.to_u32()
+        }
+    }
+    NO_ID
+}
+
+pub fn Ast.record_cfg_spans(mut ast: Ast, kind: u8, id: u32, spans: Vec<Span>) {
+    for sp in spans {
+        ast.cfg_attrs.push(CfgAttr { target_kind: kind, target_id: id, span: sp })
+    }
+}
+
+pub fn Ast.cfg_spans_for(ast: Ast, kind: u8, id: u32) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for c in ast.cfg_attrs {
+        if c.target_kind == kind && c.target_id == id {
+            out.push(c.span)
+        }
+    }
+    out
+}
+
+pub fn Ast.find_await_inner(ast: Ast, expr_id: u32) -> u32 {
+    for a in ast.awaits {
+        if a.expr_id == expr_id {
+            return a.inner
+        }
+    }
+    NO_ID
+}
+
+pub fn Ast.find_async_block(ast: Ast, expr_id: u32) -> Option<AsyncBlockInfo> {
+    for a in ast.async_blocks {
+        if a.expr_id == expr_id {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+pub fn Ast.is_negative_impl(ast: Ast, impl_id: u32) -> bool {
+    for id in ast.neg_impl_ids {
+        if id == impl_id {
+            return true
+        }
+    }
+    false
 }
 
 pub fn Ast.push_ids(mut ast: Ast, xs: Vec<u32>) -> IdRange {

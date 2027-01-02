@@ -93,3 +93,25 @@ test "lex dotdotdot distinct from dotdot and dotdoteq" {
     assert dotdoteq == 1
     assert dotdotdot == 2
 }
+
+test "sanitize unicode ident and path issue 133" {
+    assert sanitize_unicode_ident("plain_ascii_123") == "plain_ascii_123"
+    assert sanitize_unicode_ident("בחג") == "u05d1_u05d7_u05d2"
+    assert sanitize_unicode_ident("α") == "u03b1"
+    assert sanitize_unicode_ident("αβ") == "u03b1_u03b2"
+    assert sanitize_unicode_ident("foo_α") == "foo_u03b1"
+    assert sanitize_unicode_ident("fooα") == "foo_u03b1"
+    assert sanitize_unicode_ident("αbar") == "u03b1_bar"
+    assert sanitize_unicode_path("Keviyah::בחג") == "Keviyah::u05d1_u05d7_u05d2"
+    assert sanitize_unicode_path("a::b::c") == "a::b::c"
+}
+
+test "lex skips utf8 bom and keeps unicode identifiers" {
+    let src = "\u{feff}pub enum Keviyah { בחג, בשז }"
+    let toks = lex(src)
+    assert toks[0].kind is .KwPub
+    assert toks[1].kind is .KwEnum
+    assert tok_text(src, toks[2]) == "Keviyah"
+    assert toks[4].kind is .Ident
+    assert sanitize_unicode_ident(tok_text(src, toks[4]).to_owned()) == "u05d1_u05d7_u05d2"
+}

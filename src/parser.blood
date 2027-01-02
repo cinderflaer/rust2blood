@@ -182,7 +182,13 @@ pub fn Parser.skip_to_stmt_sync(mut p: Parser) {
 }
 
 pub fn Parser.parse_attrs_and_docs(mut p: Parser) -> (DeriveFlags, Span) {
+    let (flags, doc, _) = p.parse_attrs_and_docs_with_cfgs()
+    (flags, doc)
+}
+
+pub fn Parser.parse_attrs_and_docs_with_cfgs(mut p: Parser) -> (DeriveFlags, Span, Vec<Span>) {
     let flags = empty_derives()
+    let cfgs: Vec<Span> = []
     let doc_start: u32 = NO_ID
     let doc_end: u32 = 0
     while !p.is_eof() {
@@ -199,7 +205,7 @@ pub fn Parser.parse_attrs_and_docs(mut p: Parser) -> (DeriveFlags, Span) {
             // Inner attribute #![...]
             p.eat(.Bang)
             if p.peek_kind() is .LBracket {
-                p.parse_attr_body(mut flags)
+                p.parse_attr_body_with_cfgs(mut flags, mut cfgs)
             }
             continue
         }
@@ -210,10 +216,15 @@ pub fn Parser.parse_attrs_and_docs(mut p: Parser) -> (DeriveFlags, Span) {
     } else {
         Span { start: doc_start, end: doc_end }
     }
-    (flags, doc)
+    (flags, doc, cfgs)
 }
 
 pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
+    let unused_cfgs: Vec<Span> = []
+    p.parse_attr_body_with_cfgs(mut flags, mut unused_cfgs)
+}
+
+priv fn Parser.parse_attr_body_with_cfgs(mut p: Parser, mut flags: DeriveFlags, mut cfgs: Vec<Span>) {
     if !p.eat(.LBracket) {
         return
     }
@@ -274,6 +285,7 @@ pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
             }
             if name == "cfg" && p.eat(.LParen) {
                 let cfg_start = p.peek().start
+                let cfg_end = cfg_start
                 let pdepth: u64 = 1
                 let saw_test = false
                 let saw_other = false
@@ -285,6 +297,9 @@ pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
                         let _ = p.bump()
                     } else if pk is .RParen {
                         pdepth -= 1
+                        if pdepth == 0 {
+                            cfg_end = p.peek().start
+                        }
                         let _ = p.bump()
                     } else if pk is .Ident {
                         let ct = p.bump()
@@ -298,17 +313,19 @@ pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
                         let _ = p.bump()
                     }
                 }
-                let cfg_end = p.prev_end()
+                if cfg_end >= cfg_start {
+                    cfgs.push(Span { start: cfg_start, end: cfg_end })
+                }
                 let cfg_txt = span_str(p.ast.src, Span { start: cfg_start, end: cfg_end })
                 if saw_test && !saw_other {
                     flags.is_cfg_test = true
                 }
                 let cfg_norm = cfg_txt.replace(" ", "").replace("\n", "").replace("\t", "")
-                if cfg_norm == "windows)" || cfg_norm == "not(unix))"
-                    || cfg_norm == "target_os=\"windows\")" || cfg_norm == "target_os=\"macos\")"
-                    || cfg_norm == "target_os=\"ios\")" || cfg_norm == "target_os=\"freebsd\")"
-                    || cfg_norm == "target_os=\"netbsd\")" || cfg_norm == "target_os=\"openbsd\")"
-                    || cfg_norm == "target_os=\"android\")" || cfg_norm == "target_arch=\"wasm32\")" {
+                if cfg_norm == "windows" || cfg_norm == "not(unix)"
+                    || cfg_norm == "target_os=\"windows\"" || cfg_norm == "target_os=\"macos\""
+                    || cfg_norm == "target_os=\"ios\"" || cfg_norm == "target_os=\"freebsd\""
+                    || cfg_norm == "target_os=\"netbsd\"" || cfg_norm == "target_os=\"openbsd\""
+                    || cfg_norm == "target_os=\"android\"" || cfg_norm == "target_arch=\"wasm32\"" {
                     flags.is_non_linux_cfg = true
                 }
                 continue
@@ -571,13 +588,25 @@ pub fn Parser.skip_where_clause(mut p: Parser) {
     let bracket: u64 = 0
     while !p.is_eof() {
         let k = p.peek_kind()
-        if angle == 0 && paren == 0 && bracket == 0 && (k is .LBrace || k is .Semi) {
+        if angle == 0 && paren == 0 && bracket == 0 && (k is .LBrace || k is .Semi || k is .Eq) {
             break
         }
         match k {
             .Lt => { angle += 1 }
+            .Shl => { angle += 2 }
             .Gt => { if angle > 0 { angle -= 1 } }
-            .Shr => { if angle >= 2 { angle -= 2 } else { angle = 0 } }
+            .Shr => {
+                if angle == 1 && p.pos < p.toks.len() {
+                    let t = p.toks[p.pos]
+                    p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                    angle = 0
+                    continue
+                } else if angle >= 2 {
+                    angle -= 2
+                } else {
+                    angle = 0
+                }
+            }
             .LParen => { paren += 1 }
             .RParen => { if paren > 0 { paren -= 1 } }
             .LBracket => { bracket += 1 }
@@ -586,6 +615,78 @@ pub fn Parser.skip_where_clause(mut p: Parser) {
         }
         let _ = p.bump()
     }
+}
+
+priv fn Parser.consume_trait_obj_bounds_tail(mut p: Parser, start: u32, is_dyn: bool) -> u32 {
+    let end = p.prev_end()
+    while p.eat(.Plus) {
+        if p.peek_kind() is .Pound {
+            let _ = p.parse_attrs_and_docs()
+        }
+        if p.peek_kind() is .Lifetime {
+            end = p.bump().end
+            continue
+        }
+        if p.peek_kind() is .KwUse && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
+            p.skip_use_capturing_bound()
+            end = p.prev_end()
+            continue
+        }
+        let _ = p.eat(.Question)
+        if p.peek_kind() is .Tilde && p.peek_kind_at(1) is .KwConst {
+            let _ = p.bump()
+            let _ = p.bump()
+        }
+        if p.peek_kind() is .LBracket && p.peek_kind_at(1) is .KwConst && p.peek_kind_at(2) is .RBracket {
+            let _ = p.bump()
+            let _ = p.bump()
+            let _ = p.bump()
+        }
+        if p.peek_kind() is .KwFor && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
+            let _ = p.bump()
+            let _ = p.parse_generics()
+        }
+        let angle: u64 = 0
+        let paren: u64 = 0
+        let bracket: u64 = 0
+        while !p.is_eof() {
+            let tk = p.peek_kind()
+            if angle == 0 && paren == 0 && bracket == 0 {
+                if tk is .Plus || tk is .Comma || tk is .RParen || tk is .RBracket || tk is .RBrace || tk is .LBrace || tk is .Semi || tk is .Gt || tk is .Shr || tk is .Eq || tk is .Or || tk is .KwWhere {
+                    break
+                }
+            }
+            match tk {
+                .Lt => { angle += 1 }
+                .Shl => { angle += 2 }
+                .Gt => { if angle > 0 { angle -= 1 } }
+                .Shr => {
+                    if angle == 1 && p.pos < p.toks.len() {
+                        let t = p.toks[p.pos]
+                        p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                        end = t.start + 1
+                        angle = 0
+                        continue
+                    } else if angle >= 2 {
+                        angle -= 2
+                    } else {
+                        angle = 0
+                    }
+                }
+                .LParen => { paren += 1 }
+                .RParen => { if paren > 0 { paren -= 1 } }
+                .LBracket => { bracket += 1 }
+                .RBracket => { if bracket > 0 { bracket -= 1 } }
+                _ => {}
+            }
+            end = p.bump().end
+        }
+    }
+    let e = if end < start { start } else { end }
+    p.ast.push_ty(Ty {
+        kind: .TraitObj { is_dyn, bound: Span { start, end: e } }
+        span: Span { start, end: e }
+    })
 }
 
 pub fn Parser.parse_type_args(mut p: Parser) -> IdRange {
@@ -604,11 +705,16 @@ pub fn Parser.parse_type_args(mut p: Parser) -> IdRange {
             }
             continue
         }
-        // Associated type binding `Item = u64`
-        if p.peek_kind() is .Ident && p.peek_kind_at(1) is .Eq {
+        // Associated type binding `Item = u64` or associated type bound `Item: Debug + Clone`
+        if p.peek_kind() is .Ident && (p.peek_kind_at(1) is .Eq || p.peek_kind_at(1) is .Colon) {
             let _ = p.bump()
+            let is_bound = p.peek_kind() is .Colon
             let _ = p.bump()
+            let t_start = p.peek().start
             let t = p.parse_type()
+            if is_bound && p.peek_kind() is .Plus {
+                t = p.consume_trait_obj_bounds_tail(t_start, false)
+            }
             ids.push(t)
             if !p.eat(.Comma) {
                 break
@@ -661,7 +767,12 @@ pub fn Parser.parse_type_args(mut p: Parser) -> IdRange {
             }
             continue
         }
+        let t_start = p.peek().start
         let t = p.parse_type()
+        // Rust 2015/2018 bare trait-object `+` bounds inside generic args: `Box<error::Error + Send + Sync>` (`#125`)
+        if p.peek_kind() is .Plus {
+            t = p.consume_trait_obj_bounds_tail(t_start, false)
+        }
         ids.push(t)
         if !p.eat(.Comma) {
             break
@@ -719,12 +830,17 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
         p.expect(.RBracket, "expected `]` after slice element type")
         return p.ast.push_ty(Ty { kind: .Slice { elem }, span: p.span_from(start) })
     }
-    // Tuple (A, B) or Unit ()
+    // Tuple (A, B), parenthesized trait object (dyn Trait + Send), or Unit ()
     if k is .LParen {
         let _ = p.bump()
         let elems = Vec.new<u32>()
         while !p.is_eof() && !(p.peek_kind() is .RParen) {
-            elems.push(p.parse_type())
+            let es = p.peek().start
+            let et = p.parse_type()
+            if p.peek_kind() is .Plus {
+                et = p.consume_trait_obj_bounds_tail(es, false)
+            }
+            elems.push(et)
             if !p.eat(.Comma) {
                 break
             }
@@ -878,18 +994,67 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
             span: p.span_from(start)
         })
     }
-    // Higher-ranked `for<'a> fn(...)` / `for<'a> Trait`
+    // Higher-ranked `for<'a> fn(...)` / `for<'a> Fn(...) + Send` / `for<'a> Trait`
     if k is .KwFor && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
         let _ = p.bump()
         let _ = p.parse_generics()
+        // Support bare `for<'a> Fn(...) -> R + Send` without `dyn`/`impl`
+        let saved_fn_pos = p.pos
+        let bare_fn_match = false
+        if p.peek_kind() is .Ident {
+            let fname = p.tok_text_view(p.peek())
+            if (fname == "Fn" || fname == "FnMut" || fname == "FnOnce") && p.peek_kind_at(1) is .LParen {
+                bare_fn_match = true
+                let _ = p.bump()
+            }
+        }
+        if !bare_fn_match && Parser.is_path_segment_tok(p.peek_kind()) {
+            let probe = p.parse_path_span()
+            let ptxt = span_str(p.ast.src, probe)
+            if p.peek_kind() is .LParen && (
+                ptxt.ends_with("::Fn") || ptxt.ends_with("::FnMut") || ptxt.ends_with("::FnOnce")
+            ) {
+                bare_fn_match = true
+            } else {
+                p.pos = saved_fn_pos
+            }
+        }
+        if bare_fn_match {
+            let params = Vec.new<u32>()
+            p.expect(.LParen, "expected `(` in callable trait bound")
+            while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                params.push(p.parse_type())
+                if !p.eat(.Comma) {
+                    break
+                }
+            }
+            p.expect(.RParen, "expected `)` in callable trait bound")
+            let ret = if p.eat(.Arrow) { p.parse_type() } else { NO_ID }
+            while p.eat(.Plus) {
+                if p.peek_kind() is .Pound {
+                    let _ = p.parse_attrs_and_docs()
+                }
+                if p.peek_kind() is .Lifetime {
+                    let _ = p.bump()
+                } else if p.peek_kind() is .KwUse && (p.peek_kind_at(1) is .Lt || p.peek_kind_at(1) is .Shl) {
+                    p.skip_use_capturing_bound()
+                } else {
+                    let _ = p.parse_type()
+                }
+            }
+            let range = p.ast.push_ids(params)
+            return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret, is_fn_ptr: false }, span: p.span_from(start) })
+        }
         return p.parse_type()
     }
-    // Qualified trait path type `<T as Trait>::Item` or `<<T as A>::B as C>::D`
+    // Qualified trait path type `<T as Trait>::Item` or `<<T as A>::B as C>::D` (`#132`)
     if k is .Lt || k is .Shl {
         let _ = p.eat_angle_lt()
-        let _ = p.parse_type()
-        if p.eat(.KwAs) {
-            let _ = p.parse_type()
+        let self_ty = p.parse_type()
+        let trait_ty = if p.eat(.KwAs) {
+            p.parse_type()
+        } else {
+            NO_ID
         }
         p.eat_angle_gt()
         p.expect(.ColonColon, "expected `::` after `>` in qualified path type")
@@ -899,7 +1064,16 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
         } else {
             empty_range()
         }
-        return p.ast.push_ty(Ty { kind: .Path { path: tail, args }, span: p.span_from(start) })
+        let full_sp = p.span_from(start)
+        p.ast.qpaths.push(QPath {
+            self_ty
+            trait_ty
+            item: tail
+            args
+            span: full_sp
+            is_type: true
+        })
+        return p.ast.push_ty(Ty { kind: .Path { path: tail, args }, span: full_sp })
     }
     // Path type with optional generic args (or macro call `mac!(...)` / `mac!{...}`)
     if k is .ColonColon || Parser.is_path_segment_tok(k) {
@@ -912,6 +1086,25 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
                 _ => {}
             }
             return p.ast.push_ty(Ty { kind: .Infer, span: p.span_from(start) })
+        }
+        // Bare callable trait object (`FnOnce(A) -> R` inside type args/bounds)
+        let pview = span_text(p.ast.src, path)
+        if p.peek_kind() is .LParen && (
+            pview == "Fn" || pview == "FnMut" || pview == "FnOnce"
+            || pview.ends_with("::Fn") || pview.ends_with("::FnMut") || pview.ends_with("::FnOnce")
+        ) {
+            let params = Vec.new<u32>()
+            p.expect(.LParen, "expected `(` in callable trait type")
+            while !p.is_eof() && !(p.peek_kind() is .RParen) {
+                params.push(p.parse_type())
+                if !p.eat(.Comma) {
+                    break
+                }
+            }
+            p.expect(.RParen, "expected `)` in callable trait type")
+            let ret = if p.eat(.Arrow) { p.parse_type() } else { NO_ID }
+            let range = p.ast.push_ids(params)
+            return p.ast.push_ty(Ty { kind: .FnPtr { params: range, ret, is_fn_ptr: false }, span: p.span_from(start) })
         }
         let args = if p.peek_kind() is .Lt || p.peek_kind() is .Shl {
             p.parse_type_args()

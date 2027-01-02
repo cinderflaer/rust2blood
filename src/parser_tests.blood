@@ -879,3 +879,171 @@ pub fn f(x: i32) -> i32 {
         )?
     }
 }
+
+test "parse issue 125 bare trait object plus bounds in generics and tuples" {
+    let src = """
+type MyResult<T> = result::Result<T, Box<error::Error + Send + Sync>>;
+type MyArc = Arc<Trait + 'static + Send>;
+type MyPair<'a> = (&'a (Read + Write + 'a), Box<FnOnce(&str) -> bool + Send>);
+type Hrtb = Box<for<'a> Fn(&'a u8) -> bool + Send>;
+pub fn cast_add(x: u8) -> u32 {
+    x as u32 + 1
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.type_aliases.len() == 4
+    assert ast.fns.len() == 1
+    // Ensure `x as u32 + 1` remained Binary(Add, Cast(x, u32), 1), not a trait bound
+    let f = ast.fns[0]
+    let blk = ast.exprs[f.body.to_u64()]
+    assert blk.kind is .Block { .. }
+    if blk.kind is .Block { tail, .. } {
+        let te = ast.exprs[tail.to_u64()]
+        assert te.kind is .Binary { op: .Add, .. }
+    }
+}
+
+test "parse issue 124 destructuring assignments" {
+    let src = """
+pub fn destructure(mut sa: &[u8], mut a: i32, mut b: i32, mut s: Pair) {
+    (_, sa) = sa.split_at(1);
+    (a, b) = (b, a);
+    let [x, y] = [1, 2];
+    [a, .., b] = [1, 2, 3];
+    Pair { a, b: _, .. } = s;
+    let _ = (x, y);
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 1
+}
+
+test "parse issue 131 and 132 structured qpaths in types and exprs" {
+    let src = """
+pub fn try_attach<C: Deref, Y: Yokeable>(f: impl FnOnce(&<C as core::ops::Deref>::Target) -> <Y as Yokeable>::Output) {}
+pub fn call_qpath<T>(x: &T) -> usize {
+    let a = <_>::encode_var_ule_len(x);
+    let b = <T as core::fmt::Debug>::fmt(x);
+    a + b
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.qpaths.len() == 4
+    let ty_qpaths: u64 = 0
+    let expr_qpaths: u64 = 0
+    let found_wild = false
+    for q in ast.qpaths {
+        if q.is_type { ty_qpaths += 1 } else { expr_qpaths += 1 }
+        if !q.is_type && q.trait_ty == NO_ID && span_str(ast.src, q.item) == "encode_var_ule_len" {
+            let sty = ast.tys[q.self_ty.to_u64()]
+            if sty.kind is .Infer { found_wild = true }
+        }
+    }
+    assert ty_qpaths == 2
+    assert expr_qpaths == 2
+    assert found_wild
+}
+
+test "parse cfg attrs preserved across items impls fields variants arms stmts" {
+    let src = """
+#[cfg(feature = "alpha")]
+pub struct Foo {
+    #[cfg(unix)]
+    pub x: u32,
+}
+#[cfg(feature = "beta")]
+pub enum Bar {
+    #[cfg(target_os = "linux")]
+    A,
+    B,
+}
+#[cfg(feature = "gamma")]
+impl Foo {
+    #[cfg(debug_assertions)]
+    pub fn f(&self, v: i32) -> i32 {
+        #[cfg(not(test))]
+        let y = v;
+        match y {
+            #[cfg(unix)]
+            0 => 1,
+            _ => 2,
+        }
+    }
+}
+#[cfg(windows)]
+use std::os::windows;
+#[cfg(feature = "delta")]
+const C: u32 = 1;
+#[cfg(feature = "eps")]
+type Alias = u32;
+#[cfg(feature = "zeta")]
+trait Tr {}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.cfg_attrs.len() >= 11
+    let seen_item = false
+    let seen_field = false
+    let seen_variant = false
+    let seen_arm = false
+    let seen_stmt = false
+    for c in ast.cfg_attrs {
+        let txt = span_str(ast.src, c.span)
+        assert !txt.ends_with(")") || txt.ends_with("test)")
+        match c.target_kind {
+            0 => { seen_item = true }
+            1 => { seen_field = true }
+            2 => { seen_variant = true }
+            3 => { seen_arm = true }
+            4 => { seen_stmt = true }
+            _ => {}
+        }
+    }
+    assert seen_item
+    assert seen_field
+    assert seen_variant
+    assert seen_arm
+    assert seen_stmt
+}
+
+test "parse extern blocks unions negative impls async await gats and assoc bounds" {
+    let src = """
+extern "C" {
+    fn malloc(n: usize) -> *mut u8;
+    static errno: i32;
+}
+pub union Word {
+    pub u: u64,
+    pub f: f64,
+}
+impl !Send for Word {}
+pub trait Lending {
+    type Item<'a>: Iterator<Item: Debug + Clone> where Self: 'a;
+}
+pub trait Alias: Clone = Send + Sync;
+pub async fn fetch(x: i32) -> i32 {
+    let fut = async move { x + 1 };
+    fut.await
+}
+pub fn r#type(r#match: *const u8) -> i32 {
+    try { 1 }
+}
+pub fn nested_where<T>() where Option<<T as Iterator>::Item>: Clone {}
+default impl Lending for Word {}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.extern_blocks.len() == 1
+    assert ast.extern_blocks[0].items.len == 2
+    assert ast.unions.len() == 1
+    assert ast.unions[0].fields.len == 2
+    assert ast.neg_impl_ids.len() == 1
+    assert ast.is_negative_impl(ast.neg_impl_ids[0])
+    assert ast.awaits.len() == 1
+    assert ast.async_blocks.len() == 1
+    assert ast.async_blocks[0].is_move
+    assert ast.traits.len() == 2
+}
