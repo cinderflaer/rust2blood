@@ -6500,7 +6500,7 @@ priv fn run_single_crate_into(
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
-) -> (u64, u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+) -> (u64, u64, u64, u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let total_skipped_dev: u64 = 0
     let disabled_feats = Set.new<str>()
     let default_feats = Set.new<str>()
@@ -7022,7 +7022,7 @@ priv fn run_single_crate_into(
         let resolved_code = ws_rewrite_qualified_type_aliases(ws_rewrite_cg_type_args(ws_rewrite_fn_mut_call_args(ws_rewrite_u8_table_shifts(ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs), u8_table_consts), fn_mut_params), sc_cg_structs), sc_qual_aliases, sc_mod_set)
         std.sys.write_text(pending_paths[pi], resolved_code)?
     }
-    (kept_rels.len(), total_translated, total_blocked, total_skipped_dev)
+    (kept_rels.len(), total_translated, total_blocked, total_skipped_dev, sc_cfg_skipped)
 }
 
 pub fn run_workspace(
@@ -7155,6 +7155,7 @@ pub fn run_workspace(
         }
         // Pass 1: build workspace-wide symbol index, explicit `pub use` re-exports, and glob re-exports.
         let total_skipped_dev_ws: u64 = 0
+        let ws_cfg_skipped: Vec<str> = []
         let crate_defs = Map.new<str, Set<str>>()
         let crate_def_lists = Map.new<str, Vec<str>>()
         let crate_enum_variants = Map.new<str, Vec<str>>()
@@ -7222,9 +7223,11 @@ pub fn run_workspace(
             for fi in 0..mrels.len() {
                 let rel = mrels[fi]
                 if !opts.emit_tests && is_test_rs_file(rel) {
+                    ws_cfg_skipped.push("${member_pkgs[i]}/${rel}")
                     continue
                 }
                 if opts.lib_only && m_has_lib && is_bin_rs_file(rel) {
+                    ws_cfg_skipped.push("${member_pkgs[i]}/${rel}")
                     continue
                 }
                 let fabs = std.path.join(msrc_root, rel)
@@ -8879,7 +8882,21 @@ pub fn run_workspace(
                 }
             }
             if ws_emit_members.is_empty() {
-                for wi in 0..member_pkgs.len() { ws_emit_members.push(member_pkgs[wi].clone()) }
+                let err_msg = "no workspace members matched --crates '${opts.crates_filter}'"
+                let rep_empty = WorkspaceReport {
+                    files: [],
+                    total_files: 0,
+                    total_translated: 0,
+                    total_blocked: 0,
+                    check_ok: false,
+                    check_ran: true,
+                    check_output: err_msg,
+                    skipped_dev_dep_items: total_skipped_dev_ws,
+                    missing_deps: ws_missing_deps,
+                    cfg_skipped_files: ws_cfg_skipped,
+                }
+                ws_write_text_fast(std.path.join(out_dir, "translation.json"), format_workspace_report_json(rep_empty))?
+                return rep_empty
             }
         } else {
             for wi in 0..member_pkgs.len() { ws_emit_members.push(member_pkgs[wi].clone()) }
@@ -8945,6 +8962,7 @@ pub fn run_workspace(
             verify_output: verify_output,
             skipped_dev_dep_items: total_skipped_dev_ws,
             missing_deps: ws_missing_deps,
+            cfg_skipped_files: ws_cfg_skipped,
         }
         ws_write_text_fast(std.path.join(out_dir, "translation.json"), format_workspace_report_json(report))?
         return report
@@ -8985,7 +9003,7 @@ pub fn run_workspace(
     let empty_mrx: Vec<str> = []
     let empty_ld: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked, total_skipped_dev) = run_single_crate_into(input_path, out_dir, sc_ns.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked, total_skipped_dev, sc_cfg_skipped) = run_single_crate_into(input_path, out_dir, sc_ns.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
 
     let check_ok: bool = false
     let check_ran: bool = false
@@ -9035,6 +9053,7 @@ pub fn run_workspace(
         verify_output: verify_output,
         skipped_dev_dep_items: total_skipped_dev,
         missing_deps: sc_missing_report,
+        cfg_skipped_files: sc_cfg_skipped,
     }
     let json = format_workspace_report_json(report)
     ws_write_text_fast(std.path.join(out_dir, "translation.json"), move json)?
