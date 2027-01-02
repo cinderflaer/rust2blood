@@ -40,6 +40,7 @@ pub struct WorkspaceFileReport {
     pub parse_error_count: u64
     pub status: str
     pub error: str
+    pub blocked_reasons: Vec<str> = []
 }
 
 pub struct WorkspaceReport {
@@ -1815,6 +1816,14 @@ pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
             out.push_str(", \"error\": ")
             ws_escape_json_into(mut out, f.error)
         }
+        if !f.blocked_reasons.is_empty() {
+            out.push_str(", \"blocked_reasons\": [")
+            for bi in 0..f.blocked_reasons.len() {
+                if bi > 0 { out.push_str(", ") }
+                ws_escape_json_into(mut out, f.blocked_reasons[bi])
+            }
+            out.push_byte(']')
+        }
         out.push_byte('}')
     }
     out.push_str("\n  ]\n}\n")
@@ -2357,7 +2366,10 @@ priv fn ws_collect_mod_files(
         let next_prefix = if prefix.len() == 0 { mod_name.clone() } else { "${prefix}/${mod_name}" }
         let mod_dir = if !(std.sys.Fs.exists(sub_dir)?) && sub_src.contains("macro_rules!") { dir.clone() } else { sub_dir }
         let mod_prefix = if mod_dir == dir { prefix.clone() } else { next_prefix }
+        let sub_excl = Set.new<str>()
+        ws_collect_disabled_mod_names(sub_src, disabled, mut sub_excl)
         for i in 0..sub_mods.len() {
+            if sub_excl.contains(sub_mods[i].name) { continue }
             ws_collect_mod_files(mod_dir, mod_prefix, sub_mods[i], disabled, mut seen, mut out_rel, mut included_rels)?
         }
     } else if (std.sys.Fs.exists(nested_abs)?) && !ws_contains(seen, nested_rel) {
@@ -2370,7 +2382,10 @@ priv fn ws_collect_mod_files(
         let _ = inc_visit.insert(ws_normalize_rel_path(nested_abs))
         ws_collect_included_rel_paths(sub_src, sub_dir, next_prefix, disabled, mut included_rels, mut inc_visit, 0)?
         let sub_mods = ws_extract_mod_decls_with_paths_ex(sub_src, disabled)
+        let sub_excl = Set.new<str>()
+        ws_collect_disabled_mod_names(sub_src, disabled, mut sub_excl)
         for i in 0..sub_mods.len() {
+            if sub_excl.contains(sub_mods[i].name) { continue }
             ws_collect_mod_files(sub_dir, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel, mut included_rels)?
         }
     }
@@ -4710,6 +4725,108 @@ priv fn ws_strip_toml_header(t: str) -> str {
     }
 }
 
+priv fn ws_effective_enabled_features(cargo_txt: str, opts: WorkspaceOptions) -> Set<str> {
+    let enabled = Set.new<str>()
+    if !opts.no_default_features {
+        let defs = ws_parse_cargo_default_features(cargo_txt)
+        for df in defs.items_view() {
+            let _ = enabled.insert(df.clone())
+        }
+    }
+    if !opts.features.trim().is_empty() {
+        for fp in opts.features.split(",") {
+            let ft = fp.trim()
+            if !ft.is_empty() {
+                let _ = enabled.insert(ft)
+            }
+        }
+    }
+    enabled
+}
+
+pub fn ws_parse_cargo_required_deps(cargo_toml: str, enabled_feats: Set<str>) -> Vec<str> {
+    let deps: Vec<str> = []
+    let seen = Set.new<str>()
+    let optional_deps = Set.new<str>()
+    let in_deps = false
+    let cur_tbl_dep = ""
+    let lines = cargo_toml.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        let hdr = ws_strip_toml_header(t)
+        if !hdr.is_empty() {
+            in_deps = hdr == "[dependencies]"
+            cur_tbl_dep = ""
+            if hdr.starts_with("[dependencies.") && hdr.len() > 15 {
+                let sv: view str = hdr[14..(hdr.len() - 1)]
+                let norm = ws_sanitize_unit_name(sv.trim())
+                if !norm.is_empty() {
+                    cur_tbl_dep = norm.clone()
+                    if !seen.contains(norm) {
+                        seen.insert(norm.clone())
+                        deps.push(norm)
+                    }
+                }
+            }
+            continue
+        }
+        if !cur_tbl_dep.is_empty() {
+            if t.starts_with("optional") {
+                let eq_o = t.find("=") catch { NotFound => t.len() }
+                if eq_o + 1 < t.len() {
+                    let rv: view str = t[(eq_o + 1)..t.len()]
+                    if rv.trim().starts_with("true") {
+                        let _ = optional_deps.insert(cur_tbl_dep.clone())
+                    }
+                }
+            }
+            continue
+        }
+        if !in_deps {
+            continue
+        }
+        let eq_pos = t.find("=") catch { NotFound => t.len() }
+        if eq_pos >= t.len() {
+            continue
+        }
+        let lhs_v: view str = t[0..eq_pos]
+        let rhs_v: view str = t[(eq_pos + 1)..t.len()]
+        let lhs = lhs_v.trim()
+        let rhs = rhs_v.trim()
+        let dot_pos = lhs.find(".") catch { NotFound => lhs.len() }
+        let name_v: view str = lhs[0..dot_pos]
+        let raw_name = name_v.trim()
+        if raw_name.is_empty() {
+            continue
+        }
+        let norm = raw_name.replace("-", "_")
+        if dot_pos < lhs.len() {
+            let field_v: view str = lhs[(dot_pos + 1)..lhs.len()]
+            if field_v.trim() == "optional" && rhs.starts_with("true") {
+                let _ = optional_deps.insert(norm.clone())
+            }
+        } else if rhs.contains("optional") && (rhs.contains("optional = true") || rhs.contains("optional=true")) {
+            let _ = optional_deps.insert(norm.clone())
+        }
+        if !seen.contains(norm) {
+            seen.insert(norm.clone())
+            deps.push(norm)
+        }
+    }
+    let out: Vec<str> = []
+    for di in 0..deps.len() {
+        let d = deps[di]
+        if optional_deps.contains(d) && !enabled_feats.contains(d) && !enabled_feats.contains(d.replace("_", "-")) {
+            continue
+        }
+        out.push(d.clone())
+    }
+    out
+}
+
 pub fn ws_parse_cargo_deps(cargo_toml: str) -> Vec<str> {
     let deps: Vec<str> = []
     let seen = Set.new<str>()
@@ -5285,6 +5402,12 @@ pub fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys.
             ws_sort_strs(mut members)
             return members
         }
+        // A single-package Cargo.toml without [workspace] must never crawl nested example/test crates.
+        let has_pkg = content.contains("[package]")
+        let has_ws = content.contains("[workspace]")
+        if has_pkg && !has_ws {
+            return members
+        }
     }
     if std.sys.Fs.exists(std.path.join(root_dir, "src"))? {
         return members
@@ -5354,7 +5477,7 @@ priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
 priv fn ws_run_blood_check(out_dir: str, blood_bin: str) -> (bool, str) needs { std.sys.Process } {
     let bin = if blood_bin.trim().is_empty() { "blood" } else { blood_bin.trim() }
     let cmd = std.sys.command(bin)
-    cmd.args = ["--db", ".blood-db", "check"]
+    cmd.args = ["--db", ".blood-db", "check", "--all-errors"]
     cmd.cwd = out_dir.clone()
     let ok = true
     let msg = try {
@@ -6456,6 +6579,13 @@ priv fn ws_emit_slice_bucket(move jobs: Vec<SliceEmitJob>) -> Vec<RawEmittedFile
             } else {
                 ""
             }
+            let blocked_rs: Vec<str> = []
+            for di in 0..result.diagnostics.len() {
+                let dline = result.diagnostics[di].trim()
+                if !dline.is_empty() && !ws_contains(blocked_rs, dline) {
+                    blocked_rs.push(dline)
+                }
+            }
             out.push(RawEmittedFile {
                 member_idx: job.member_idx,
                 file_idx: sf.file_idx,
@@ -6474,6 +6604,7 @@ priv fn ws_emit_slice_bucket(move jobs: Vec<SliceEmitJob>) -> Vec<RawEmittedFile
                     parse_error_count: result.parse_errors.len(),
                     status,
                     error: first_err,
+                    blocked_reasons: blocked_rs,
                 },
             })
         })
@@ -6521,7 +6652,7 @@ priv fn run_single_crate_into(
         }
         let ctxt_meta = std.sys.Fs.read_text(cargo_path)?
         sc_pkg_version = ws_parse_cargo_crate_version(ctxt_meta)
-        let raw_cdeps = ws_parse_cargo_deps(ctxt_meta)
+        let raw_cdeps = ws_parse_cargo_required_deps(ctxt_meta, ws_effective_enabled_features(ctxt_meta, opts))
         let miss_seen = Set.new<str>()
         for cdi in 0..raw_cdeps.len() {
             let cdn = ws_sanitize_unit_name(raw_cdeps[cdi])
@@ -7006,6 +7137,13 @@ priv fn run_single_crate_into(
         } else {
             ""
         }
+        let sc_blocked_rs: Vec<str> = []
+        for di in 0..result.diagnostics.len() {
+            let dline = result.diagnostics[di].trim()
+            if !dline.is_empty() && !ws_contains(sc_blocked_rs, dline) {
+                sc_blocked_rs.push(dline)
+            }
+        }
         reports.push(WorkspaceFileReport {
             unit: unit.clone(),
             rel_path: rel.clone(),
@@ -7016,6 +7154,7 @@ priv fn run_single_crate_into(
             parse_error_count: result.parse_errors.len(),
             status: status,
             error: first_err,
+            blocked_reasons: sc_blocked_rs,
         })
     }
     for pi in 0..pending_paths.len() {
@@ -7152,6 +7291,78 @@ pub fn run_workspace(
                 vq = next_vq
                 if vq.is_empty() { break }
             }
+        }
+        // Real `--crates` filter: prune `members` + parallel arrays BEFORE Pass 1 so unselected
+        // crates are never parsed, translated, written, reported, or dep-warned.
+        if !opts.crates_filter.trim().is_empty() {
+            let want_cf = Set.new<str>()
+            for cp in opts.crates_filter.split(",") {
+                let ct = ws_sanitize_unit_name(cp.trim())
+                if !ct.is_empty() { let _ = want_cf.insert(ct) }
+            }
+            let keep_cf = Set.new<str>()
+            let q_cf: Vec<str> = []
+            for wi in 0..member_pkgs.len() {
+                if want_cf.contains(member_pkgs[wi]) && !keep_cf.contains(member_pkgs[wi]) {
+                    let _ = keep_cf.insert(member_pkgs[wi].clone())
+                    q_cf.push(member_pkgs[wi].clone())
+                }
+            }
+            let idx_by_pkg = Map.new<str, u64>()
+            for wi in 0..member_pkgs.len() {
+                idx_by_pkg.insert(member_pkgs[wi].clone(), wi)
+            }
+            let qi_cf: u64 = 0
+            while qi_cf < q_cf.len() {
+                let cur_p = q_cf[qi_cf]
+                qi_cf += 1
+                if idx_by_pkg.get_view(cur_p) is .Some(ci) && ci < member_raw_deps.len() {
+                    for di in 0..member_raw_deps[ci].len() {
+                        let dn = ws_sanitize_unit_name(member_raw_deps[ci][di])
+                        if member_set.contains(dn) && !keep_cf.contains(dn) {
+                            let _ = keep_cf.insert(dn.clone())
+                            q_cf.push(dn)
+                        }
+                    }
+                }
+            }
+            if keep_cf.is_empty() {
+                let err_msg = "no workspace members matched --crates '${opts.crates_filter}'"
+                let rep_empty = WorkspaceReport {
+                    files: [],
+                    total_files: 0,
+                    total_translated: 0,
+                    total_blocked: 0,
+                    check_ok: false,
+                    check_ran: true,
+                    check_output: err_msg,
+                }
+                ws_write_text_fast(std.path.join(out_dir, "translation.json"), format_workspace_report_json(rep_empty))?
+                return rep_empty
+            }
+            let fm: Vec<str> = []
+            let f_abs: Vec<str> = []
+            let f_pkgs: Vec<str> = []
+            let f_vers: Vec<str> = []
+            let f_deps: Vec<Vec<str>> = []
+            let f_set = Set.new<str>()
+            for wi in 0..member_pkgs.len() {
+                if keep_cf.contains(member_pkgs[wi]) {
+                    fm.push(members[wi].clone())
+                    f_abs.push(member_abs_paths[wi].clone())
+                    f_pkgs.push(member_pkgs[wi].clone())
+                    let mv = if wi < member_versions.len() { member_versions[wi].clone() } else { "0.1.0" }
+                    f_vers.push(mv)
+                    f_deps.push(member_raw_deps[wi].clone())
+                    let _ = f_set.insert(member_pkgs[wi].clone())
+                }
+            }
+            members = fm
+            member_abs_paths = f_abs
+            member_pkgs = f_pkgs
+            member_versions = f_vers
+            member_raw_deps = f_deps
+            member_set = f_set
         }
         // Pass 1: build workspace-wide symbol index, explicit `pub use` re-exports, and glob re-exports.
         let total_skipped_dev_ws: u64 = 0
@@ -8837,9 +9048,13 @@ pub fn run_workspace(
         }
         let ws_missing_deps: Vec<str> = []
         let ws_miss_seen = Set.new<str>()
-        for wi in 0..member_raw_deps.len() {
-            for di in 0..member_raw_deps[wi].len() {
-                let dnm = ws_sanitize_unit_name(member_raw_deps[wi][di])
+        for wi in 0..member_abs_paths.len() {
+            let mc_path = std.path.join(member_abs_paths[wi], "Cargo.toml")
+            if !(std.sys.Fs.exists(mc_path)?) { continue }
+            let mc_txt = std.sys.Fs.read_text(mc_path)?
+            let req_deps = ws_parse_cargo_required_deps(mc_txt, ws_effective_enabled_features(mc_txt, opts))
+            for di in 0..req_deps.len() {
+                let dnm = ws_sanitize_unit_name(req_deps[di])
                 if !dnm.is_empty() && !member_set.contains(dnm) && !ws_miss_seen.contains(dnm) {
                     let _ = ws_miss_seen.insert(dnm.clone())
                     ws_missing_deps.push(dnm)
@@ -8847,61 +9062,7 @@ pub fn run_workspace(
             }
         }
         ws_sort_strs(mut ws_missing_deps)
-        let ws_emit_members: Vec<str> = []
-        if !opts.crates_filter.trim().is_empty() {
-            let want = Set.new<str>()
-            for cp in opts.crates_filter.split(",") {
-                let ct = ws_sanitize_unit_name(cp.trim())
-                if !ct.is_empty() { let _ = want.insert(ct) }
-            }
-            // Include transitive in-workspace dependencies of selected crates so workspace.blood checks cleanly.
-            let expanded = Set.new<str>()
-            let queue: Vec<str> = []
-            for wi in 0..member_pkgs.len() {
-                if want.contains(member_pkgs[wi]) && !expanded.contains(member_pkgs[wi]) {
-                    let _ = expanded.insert(member_pkgs[wi].clone())
-                    queue.push(member_pkgs[wi].clone())
-                }
-            }
-            let qi: u64 = 0
-            while qi < queue.len() {
-                let cur = queue[qi]
-                qi += 1
-                if dep_graph.get_view(cur) is .Some(ds) {
-                    for di in 0..ds.len() {
-                        if member_set.contains(ds[di]) && !expanded.contains(ds[di]) {
-                            let _ = expanded.insert(ds[di].clone())
-                            queue.push(ds[di].clone())
-                        }
-                    }
-                }
-            }
-            for wi in 0..member_pkgs.len() {
-                if expanded.contains(member_pkgs[wi]) {
-                    ws_emit_members.push(member_pkgs[wi].clone())
-                }
-            }
-            if ws_emit_members.is_empty() {
-                let err_msg = "no workspace members matched --crates '${opts.crates_filter}'"
-                let rep_empty = WorkspaceReport {
-                    files: [],
-                    total_files: 0,
-                    total_translated: 0,
-                    total_blocked: 0,
-                    check_ok: false,
-                    check_ran: true,
-                    check_output: err_msg,
-                    skipped_dev_dep_items: total_skipped_dev_ws,
-                    missing_deps: ws_missing_deps,
-                    cfg_skipped_files: ws_cfg_skipped,
-                }
-                ws_write_text_fast(std.path.join(out_dir, "translation.json"), format_workspace_report_json(rep_empty))?
-                return rep_empty
-            }
-        } else {
-            for wi in 0..member_pkgs.len() { ws_emit_members.push(member_pkgs[wi].clone()) }
-        }
-        ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(ws_emit_members))?
+        ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
         let check_ok = false
         let check_ran = false
         let check_output = ""
@@ -8979,7 +9140,7 @@ pub fn run_workspace(
                 sc_ns = inferred_nm
             }
         }
-        let raw_sc_deps = ws_parse_cargo_deps(sc_ctxt)
+        let raw_sc_deps = ws_parse_cargo_required_deps(sc_ctxt, ws_effective_enabled_features(sc_ctxt, opts))
         let sc_ms = Set.new<str>()
         for di in 0..raw_sc_deps.len() {
             let dn = ws_sanitize_unit_name(raw_sc_deps[di])

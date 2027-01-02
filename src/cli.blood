@@ -457,7 +457,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
         }
         if cfg.do_check {
             let cmd = std.sys.command(cfg.blood_bin)
-            cmd.args = ["--db", ".blood-db", "check"]
+            cmd.args = ["--db", ".blood-db", "check", "--all-errors"]
             cmd.cwd = cfg.out_dir
             let _cr = std.sys.Process.run(cmd) catch {
                 std.sys.IoError { .. } => {
@@ -601,10 +601,14 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             total_parse_errors += report.files[fi].parse_error_count
         }
         let strict_fail = cfg.strict && (report.total_blocked > 0 || total_parse_errors > 0)
+        let crates_nomatch = !cfg.crates_filter.trim().is_empty() && report.total_files == 0 && !report.check_ok
+        if crates_nomatch && !cfg.json && !report.check_output.trim().is_empty() {
+            std.sys.Stdio.eprintln("error: ${report.check_output.trim()}")
+        }
         if strict_fail && !cfg.json {
             std.sys.Stdio.eprintln("error: --strict failed (${report.total_blocked} blocked, ${total_parse_errors} parse errors)")
         }
-        return if strict_fail || (cfg.do_check && !report.check_ok) || (cfg.do_test && (!report.check_ok || !report.test_ok)) || (cfg.do_verify && (!report.check_ok || !report.verify_ok)) { 1 } else { 0 }
+        return if strict_fail || crates_nomatch || (cfg.do_check && !report.check_ok) || (cfg.do_test && (!report.check_ok || !report.test_ok)) || (cfg.do_verify && (!report.check_ok || !report.verify_ok)) { 1 } else { 0 }
     }
 
     if cfg.command == "bench" {

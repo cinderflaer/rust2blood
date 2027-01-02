@@ -6081,3 +6081,77 @@ test "w2d_cfg_skipped_files_and_crates_nomatch" {
         assert rep_ws.check_output.contains("no workspace members matched --crates")
     }
 }
+
+test "w2e_optional_deps_excluded_from_missing_deps" {
+    let cargo = "[package]\nname = \"optdemo\"\nversion = \"0.1.0\"\n[dependencies]\nreq_dep = \"1.0\"\nopt_dep = { version = \"1.0\", optional = true }\n[dependencies.tbl_opt]\nversion = \"2.0\"\noptional = true\n"
+    let none_on = Set.new<str>()
+    let req1 = ws_parse_cargo_required_deps(cargo, none_on)
+    assert req1.len() == 1 && req1[0] == "req_dep"
+
+    let one_on = Set.new<str>()
+    let _ = one_on.insert("opt_dep")
+    let req2 = ws_parse_cargo_required_deps(cargo, one_on)
+    assert req2.len() == 2 && req2[0] == "req_dep" && req2[1] == "opt_dep"
+}
+
+test "w2e_single_package_does_not_crawl_sub_manifests" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/twoblood_w2e_nocrawl"
+        std.sys.Fs.make_dir_all("${base}/src") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${base}/examples/ex1/src") catch { _ => {} }
+        std.sys.write_text("${base}/Cargo.toml", "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/src/lib.rs", "pub fn f() -> u32 { 1 }\n") catch { _ => {} }
+        std.sys.write_text("${base}/examples/ex1/Cargo.toml", "[package]\nname = \"ex1\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${base}/examples/ex1/src/main.rs", "fn main() {}\n") catch { _ => {} }
+        let mems = ws_discover_workspace_members(base) catch { _ => { assert false; return } }
+        assert mems.is_empty()
+    }
+}
+
+test "w2e_nested_cfg_mod_skipped_and_crates_real_filter" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/twoblood_w2e_filter"
+        let in_dir = "${base}/ws"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/keep_c/src/ext") catch { _ => {} }
+        std.sys.Fs.make_dir_all("${in_dir}/skip_c/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"keep_c\", \"skip_c\"]\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/keep_c/Cargo.toml", "[package]\nname = \"keep_c\"\nversion = \"0.1.0\"\n[features]\ndefault = []\nextra = []\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/keep_c/src/lib.rs", "pub mod ext;\npub fn ok() -> u32 { 1 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/keep_c/src/ext/mod.rs", "#[cfg(feature = \"extra\")]\npub mod extra_mod;\npub fn always() -> u32 { 2 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/keep_c/src/ext/extra_mod.rs", "pub fn gated() -> u32 { 3 }\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/skip_c/Cargo.toml", "[package]\nname = \"skip_c\"\nversion = \"0.1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/skip_c/src/lib.rs", "pub fn ignored() -> u32 { 9 }\n") catch { _ => {} }
+
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions { crates_filter: "keep_c", check: true }) catch { _ => { assert false; return } }
+        let skip_exists = std.sys.Fs.exists("${out_dir}/skip_c") catch { _ => true }
+        let extra_exists = std.sys.Fs.exists("${out_dir}/keep_c/src/ext_extra_mod.blood") catch { _ => true }
+        assert !skip_exists
+        assert !extra_exists
+        assert rep.check_ok
+    }
+}
+
+test "w2e_blocked_reasons_in_json" {
+    let rep = WorkspaceReport {
+        files: [WorkspaceFileReport {
+            unit: "u",
+            rel_path: "u.rs",
+            blood_file: "src/u.blood",
+            blood_namespace: "ns",
+            translated_count: 1,
+            blocked_count: 2,
+            parse_error_count: 0,
+            status: "partial",
+            error: "reason one",
+            blocked_reasons: ["reason one", "reason two"],
+        }],
+        total_files: 1,
+        total_translated: 1,
+        total_blocked: 2,
+        check_ok: false,
+        check_output: "",
+    }
+    let j = format_workspace_report_json(rep)
+    assert j.contains("\"blocked_reasons\": [\"reason one\", \"reason two\"]")
+}
