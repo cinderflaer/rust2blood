@@ -15,7 +15,7 @@ Security fixes apply to the latest release on the `main` branch (`v0.1.x`).
 If you discover a security vulnerability (such as arbitrary command injection in CLI/verifier subprocess invocation, path traversal in workspace/bridge generation, or memory safety issues in generated C-ABI bridges):
 
 1. **Do not** disclose the exploit publicly before maintainers can respond.
-2. Open a private GitHub Security Advisory at [cinderflaer/rust2blood/security/advisories/new](https://github.com/cinderflaer/rust2blood/security/advisories/new), or contact the maintainer directly.
+2. Open a private GitHub Security Advisory at [cinderflaer/2blood/security/advisories/new](https://github.com/cinderflaer/2blood/security/advisories/new), or contact the maintainer directly.
 3. Include a minimal reproducer, affected commit SHA or release tag, and impact summary.
 
 We aim to acknowledge reports within 72 hours and ship a fix with a regression test promptly.

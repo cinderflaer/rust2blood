@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 // Multi-file Rust crate and workspace transpiler.
 // Walks a Rust crate (Cargo.toml, src/lib.rs, or flat directory of .rs files),
@@ -2043,7 +2043,7 @@ pub fn ws_expand_includes_ex(
         if !inc_path.is_empty() {
             let inc_abs = ws_normalize_rel_path(std.path.join(file_dir, inc_path))
             if visiting.contains(inc_abs) {
-                out.push_str("// NOTE(rust2blood): skipped cyclic include: ")
+                out.push_str("// NOTE(2blood): skipped cyclic include: ")
                 out.push_str(inc_path)
                 out.push_byte('\n')
                 changed = true

@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 test "lex keywords numbers strings comments" {
     let src = "/// doc\npub fn add(a: i64, b: i64) -> i64 { /* outer /* inner */ */ a + b + 1_000u64 + 0xff }"

@@ -123,12 +123,12 @@ jobs:
           set -eu
           blood check
           blood test
-          blood build --release --opt 3 -o target/rust2blood
-          ./target/rust2blood --version
+          blood build --release --opt 3 -o target/2blood
+          ./target/2blood --version
 
       - name: Smoke-test CLI translation and differential verification
         run: |
           set -eu
-          ./target/rust2blood translate benches/medium_module.rs /tmp/ci-med --package --check --json
-          ./target/rust2blood translate benches/small_numeric.rs /tmp/ci-verify --verify --count 32 --seed 42 --json
-          ./target/rust2blood bench benches/medium_module.rs --iters 50
+          ./target/2blood translate benches/medium_module.rs /tmp/ci-med --package --check --json
+          ./target/2blood translate benches/small_numeric.rs /tmp/ci-verify --verify --count 32 --seed 42 --json
+          ./target/2blood bench benches/medium_module.rs --iters 50

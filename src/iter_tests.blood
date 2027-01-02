@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 priv fn iter_reg_opts() -> TranspileOptions {
     TranspileOptions {

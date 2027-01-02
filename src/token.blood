@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 @derive(Copy, Eq)
 pub struct Span {

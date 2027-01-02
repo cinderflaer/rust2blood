@@ -2,6 +2,12 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.2.0] - Unreleased
+
+### Changed
+- Renamed repository and CLI from `rust2blood` (`cinderflaer/rust2blood`) to **`2blood`** (`cinderflaer/2blood`); Blood package/namespace is `twoblood` (`v0.2.0`, `toolchain: "0.0.30"`) since Blood identifiers cannot start with a digit.
+- Updated CLI `--version` (`2blood 0.2.0 (pure Blood v0.0.30)`), help text, `// TODO(2blood):` diagnostics, `system.conf`, GitHub Actions workflows, docs, and `docs/assets/2blood-header.svg`.
+
 ## [v0.1.14] - 2027-01-02
 
 ### Changed

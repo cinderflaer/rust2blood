@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 priv fn is_ident_start(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128

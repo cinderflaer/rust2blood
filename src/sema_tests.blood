@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 priv fn make_span(src: str, needle: str) -> Span {
     let idx = src.find(needle) catch { NotFound => 0 }

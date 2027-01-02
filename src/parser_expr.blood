@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 priv fn infix_bp(k: TokKind) -> (u32, u32, BinOp, bool) {
     match k {

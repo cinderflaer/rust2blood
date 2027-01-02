@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 priv fn check_items_emitted_pkg(name: str, rust_src: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let opts = TranspileOptions {

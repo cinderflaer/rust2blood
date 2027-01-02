@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 /// Helper to safely fetch an id from `ast.id_pool`.
 priv fn pool_id(ast: Ast, r: IdRange, idx: u32) -> u32 {

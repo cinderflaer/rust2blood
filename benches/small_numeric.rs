@@ -1,4 +1,4 @@
-// Small numeric benchmark module (compatible with ba.py translate, ba.py --ast, and rust2blood).
+// Small numeric benchmark module (compatible with ba.py translate, ba.py --ast, and 2blood).
 
 pub fn add_i32(a: i32, b: i32) -> i32 {
     a + b

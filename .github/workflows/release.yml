@@ -58,17 +58,17 @@ jobs:
           blood check
           blood test
           mkdir -p dist/stage
-          blood build --release --opt 3 -o dist/stage/rust2blood
-          chmod +x dist/stage/rust2blood
-          ./dist/stage/rust2blood --version
+          blood build --release --opt 3 -o dist/stage/2blood
+          chmod +x dist/stage/2blood
+          ./dist/stage/2blood --version
           cp LICENSE README.md dist/stage/
-          tar -C dist/stage -czf "dist/rust2blood-${tag}-${{ matrix.target }}.tar.gz" rust2blood LICENSE README.md
+          tar -C dist/stage -czf "dist/2blood-${tag}-${{ matrix.target }}.tar.gz" 2blood LICENSE README.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rust2blood-${{ matrix.target }}
-          path: dist/rust2blood-*.tar.gz
+          name: 2blood-${{ matrix.target }}
+          path: dist/2blood-*.tar.gz
 
   publish:
     name: Publish GitHub Release
@@ -86,7 +86,7 @@ jobs:
         run: |
           set -eu
           cd dist
-          sha256sum rust2blood-*.tar.gz > SHA256SUMS.txt
+          sha256sum 2blood-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish Release
@@ -94,7 +94,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
-          gh release create "${GITHUB_REF_NAME}" dist/rust2blood-*.tar.gz dist/SHA256SUMS.txt \
+          gh release create "${GITHUB_REF_NAME}" dist/2blood-*.tar.gz dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "rust2blood ${GITHUB_REF_NAME}" \
+            --title "2blood ${GITHUB_REF_NAME}" \
             --generate-notes

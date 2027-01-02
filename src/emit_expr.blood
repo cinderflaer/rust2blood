@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 pub fn emit_block_contents(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32) {
     if expr_id == NO_ID || expr_id.to_u64() >= ast.exprs.len() {

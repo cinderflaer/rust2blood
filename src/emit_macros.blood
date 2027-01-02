@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 priv fn resolve_macro_use_alias(ast: Ast, name: str) -> str {
     for ui in 0..ast.uses.len() {

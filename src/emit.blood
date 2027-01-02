@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 pub struct TranspileOptions {
     pub namespace_name: str = "baport"
@@ -6284,7 +6284,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
 priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl, raw_name: str, blood_name: str, owner_ty: str, owner_generics: IdRange, is_pub: bool, is_abi_numeric: bool, line: u64, reason: str) -> FnReport {
     let clean_reason = sanitize_comment_line(reason)
     ctx.write_indent()
-    ctx.out.push_str("// TODO(rust2blood): ")
+    ctx.out.push_str("// TODO(2blood): ")
     ctx.out.push_str(clean_reason)
     ctx.out.push_byte('\n')
     ctx.write_indent()
@@ -6315,7 +6315,7 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
     ctx.out.push_str(" {\n")
     ctx.indent += 1
     ctx.write_indent()
-    ctx.out.push_str("assert(false) // TODO(rust2blood): ")
+    ctx.out.push_str("assert(false) // TODO(2blood): ")
     ctx.out.push_str(escape_str_content(clean_reason))
     ctx.out.push_byte('\n')
     ctx.indent -= 1
@@ -6487,7 +6487,7 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
             let raw = span_str(ast.src, sp)
             let lines = raw.lines()
             for line in lines {
-                ctx.out.push_str("// TODO(rust2blood): unsupported item: ")
+                ctx.out.push_str("// TODO(2blood): unsupported item: ")
                 ctx.out.push_str(line)
                 ctx.out.push_byte('\n')
             }

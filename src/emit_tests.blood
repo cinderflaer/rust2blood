@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 priv fn default_opts() -> TranspileOptions {
     TranspileOptions {
@@ -138,7 +138,7 @@ test "emit graceful partial stub for async fn" {
     let out = transpile_source(src, default_opts())
     assert(out.translated_count == 1)
     assert(out.blocked_count == 1)
-    assert(out.code.contains("TODO(rust2blood): async fn is not yet supported"))
+    assert(out.code.contains("TODO(2blood): async fn is not yet supported"))
     assert(out.code.contains("pub fn sync_ok() -> i32"))
 }
 

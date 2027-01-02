@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 test "parse functions structs enums impls traits" {
     let src = """

@@ -1,6 +1,6 @@
-namespace rust2blood
+namespace twoblood
 
-// CLI parser and command dispatcher for rust2blood.
+// CLI parser and command dispatcher for 2blood.
 
 pub struct CliArgs {
     pub command: str = ""
@@ -36,18 +36,18 @@ pub struct CliArgs {
 }
 
 pub fn cli_version_text() -> str {
-    "rust2blood 0.1.14 (pure Blood v0.0.30)\n"
+    "2blood 0.2.0 (pure Blood v0.0.30)\n"
 }
 
 pub fn cli_help_text() -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("rust2blood - Pure-Blood Rust-to-Blood transpiler\n\n")
+    out.push_str("2blood - Pure-Blood Rust-to-Blood transpiler\n\n")
     out.push_str("USAGE:\n")
-    out.push_str("  rust2blood translate <SRC> [OUT_DIR] [FLAGS]\n")
-    out.push_str("  rust2blood workspace <DIR_OR_CARGO_TOML> <OUT_DIR> [FLAGS]\n")
-    out.push_str("  rust2blood bridge <SRC> <OUT_DIR> [--batch] [--build]\n")
-    out.push_str("  rust2blood bench <SRC> [--iters N]\n")
-    out.push_str("  rust2blood --version | --help\n\n")
+    out.push_str("  2blood translate <SRC> [OUT_DIR] [FLAGS]\n")
+    out.push_str("  2blood workspace <DIR_OR_CARGO_TOML> <OUT_DIR> [FLAGS]\n")
+    out.push_str("  2blood bridge <SRC> <OUT_DIR> [--batch] [--build]\n")
+    out.push_str("  2blood bench <SRC> [--iters N]\n")
+    out.push_str("  2blood --version | --help\n\n")
     out.push_str("FLAGS:\n")
     out.push_str("  --stdout          Write transpiled Blood source to stdout\n")
     out.push_str("  --namespace NS    Blood namespace name (default: baport)\n")

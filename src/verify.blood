@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 // Differential verifier and native Rust vs Blood latency benchmarker.
 // Compiles Blood staticlib + rustc verify.rs (-C overflow-checks=yes),
@@ -212,7 +212,7 @@ pub fn sample_str(index: u64) -> str {
         0 => "\"\""
         1 => "\"hello\""
         2 => "\"caf\\u{00e9}\""
-        3 => "\"rust2blood\""
+        3 => "\"2blood\""
         4 => "\"a\\nb\\tc\""
         _ => "\"\\u{2603} snowman\""
     }

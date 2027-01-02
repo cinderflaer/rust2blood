@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head benchmark comparing rust2blood vs ba.py translate (--ast)."""
+"""Head-to-head benchmark comparing 2blood vs ba.py translate (--ast)."""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ import time
 
 
 def generate_large_fixture(path: Path, num_fns: int = 200) -> int:
-    lines = ["// Generated large numeric benchmark fixture for rust2blood vs ba.py.\n"]
+    lines = ["// Generated large numeric benchmark fixture for 2blood vs ba.py.\n"]
     for i in range(num_fns):
         lines.append(
             f"""pub fn bench_fn_{i}(a: i64, b: i64) -> i64 {{
@@ -63,7 +63,7 @@ def bench_cmd(name: str, make_cmd, runs: int) -> dict:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--r2b", required=True, help="Path to release rust2blood binary")
+    p.add_argument("--r2b", required=True, help="Path to release 2blood binary")
     p.add_argument(
         "--ba",
         default="/home/cinder/.gemini/config/plugins/blood/skills/blood/scripts/ba.py",
@@ -94,7 +94,7 @@ def main() -> int:
             row = {"fixture": label, "loc": loc, "bytes": size, "tools": []}
             row["tools"].append(
                 bench_cmd(
-                    "rust2blood",
+                    "2blood",
                     lambda tmp, s=str(src): [r2b, "translate", s, str(tmp / "out")],
                     args.runs,
                 )

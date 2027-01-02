@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 test "bridge parses rust signatures and detects batch eligibility" {
     let src = """
@@ -163,8 +163,8 @@ test "cli parses flags for translate, workspace, bridge, and bench" {
     assert cfg.strict
 
     let help = cli_help_text()
-    assert help.contains("rust2blood translate")
-    assert cli_version_text().contains("rust2blood")
+    assert help.contains("2blood translate")
+    assert cli_version_text().contains("2blood")
 
     let bad = parse_cli_args(["translate"])
     assert bad.error.len() > 0

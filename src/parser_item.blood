@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 pub fn Parser.parse_item(mut p: Parser) -> u32 {
     let start = p.peek().start

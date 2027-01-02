@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 pub struct MacroArm {
     pub matcher: Vec<str>

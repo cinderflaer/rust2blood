@@ -1,4 +1,4 @@
-namespace rust2blood
+namespace twoblood
 
 /// Metadata for a analyzed Rust struct definition.
 pub struct StructInfo {
