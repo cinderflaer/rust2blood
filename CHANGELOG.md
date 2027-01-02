@@ -2,6 +2,35 @@
 
 All notable changes to `2blood` (formerly `rust2blood`) are documented in this file.
 
+## [v0.5.0] - 2027-01-02
+
+### Added
+- **Generic trait-method lifting & complete `--rules` overlay wiring (`src/{emit,emit_expr,spec_tables,emit_macros}.blood`, `specs/rust-to-blood.toml`):**
+  - Lifted generic trait methods out of `trait` and `impl Trait` blocks when `!ctx.blood_spec.allow_generic_trait_methods` (cuts `trait_call`/other corpus errors **`41 -> 3`, `-92.7%`**).
+  - Cascading `[skip] items` across matching `struct`/`enum`/`trait` declarations and their `impl` blocks, plus scoped `"Type::method"` skipping.
+  - Extended `--rules` / `rust_spec` lookups to qualified/associated calls (`is_assoc = true`, `{args}` placeholder, wildcard `receiver = "*"` fallback in `lookup_method_map`), `dyn Trait` types (`overlay_rules.type_map`), match-arm `[[const_map]]` (before `_` flattening), and `[[trait_map]]` overlay round-trip support.
+  - Documented `{recv}`, `{0}`, `{args}`, `receiver = "*"`, `is_assoc`, `[[trait_map]]`, and scoped `[skip]` in `dump_overlay_rules_template_toml()`.
+  - Verified Blood `0.0.30` `std.sys.IoError { kind: std.sys.IoKind, path: str }` (`IoKind.Other { code: i32 }`) and added official entries: `std::io::Error::new`, `io::Error::new`, `Result::unwrap_err`, `String::new`, `char::default` (and documented `core::array::from_fn`/`std::array::from_fn` under `[[unsupported]]`).
+- **Agent ergonomics & `mod`-tree / macro scale (`src/{cli,workspace,macro_expand}.blood`):**
+  - `2blood translate <SRC> <OUT> --check` auto-enables `--package`.
+  - `2blood diagnose` ranks `syntax` clusters **first**, attaches `sample_snippet`, and surfaces `cli_error` when `blood check` fails without diagnostics.
+  - `2blood plan` and active `mod`-tree discovery honor `--features`, `--no-default-features`, `--target-os`, `--target-arch`, and `--cfg` (including `any(...)`).
+  - Qualified and `r#`-clean `sourcemap.json` lookup in `diagnose`; recursive `ws_collect_macros_from_item` for inline `mod` `macro_rules!`; raised `me_match_seq` `max_count` (`512 -> 4096`) and `fuel` (`65536 -> 262144`) for `define_keywords!`-scale item macros.
+
+### Fixed
+- **UTF-8-safe truncation (`ws_truncate_utf8`, `src/workspace.blood`):** snapped byte cutoffs (`96` / `120` / `300`) back past `0x80` continuation bytes in `diagnose` normalization, `sample_snippet`, and `cli_error` (`#122` review finding).
+- **Round 5 codegen & hygiene (`src/{emit,emit_expr,emit_macros}.blood`):**
+  - Guarded `.as_str()` stripping on non-`String` user structs (`Alphabet.as_str()`).
+  - Lowered `Result.unwrap_err()` and `str.fmt(f)`; parenthesized struct-literal-headed `match` scrutinees; filtered inline `#[cfg(...)] mod` blocks (preserving `mod tests` when `emit_tests` is enabled).
+  - Escaped Blood keywords (`${r#namespace}`) and flattened `crate.`/`crate::` paths inside `format!`/`write!` interpolation (without touching struct field accesses).
+  - Resolved all 3 `#111` minors: overflow-safe signed `abs_diff`, word-boundary `Display +` check, and single-pass `emit_method_template` placeholder substitution.
+- **Parser regression tests (`src/parser_tests.blood`):** added Wave 5 coverage for turbofish calls, `PatKind.Or` `@` binders (`Ast.find_at_pat_binder`), and nested double-qualified UFCS `ast.qpaths`.
+
+### Verified (`v0.5.0` Release Gate)
+- Pure-Blood source tree (`29` `.blood` files in `src/`, `20` prod files = `76,280` LOC, `9` test files, `0` `.c`/`.h`, `0` `std.Unsafe`) and `@professor` 6-point gate: **PASS** (`0` Blockers, `0` Majors, `0` hardcodes/silent stubs).
+- Colab VM (`blood 0.0.30`): `blood check --all-errors` OK; `blood lint --json` `0` errors; `blood test --all-reaching`: **`621/621` passed** (`0` failed, `0` skipped, `0` refused); `2blood spec validate --json`: **`ok: true`** (`73` type maps, `41` method maps).
+- 14-crate corpus (`v0.4.0` → `v0.5.0`): total errors **`1,133 -> 1,044` (`-89`)**, `other`/trait_call **`41 -> 3` (`-92.7%`)**, `num-traits` `435 -> 372`, `serde_core` `76 -> 57` (`trait_call=0`), `dup=0`, `view_esc=0`, `parse=0`, `itoa` `PASS`.
+
 ## [v0.4.0] - 2027-01-02
 
 ### Added
