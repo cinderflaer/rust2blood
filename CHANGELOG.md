@@ -2,6 +2,33 @@
 
 All notable changes to `2blood` (formerly `rust2blood`) are documented in this file.
 
+## [v0.4.0] - 2027-01-02
+
+### Added
+- **Live `--rules` overlay wiring & `[[macro_map]]` (`src/{spec_tables,emit_macros,emit,emit_expr}.blood`, `specs/rust-to-blood.toml`):**
+  - Added `MacroMapEntry`, `[[macro_map]]` TOML parsing (`action`: `"noop"` -> `{}` | `"emit"` -> `body`), `lookup_overlay_macro(rules, name)`, and `dump_overlay_rules_template_toml()`.
+  - Exposed **`2blood spec dump --rules`** emitting a copy-paste-ready `port-rules.toml` template documenting all overlay sections (`[skip]`, `[[rename]]`, `[[type_map]]`, `[[trait_map]]`, `[[method_map]]`, `[[const_map]]`, `[[macro_map]]`, `[[unsupported]]`, `[[ffi_link]]`).
+  - Wired `overlay_rules.type_map` + `rust_spec` `OsString`/`OsStr` into `emit_type_inner`, `overlay_rules.method_map` (`{recv}`/`$self`/`{N}`/`$N`) into `emit_method_call`, and `overlay_rules.macro_map` into `emit_macro_call` (verified live by `w4d_overlay_rules_end_to_end`).
+  - Added official Rust `core`/`std` spec entries (`std::env::args_os`, `std::ops::{Range, RangeInclusive, Bound}`, `i*/u*::abs_diff`, `i*::rem_euclid`, `std::time::UNIX_EPOCH`; documented `RangeToInclusive` and `BufReader` under `[[unsupported]]`).
+- **Workspace & AST hardening (`src/{ast,parser,workspace,cli}.blood`):**
+  - Added `ast.macro_tys: Vec<MacroTyInfo>` + `Ast.find_macro_ty(ty_id)` for macro invocations inside generic type argument lists (calling `mark_unsupported` instead of leaking raw `!` syntax).
+  - Active `mod`-tree file discovery (skipping orphan and commented-out `.rs` files, falling back only when no `lib.rs`/`main.rs` exists).
+  - Cross-file generic `pub type` aliases with simultaneous single-pass identifier substitution (`ws_subst_idents_simultaneous`) and cross-file `use X as Y` alias resolution.
+  - Bare-call-only sibling-submodule `priv fn` collision mangling (`ws_replace_bare_fn_call_in_line`, leaving `.method()`, `.field`, and local bindings untouched).
+  - Single-file `translate --features` / `--no-default-features` support.
+
+### Fixed
+- **Empty `macro_rules!` & precedence (`src/{macro_expand,emit_macros}.blood`):** `expand_macro_call` now returns `.Some("")` for valid empty expansions (`($($tt:tt)*) => {}`); `emit_macros` checks `lookup_overlay_macro`, `ctx.rust_spec`, and crate-local `macro_rules!` before falling back to unsupported built-in diagnostics.
+- **Multi-line `#[cfg_attr(...)]` attribute skipping (`src/workspace.blood`):** `ws_skip_attr_lines` tracks bracket depth across all 5 attribute-skip sites (resolving `clap_builder/src/builder/arg.rs` `2189:19` dangling attribute parse errors).
+- **Deep emitter & diagnostics fixes (`src/{emit,emit_expr,workspace}.blood`):**
+  - Lowered `rem_euclid`, signed-to-unsigned `abs_diff`, `std::env::args_os` -> `std.os.args()`, `-> impl Display + 'a` -> `str`, `<[T; N]>::try_from(v)` -> `Result.Ok(v)`, tuple-struct param destructuring (`.f0`), width-safe bitwise `!lit`, associated-fn trait-impl trampolines (no `val.` without `self`), generic enum `Self::Variant` -> `.None`, `super::Enum::*` in fn bodies, and `strip_self` / `crate::` flattening in type paths.
+  - Full-template `2blood diagnose` clustering (checking `type_mismatch` before `expected `), accurate `impl` method `source_map` entries (`kind: "method"`), and populated `rust_line` on multi-crate `sourcemap.json`.
+
+### Verified (`v0.4.0` Release Gate)
+- Pure-Blood source tree (`29` `.blood` files in `src/`, `20` prod files = `75,830` LOC, `9` test files, `0` `.c`/`.h`, `0` `std.Unsafe`) and `@professor` 6-point gate: **PASS** (`0` Blockers, `0` Majors, `0` hardcodes/silent stubs).
+- Colab VM (`blood 0.0.30`): `blood check --all-errors` OK; `blood lint --json` `0` errors; `blood test --all-reaching`: **`613/613` passed** (`0` failed, `0` skipped, `0` refused); `2blood spec validate --json`: **`ok: true`** (`73` type maps, `36` method maps); `2blood spec dump --rules`: `RC=0`.
+- Round 4 crates & 14-crate corpus: `chrono` `81 -> 15` diagnostics (`-81.5%`, `parse_err=0`); `clap` `parse_err=0`; 14-crate corpus `1,148 -> 1,133` total (`blocked` `980 -> 948`, `type` `10 -> 5`, `itoa` `PASS`).
+
 ## [v0.3.0] - 2027-01-02
 
 ### Added

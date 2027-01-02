@@ -1,6 +1,6 @@
 Package {
     name: "twoblood"
-    version: "0.3.0"
+    version: "0.4.0"
     toolchain: "0.0.30"
     entry: "twoblood.main"
 }
