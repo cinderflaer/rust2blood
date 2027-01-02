@@ -2481,7 +2481,7 @@ priv fn ws_collect_disabled_mod_names(src: str, disabled: Set<str>, mut excluded
     while i < lines.len() {
         let (cfg_line, next_i) = ws_accumulate_cfg_line(lines, i)
         let cfg_inner = ws_extract_cfg_inner(cfg_line)
-        if !cfg_inner.is_empty() && (ws_cfg_refs_any_feature(cfg_inner) || ws_cfg_has_env_pred(cfg_inner)) && !ws_eval_cfg_expr(cfg_inner, disabled) {
+        if !cfg_inner.is_empty() && (ws_cfg_refs_any_feature(cfg_inner) || ws_cfg_has_env_pred(cfg_inner) || ws_cfg_has_custom_override(cfg_inner, disabled)) && !ws_eval_cfg_expr(cfg_inner, disabled) {
             let j = next_i
             let pending_path = ""
             while j < lines.len() {
@@ -6811,6 +6811,7 @@ priv fn run_single_crate_into(
             ws_collect_toggled_off_features(ltxt, default_feats, mut disabled_feats)
         }
     }
+    ws_apply_cfg_overrides(opts.target_os, opts.target_arch, opts.cfg_flags, mut disabled_feats)
     let (src_root, rel_files) = ws_discover_rs_files_ex(input_path, disabled_feats)?
     let out_src = std.path.join(out_dir, "src")
     std.sys.Fs.make_dir_all(out_src)?
@@ -6978,10 +6979,8 @@ priv fn run_single_crate_into(
                         sc_trait_direct.insert(tkey.clone(), da)
                         sc_trait_supers.insert(tkey, ss)
                     }
-                } else if ik is .Unsupported(_) {
-                    if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, pkg_name.clone(), ws_has_macro_export_attr(ast.src, ast.items[iid.to_u64()].span)) is .Some(mdef) {
-                        sc_macros.push(mdef)
-                    }
+                } else if ik is .Unsupported(_) || ik is .Mod(_) {
+                    ws_collect_macros_from_item(ast, iid, pkg_name.clone(), mut sc_macros)
                 }
             }
         }
@@ -7580,6 +7579,7 @@ pub fn run_workspace(
                     ws_collect_toggled_off_features(mltxt, m_default_feats, mut m_disabled_feats)
                 }
             }
+            ws_apply_cfg_overrides(opts.target_os, opts.target_arch, opts.cfg_flags, mut m_disabled_feats)
             let (msrc_root, mrels) = ws_discover_rs_files_ex(mabs, m_disabled_feats)?
             let m_no_std = false
             for ri0 in 0..mrels.len() {
@@ -7956,10 +7956,8 @@ pub fn run_workspace(
                                     trait_supers.insert(tkey, ss)
                                 }
                             }
-                        } else if ik is .Unsupported(_) {
-                            if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, mpkg.clone(), ws_has_macro_export_attr(ast.src, ast.items[iid.to_u64()].span)) is .Some(mdef) {
-                                macro_list.push(mdef)
-                            }
+                        } else if ik is .Unsupported(_) || ik is .Mod(_) {
+                            ws_collect_macros_from_item(ast, iid, mpkg.clone(), mut macro_list)
                         }
                     }
                 }
@@ -9899,8 +9897,24 @@ priv fn ws_plan_scan_crate(name: str, crate_dir: str, opts: WorkspaceOptions, me
         ws_sort_strs(mut deps)
         ws_sort_strs(mut missing)
     }
+    let plan_dis = Set.new<str>()
+    let plan_defs = Set.new<str>()
+    if std.sys.Fs.exists(cargo_p)? {
+        let ptxt = std.sys.Fs.read_text(cargo_p)?
+        plan_dis = ws_parse_unavailable_features(ptxt, member_set)
+        plan_defs = ws_parse_cargo_default_features(ptxt)
+        let (pef, pdf) = ws_apply_user_features(opts, plan_defs, plan_dis)
+        plan_defs = pef
+        plan_dis = pdf
+        for df_name in ws_parse_cargo_declared_features(ptxt) {
+            if df_name != "default" && df_name != "std" && df_name != "alloc" && !plan_defs.contains(df_name) {
+                let _ = plan_dis.insert(df_name.clone())
+            }
+        }
+    }
+    ws_apply_cfg_overrides(opts.target_os, opts.target_arch, opts.cfg_flags, mut plan_dis)
     let empty_rels: Vec<str> = []
-    let (src_root, rels) = ws_discover_rs_files(crate_dir) catch { _ => (crate_dir.clone(), empty_rels) }
+    let (src_root, rels) = ws_discover_rs_files_ex(crate_dir, plan_dis) catch { _ => (crate_dir.clone(), empty_rels) }
     let total_bytes: u64 = 0
     let unsafe_c: u64 = 0
     let async_c: u64 = 0
@@ -10135,6 +10149,7 @@ pub struct DiagCluster {
     pub fix_category: str
     pub count: u64
     pub sample_message: str
+    pub sample_snippet: str = ""
     pub blood_locs: Vec<str>
     pub rust_locs: Vec<str>
 }
@@ -10145,6 +10160,7 @@ pub struct DiagReport {
     pub total_diagnostics: u64
     pub cluster_count: u64
     pub omitted_clusters: u64
+    pub cli_error: str = ""
     pub clusters: Vec<DiagCluster>
 }
 
@@ -10272,18 +10288,29 @@ priv fn ws_diag_extract_symbol_for_code(code: str, msg: str) -> str {
     ws_diag_normalize_sig(msg)
 }
 
+priv fn ws_diag_norm_file(fp: str) -> str {
+    let s = fp.replace("\\", "/")
+    if s.starts_with("./") && s.len() > 2 {
+        let sv: view str = s[2..s.len()]
+        return sv.to_owned()
+    }
+    s
+}
+
 priv fn ws_diag_lookup_rust_loc(sm_entries: Vec<WsSourceMapEntry>, blood_file: str, blood_line: u64) -> str {
+    let bf = ws_diag_norm_file(blood_file)
     let best_line: u64 = 0
     let best_rust = ""
     let best_sym = ""
     for i in 0..sm_entries.len() {
         let e = sm_entries[i]
         if e.rust_line == 0 { continue }
-        if e.blood_file == blood_file || blood_file.ends_with(e.blood_file) || e.blood_file.ends_with(blood_file) {
+        let ef = ws_diag_norm_file(e.blood_file)
+        if ef == bf || bf.ends_with("/${ef}") || ef.ends_with("/${bf}") || bf.ends_with(ef) || ef.ends_with(bf) {
             if e.blood_line <= blood_line && e.blood_line >= best_line {
                 best_line = e.blood_line
                 best_rust = "${e.rust_file}:${e.rust_line}"
-                best_sym = e.symbol.clone()
+                best_sym = strip_r_hash(e.symbol.clone())
             }
         }
     }
@@ -10387,6 +10414,22 @@ pub fn diagnose_check_output(out_dir: str, check_ok: bool, check_output: str, so
         } else {
             continue
         }
+        let snip = ""
+        let pk = i + 1
+        while pk < lines.len() && pk <= i + 4 {
+            let pt = lines[pk].trim()
+            if pt.starts_with("[") { break }
+            let pipe = pt.find(" | ") catch { NotFound { .. } => pt.len() }
+            if pipe + 3 <= pt.len() {
+                let sv: view str = pt[(pipe + 3)..pt.len()]
+                let cand = sv.trim()
+                if !cand.is_empty() && !cand.starts_with("^") {
+                    snip = if cand.len() > 120 { let c2: view str = cand[0..120]; c2.trim() } else { cand }
+                    break
+                }
+            }
+            pk += 1
+        }
         total_diags += 1
         let sym = ws_diag_extract_symbol_for_code(code, msg)
         let fcat = ws_diag_fix_category(code, msg)
@@ -10396,6 +10439,9 @@ pub fn diagnose_check_output(out_dir: str, check_ok: bool, check_output: str, so
         let key = "${phase}|${code}|${sym}"
         if cluster_map.get_view(key) is .Some(idx) {
             clusters[idx].count += 1
+            if clusters[idx].sample_snippet.is_empty() && !snip.is_empty() {
+                clusters[idx].sample_snippet = snip
+            }
             if !bloc.is_empty() && clusters[idx].blood_locs.len() < 3 && !clusters[idx].blood_locs.contains(bloc) {
                 clusters[idx].blood_locs.push(bloc)
             }
@@ -10414,20 +10460,24 @@ pub fn diagnose_check_output(out_dir: str, check_ok: bool, check_output: str, so
                 fix_category: fcat,
                 count: 1,
                 sample_message: msg,
+                sample_snippet: snip,
                 blood_locs: bls,
                 rust_locs: rls,
             })
         }
     }
-    // Sort descending by count, then symbol for determinism via index permutation (zero-copy).
+    // Sort syntax/parse root-cause errors FIRST, then descending by count, then symbol.
     let order: Vec<u64> = []
     for i in 0..clusters.len() { order.push(i) }
     for i in 0..order.len() {
         for j in (i + 1)..order.len() {
             let ai = order[i]
             let aj = order[j]
-            if clusters[aj].count > clusters[ai].count
-                || (clusters[aj].count == clusters[ai].count && clusters[aj].symbol < clusters[ai].symbol)
+            let a_syn: u8 = if clusters[ai].fix_category == "syntax" { 0 } else { 1 }
+            let b_syn: u8 = if clusters[aj].fix_category == "syntax" { 0 } else { 1 }
+            if b_syn < a_syn
+                || (b_syn == a_syn && clusters[aj].count > clusters[ai].count)
+                || (b_syn == a_syn && clusters[aj].count == clusters[ai].count && clusters[aj].symbol < clusters[ai].symbol)
             {
                 order[i] = aj
                 order[j] = ai
@@ -10451,17 +10501,25 @@ pub fn diagnose_check_output(out_dir: str, check_ok: bool, check_output: str, so
             fix_category: c.fix_category.clone(),
             count: c.count,
             sample_message: c.sample_message.clone(),
+            sample_snippet: c.sample_snippet.clone(),
             blood_locs: bls,
             rust_locs: rls,
         })
     }
     let omitted = if total_clusters > kept.len() { total_clusters - kept.len() } else { 0 }
+    let cli_err = if !check_ok && total_diags == 0 {
+        let ct = check_output.trim()
+        if ct.len() > 300 { let cv: view str = ct[0..300]; cv.trim() } else { ct }
+    } else {
+        ""
+    }
     DiagReport {
         out_dir: out_dir.clone(),
         check_ok: check_ok,
         total_diagnostics: total_diags,
         cluster_count: total_clusters,
         omitted_clusters: omitted,
+        cli_error: cli_err,
         clusters: kept,
     }
 }
@@ -10485,6 +10543,10 @@ pub fn format_diagnose_json(d: DiagReport) -> str {
     out.push_u64(d.cluster_count)
     out.push_str(",\"omitted_clusters\":")
     out.push_u64(d.omitted_clusters)
+    if !d.cli_error.is_empty() {
+        out.push_str(",\"cli_error\":")
+        ws_escape_json_into(mut out, d.cli_error)
+    }
     out.push_str(",\"clusters\":[")
     for i in 0..d.clusters.len() {
         if i > 0 { out.push_str(",") }
@@ -10499,6 +10561,10 @@ pub fn format_diagnose_json(d: DiagReport) -> str {
         ws_escape_json_into(mut out, c.fix_category)
         out.push_str(",\"count\":")
         out.push_u64(c.count)
+        if !c.sample_snippet.is_empty() {
+            out.push_str(",\"sample_snippet\":")
+            ws_escape_json_into(mut out, c.sample_snippet)
+        }
         out.push_str(",\"blood_locs\":[")
         for bi in 0..c.blood_locs.len() { if bi > 0 { out.push_str(",") }; ws_escape_json_into(mut out, c.blood_locs[bi]) }
         out.push_str("],\"rust_locs\":[")
@@ -10513,10 +10579,16 @@ pub fn format_diagnose_text(d: DiagReport) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     let st = if d.check_ok { "ok" } else { "fail" }
     out.push_str("diagnose (${st}): ${d.total_diagnostics} diagnostic(s), ${d.cluster_count} cluster(s) (omitted=${d.omitted_clusters})\n")
+    if !d.cli_error.is_empty() {
+        out.push_str("  cli_error: ${d.cli_error}\n")
+    }
     for i in 0..d.clusters.len() {
         let c = d.clusters[i]
         let rinfo = if !c.rust_locs.is_empty() { " <- ${c.rust_locs[0]}" } else { "" }
         out.push_str("  ${c.count}x [${c.phase}:${c.code}] ${c.symbol} (${c.fix_category})${rinfo}\n")
+        if !c.sample_snippet.is_empty() {
+            out.push_str("     | ${c.sample_snippet}\n")
+        }
     }
     ws_bytes_str(move out)
 }
@@ -11041,6 +11113,26 @@ pub fn ws_apply_crate_type_alias_rules(
         if li + 1 < lines.len() { out.push_byte('\n') }
     }
     ws_bytes_str(move out)
+}
+
+priv fn ws_collect_macros_from_item(ast: Ast, item_id: u32, crate_name: str, mut out: Vec<MacroRuleDef>) {
+    if item_id.to_u64() >= ast.items.len() { return }
+    let it = ast.items[item_id.to_u64()]
+    if it.kind is .Unsupported(_) {
+        if parse_macro_rules_def(ast.src, it.span, crate_name, ws_has_macro_export_attr(ast.src, it.span)) is .Some(mdef) {
+            out.push(mdef)
+        }
+    } else if it.kind is .Mod(mid) && mid.to_u64() < ast.mods.len() {
+        let md = ast.mods[mid.to_u64()]
+        if !md.is_external {
+            for i in 0..md.items.len {
+                let idx = (md.items.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    ws_collect_macros_from_item(ast, ast.id_pool[idx], crate_name, mut out)
+                }
+            }
+        }
+    }
 }
 
 pub fn ws_mangle_colliding_priv_fns_dir(src_dir: str) needs { std.sys.Fs } {

@@ -6446,6 +6446,68 @@ test "w4d_overlay_rules_end_to_end" {
     }
 }
 
+// ===========================================================================
+// Wave 5D: translate --check, diagnose syntax-first + cli_error + snippet,
+//          plan cfg/features, qualified sourcemap, cross-file inline macros
+// ===========================================================================
+
+test "w5d_diagnose_syntax_first_snippet_and_cli_error" {
+    let raw = "[load] rejected unbound_name: A is not bound at ./src/lib.blood:10:1\n[load] rejected unbound_name: A is not bound at ./src/lib.blood:12:1\n[load] rejected syntax_error: expected } at ./src/lib.blood:4:1\n  --> ./src/lib.blood:4:1\n   |\n 4 | let x = (1 + 2\n"
+    let dr = diagnose_check_output("out", false, raw, "", 10)
+    assert dr.cluster_count == 2 && dr.clusters[0].fix_category == "syntax" && dr.clusters[0].sample_snippet.contains("let x = (1 + 2")
+    assert dr.clusters[1].symbol == "A" && dr.clusters[1].count == 2
+    assert dr.cli_error.is_empty()
+
+    let dr_cli = diagnose_check_output("out", false, "error: no package.blood found in directory", "", 10)
+    assert !dr_cli.check_ok && dr_cli.total_diagnostics == 0 && dr_cli.cli_error.contains("no package.blood")
+    assert format_diagnose_json(dr_cli).contains("\"cli_error\":")
+}
+
+test "w5d_plan_cfg_and_features_filtering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("2blood_w5d_plan_") catch { _ => return }
+        let root = tmp.path()
+        let _ = std.sys.Fs.make_dir_all("${root}/src") catch { _ => () }
+        let _ = std.sys.write_text("${root}/Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[features]\ndefault = [\"std\"]\nstd = []\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/src/lib.rs", "#[cfg(any(target_arch = \"wasm32\", feature = \"std\"))]\nmod active;\n#[cfg(target_arch = \"wasm32\")]\nmod wasm_only;\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/src/active.rs", "pub fn a() -> u32 { 1 }\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/src/wasm_only.rs", "pub fn w() -> u32 { 2 }\n") catch { _ => () }
+
+        let p_linux = run_plan(root, WorkspaceOptions { target_arch: "x86_64" }) catch { _ => { let _ = tmp.close() catch { _ => () }; assert false; return } }
+        assert p_linux.crates[0].rs_files == 2
+        let p_wasm = run_plan(root, WorkspaceOptions { target_arch: "wasm32", no_default_features: true }) catch { _ => { let _ = tmp.close() catch { _ => () }; assert false; return } }
+        assert p_wasm.crates[0].rs_files == 3
+        let p_none = run_plan(root, WorkspaceOptions { target_arch: "x86_64", no_default_features: true }) catch { _ => { let _ = tmp.close() catch { _ => () }; assert false; return } }
+        assert p_none.crates[0].rs_files == 1
+
+        let _ = tmp.close() catch { _ => () }
+    }
+}
+
+test "w5d_inline_mod_macro_rules_and_translate_check_pkg" {
+    let rs = "mod inner {\n    macro_rules! mk_val { () => { 42 } }\n}\n"
+    let ast = parse_rust(rs)
+    let mdefs: Vec<MacroRuleDef> = []
+    for i in 0..ast.root_items.len() {
+        ws_collect_macros_from_item(ast, ast.root_items[i], "demo", mut mdefs)
+    }
+    assert mdefs.len() == 1 && mdefs[0].name == "mk_val"
+
+    // translate --check auto-emits package.blood + src/port.blood
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("2blood_w5d_tr_") catch { _ => return }
+        let root = tmp.path()
+        let src_p = "${root}/one.rs"
+        let out_d = "${root}/out"
+        let _ = std.sys.write_text(src_p, "pub fn inc(x: u32) -> u32 { x + 1 }\n") catch { _ => () }
+        let cfg = parse_cli_args(["translate", src_p, out_d.clone(), "--check", "--blood-bin", "false"])
+        let _ = run_translate_captured(cfg)
+        assert std.sys.Fs.exists("${out_d}/package.blood") catch { _ => false }
+        assert std.sys.Fs.exists("${out_d}/src/port.blood") catch { _ => false }
+        let _ = tmp.close() catch { _ => () }
+    }
+}
+
 test "w2f_toml_section_check_and_default_feature_activation" {
     let fake_ws = "[package]\nname = \"solo\"\n# mentions [workspace] in comment\ndescription = \"not a [workspace]\"\n"
     assert ws_has_toml_section(fake_ws, "[package]")

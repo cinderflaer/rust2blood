@@ -90,6 +90,9 @@ pub fn cli_subcommand_help_text(cmd: str) -> str {
         out.push_str("FLAGS:\n")
         out.push_str("  --features LIST         Comma-separated Cargo features\n")
         out.push_str("  --no-default-features   Disable Cargo default features\n")
+        out.push_str("  --target-os OS          Target OS for #[cfg(target_os = ...)] (default: linux)\n")
+        out.push_str("  --target-arch ARCH      Target arch for #[cfg(target_arch = ...)] (default: x86_64)\n")
+        out.push_str("  --cfg KEY[=VAL]         Enable custom #[cfg] predicate (repeatable)\n")
         out.push_str("  --crates LIST           Filter workspace members\n")
         out.push_str("  --json                  Emit schema_version 2 JSON report\n")
         return out.to_str() catch { std.Malformed { .. } => "" }
@@ -491,7 +494,8 @@ pub fn run_translate_captured(cfg: CliArgs) -> (u8, str) needs { std.sys.Host, s
             verify_json = "${vres.report_json}\n"
         }
     } else {
-        let out_file = if cfg.emit_package {
+        let emit_pkg = cfg.emit_package || cfg.do_check
+        let out_file = if emit_pkg {
             let pkg_src = ws_emit_package_blood_for_spec(cfg.namespace_name, "0.1.0", [], true, bspec, ffi_syms, ffi_links)
             std.sys.write_text(std.path.join(cfg.out_dir, "package.blood"), pkg_src) catch {
                 std.sys.IoError { .. } => return (1, "error: failed to write package.blood")
@@ -584,6 +588,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             features: cfg.features.clone(),
             no_default_features: cfg.no_default_features,
             crates_filter: cfg.crates_filter.clone(),
+            target_os: cfg.target_os.clone(),
+            target_arch: cfg.target_arch.clone(),
+            cfg_flags: cfg.cfg_flags.clone(),
         }
         let plan = run_plan(cfg.src, ws_opts) catch {
             std.sys.IoError { .. } => {
