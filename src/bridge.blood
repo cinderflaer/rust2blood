@@ -4888,7 +4888,7 @@ priv fn push_c_proto(mut out: std.bytes.Bytes, f: BridgeFn) {
 priv fn gen_bindings_h(fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str("/* Generated C ABI header by 2blood. */\n")
-    out.push_str("#ifndef RUST2BLOOD_BRIDGE_H\n#define RUST2BLOOD_BRIDGE_H\n\n")
+    out.push_str("#ifndef TWO_BLOOD_BRIDGE_H\n#define TWO_BLOOD_BRIDGE_H\n\n")
     out.push_str("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n")
     out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
     out.push_str("extern int32_t blood_thread_enter(void);\n")

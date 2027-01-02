@@ -66,8 +66,11 @@ def main() -> int:
     p.add_argument("--r2b", required=True, help="Path to release 2blood binary")
     p.add_argument(
         "--ba",
-        default="/home/cinder/.gemini/config/plugins/blood/skills/blood/scripts/ba.py",
-        help="Path to ba.py",
+        default=os.environ.get(
+            "BLOOD_ANYTHING_BA",
+            str(Path.home() / ".gemini/config/plugins/blood/skills/blood/scripts/ba.py"),
+        ),
+        help="Path to ba.py (defaults to $BLOOD_ANYTHING_BA or ~/.gemini/.../ba.py)",
     )
     p.add_argument("--runs", type=int, default=7)
     p.add_argument("--large-fns", type=int, default=200)
