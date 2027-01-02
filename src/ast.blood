@@ -675,10 +675,24 @@ pub struct Ast {
     pub where_bounds: Vec<WhereBound>
     pub cfg_attr_directives: Vec<CfgAttrDirective>
     pub repr_attrs: Vec<ReprAttr>
+    pub line_starts: Vec<u32>
 }
 
 pub fn Ast.new(move src: str) -> Ast {
     let est = src.len() / 16 + 16
+    let line_starts: Vec<u32> = Vec.with_capacity<u32>(src.len() / 32 + 8)
+    line_starts.push(0)
+    let slen = src.len()
+    let li: u64 = 0
+    while li < slen {
+        if src.byte(li) == '\n' {
+            let next_off = li + 1
+            if next_off <= 4_294_967_295 {
+                line_starts.push(next_off.to_u32())
+            }
+        }
+        li += 1
+    }
     Ast {
         src
         items: Vec.with_capacity<Item>(est / 4 + 8)
@@ -715,6 +729,7 @@ pub fn Ast.new(move src: str) -> Ast {
         where_bounds: []
         cfg_attr_directives: []
         repr_attrs: []
+        line_starts
     }
 }
 
@@ -889,6 +904,25 @@ pub fn Ast.repr_attrs_for(ast: Ast, target_kind: u8, target_id: u32) -> Vec<Repr
         }
     }
     out
+}
+
+/// Binary-search O(log N) conversion from UTF-8 byte offset to 1-based line number.
+pub fn Ast.byte_offset_to_line(ast: Ast, offset: u32) -> u32 {
+    let n = ast.line_starts.len()
+    if n == 0 {
+        return 1
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ast.line_starts[mid] <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { 1 } else { lo.to_u32() }
 }
 
 pub fn Ast.push_ids(mut ast: Ast, xs: Vec<u32>) -> IdRange {

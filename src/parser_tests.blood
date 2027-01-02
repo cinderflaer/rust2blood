@@ -1279,3 +1279,26 @@ where
     assert ast.consts.len() == 1
     assert ast.type_aliases.len() == 1
 }
+
+test "ast byte_offset_to_line binary search" {
+    let empty = Ast.new("")
+    assert empty.byte_offset_to_line(0) == 1
+    assert empty.byte_offset_to_line(99) == 1
+
+    let src = "line1\nline2\r\nline3\n"
+    let ast = parse_rust(src)
+    assert ast.line_starts.len() == 4
+    // "line1\n" -> bytes 0..5 inclusive are line 1
+    assert ast.byte_offset_to_line(0) == 1
+    assert ast.byte_offset_to_line(5) == 1
+    // "line2\r\n" -> bytes 6..12 inclusive are line 2
+    assert ast.byte_offset_to_line(6) == 2
+    assert ast.byte_offset_to_line(11) == 2
+    assert ast.byte_offset_to_line(12) == 2
+    // "line3\n" -> bytes 13..18 inclusive are line 3
+    assert ast.byte_offset_to_line(13) == 3
+    assert ast.byte_offset_to_line(18) == 3
+    // Past trailing newline -> line 4
+    assert ast.byte_offset_to_line(19) == 4
+    assert ast.byte_offset_to_line(999) == 4
+}
