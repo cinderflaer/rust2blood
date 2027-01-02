@@ -561,20 +561,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
     if cfg.command == "spec" {
         if cfg.subcommand == "dump" {
             if cfg.spec_dump_rules {
-                let b = std.bytes.Bytes.with_capacity(512)
-                b.push_str("# 2blood port-rules.toml overlay template\n")
-                b.push_str("# Pass via: 2blood workspace <SRC> <OUT> --rules port-rules.toml\n\n")
-                b.push_str("[[type_map]]\nrust = \"my_mod::MyType\"\nblood = \"MyBloodType\"\narity = 0\ndrop_trailing_generics = false\nis_copy = false\nprobe_expr = \"\"\n\n")
-                b.push_str("[[method_map]]\nreceiver = \"str\"\nrust = \"my_helper\"\nblood = \"my_helper\"\ntemplate = \"")
-                b.push_byte('$')
-                b.push_str("self.trim()\"\nmut_self = false\nis_assoc = false\nprobe = \"\"\n\n")
-                b.push_str("[[const_map]]\nrust = \"MY_CONST\"\nblood = \"42\"\n\n")
-                b.push_str("[[macro_map]]\nrust = \"my_log\"\naction = \"noop\"\nbody = \"\"\n\n")
-                b.push_str("[[rename]]\nfrom = \"old_name\"\nto = \"new_name\"\n\n")
-                b.push_str("[[skip_item]]\nname = \"unused_internal\"\n\n")
-                b.push_str("[[ffi_link]]\nname = \"z\"\nkind = \"dylib\"\n")
-                let tpl = b.to_str() catch { std.Malformed { .. } => "" }
-                cli_write_out(tpl) catch { std.sys.IoError { .. } => return 1 }
+                cli_write_out(dump_overlay_rules_template_toml()) catch { std.sys.IoError { .. } => return 1 }
                 return 0
             }
             let (bspec, rspec, overlay, spec_err) = ws_load_active_specs(cfg.blood_spec_path, cfg.rust_spec_path, cfg.rules_path)

@@ -6421,6 +6421,29 @@ test "w4d_multiline_cfg_attr_skip" {
     assert !out.contains("env_only") && !out.contains("deprecated") && out.contains("keep_me")
 }
 
+test "w4d_overlay_rules_end_to_end" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("2blood_w4d_ov_") catch { _ => return }
+        let root = tmp.path()
+        let _ = std.sys.Fs.make_dir_all("${root}/c/src") catch { _ => () }
+        let _ = std.sys.write_text("${root}/c/Cargo.toml", "[package]\nname = \"ovtest\"\nversion = \"0.1.0\"\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/c/src/lib.rs", "pub fn go(x: MyAlias) -> u32 {\n    custom_trace!(\"hi\");\n    x.custom_len()\n}\n") catch { _ => () }
+        let rb = std.bytes.Bytes.with_capacity(256)
+        rb.push_str("[[type_map]]\nrust = \"MyAlias\"\nblood = \"str\"\narity = 0\n\n")
+        rb.push_str("[[method_map]]\nreceiver = \"\"\nrust = \"custom_len\"\nblood = \"len\"\ntemplate = \"")
+        rb.push_byte('$')
+        rb.push_str("self.len()\"\n\n")
+        rb.push_str("[[macro_map]]\nrust = \"custom_trace\"\naction = \"noop\"\nbody = \"\"\n")
+        let rules_txt = rb.to_str() catch { std.Malformed { .. } => "" }
+        let _ = std.sys.write_text("${root}/rules.toml", rules_txt) catch { _ => () }
+        let out_dir = "${root}/out"
+        let _ = run_workspace("${root}/c", out_dir, WorkspaceOptions { rules_path: "${root}/rules.toml" }) catch { _ => { let _ = tmp.close() catch { _ => () }; assert false; return } }
+        let lib_b = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => "" }
+        assert lib_b.contains("x: str") && lib_b.contains(".len()") && !lib_b.contains("custom_trace!")
+        let _ = tmp.close() catch { _ => () }
+    }
+}
+
 test "w2f_toml_section_check_and_default_feature_activation" {
     let fake_ws = "[package]\nname = \"solo\"\n# mentions [workspace] in comment\ndescription = \"not a [workspace]\"\n"
     assert ws_has_toml_section(fake_ws, "[package]")
