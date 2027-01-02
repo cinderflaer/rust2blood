@@ -1,6 +1,6 @@
 # Benchmarks
 
-Head-to-head benchmark suite comparing `rust2blood` (Pure Blood `v0.0.26` release binary) against the Python `ba.py` Rust translator (`translate` and `translate --ast`), plus in-process throughput measurements via `rust2blood bench`.
+Head-to-head benchmark suite comparing `rust2blood` (Pure Blood `v0.0.30` release binary) against the Python `ba.py` Rust translator (`translate` and `translate --ast`), plus in-process throughput measurements via `rust2blood bench`.
 
 ## Fixtures
 

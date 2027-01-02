@@ -2,6 +2,19 @@
 
 All notable changes to `rust2blood` are documented in this file.
 
+## [v0.1.14] - 2027-01-02
+
+### Changed
+- **Blood `v0.0.30` upgrade & release:**
+  - Audited `9c45242` and all manifest/codegen/bridge emitters against Blood `v0.0.30` (`blood rewrite --to 0.0.30 --from 0.0.26`: `0` files changed; `blood rewrite --pass ffi-links`: `0` files changed; zero `pub impl`, zero `pub`/`priv` on `impl` methods, bridge/verify manifests emit `Ffi { symbols: [...] }`).
+  - Added `toolchain: "0.0.30"` to generated root manifests (`cli.blood` `--package`, `workspace.blood` `ws_emit_workspace_blood`, standalone `ws_emit_package_blood`, `ws_emit_verify_package_blood`, `bridge.blood` `gen_package_blood`); omitted `toolchain:` from workspace member `package.blood` files to match Blood `v0.0.30`'s root-only `toolchain` rule.
+  - Bumped `package.blood` and CLI `--version` output to `0.1.14` (`rust2blood 0.1.14 (pure Blood v0.0.30)`).
+  - Updated `README.md`, `CONTRIBUTING.md`, and `benches/README.md` references from `v0.0.26`/`v0.1.13` to `v0.0.30`/`v0.1.14` (and corrected `src/` file count claim to `25` `.blood` files).
+- **Verified `v0.1.14` release gate (Ubuntu 24.04.5 `x86_64`, Blood `v0.0.30`, `clang 19.1.1`, `rustc 1.101.0`):**
+  - `blood check`: `ok: check`; `blood lint --json`: `0` errors (`901` warnings, `49` advice); `blood test --all-reaching`: `537/537` passed (`0` failed, `0` skipped, `0` refused); `blood build --release --opt 3`: OK (`7,549,656` bytes).
+  - CLI smoke gates: `translate benches/medium_module.rs --package --check --json` (`15` translated, `0` blocked, `0` errors); `translate benches/small_numeric.rs --verify --count 32 --seed 42 --json` (`passed:true`, `8` fns, `256` samples); `bridge benches/small_numeric.rs --batch` (valid `package.blood` with `toolchain: "0.0.30"` + `Ffi { symbols }`); `workspace --check --verify` on single-crate Cargo package (`check_ok:true`, `verify_ok:true`, `1` fn verified).
+  - Local `vsection run -c system.conf`: verified `blood 0.0.30`, `rustc 1.101.0`, `clang 21.1.8`.
+
 ## [v0.1.13] - 2026-12-30
 
 ### Fixed

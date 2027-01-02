@@ -4982,11 +4982,14 @@ pub fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys.
     members
 }
 
-priv fn ws_emit_package_blood(name: str, deps: Vec<str>) -> str {
+priv fn ws_emit_package_blood(name: str, deps: Vec<str>, include_toolchain: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("Package {\n    name: \"")
     out.push_str(name)
     out.push_str("\"\n    version: \"0.1.0\"\n")
+    if include_toolchain {
+        out.push_str("    toolchain: \"0.0.30\"\n")
+    }
     if !deps.is_empty() {
         out.push_str("    deps: [\n")
         for i in 0..deps.len() {
@@ -5010,7 +5013,7 @@ priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
         out.push_str(members[i])
         out.push_str("\"\n")
     }
-    out.push_str("    ]\n}\n")
+    out.push_str("    ]\n    toolchain: \"0.0.30\"\n}\n")
     ws_bytes_str(move out)
 }
 
@@ -5060,7 +5063,7 @@ priv fn ws_emit_verify_package_blood(name: str, deps: Vec<str>, symbols: Vec<str
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("Package {\n    name: \"")
     out.push_str(name)
-    out.push_str("\"\n    version: \"0.1.0\"\n")
+    out.push_str("\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n")
     if !deps.is_empty() {
         out.push_str("    deps: [\n")
         for i in 0..deps.len() {
@@ -6228,7 +6231,7 @@ priv fn run_single_crate_into(
     let out_src = std.path.join(out_dir, "src")
     std.sys.Fs.make_dir_all(out_src)?
 
-    let pkg_blood = ws_emit_package_blood(pkg_name, dep_crates.clone())
+    let pkg_blood = ws_emit_package_blood(pkg_name, dep_crates.clone(), true)
     std.sys.write_text(std.path.join(out_dir, "package.blood"), pkg_blood)?
 
     let total_translated: u64 = 0
@@ -8473,7 +8476,7 @@ pub fn run_workspace(
                     }
                 }
             }
-            ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood(mpkg, dep_crates_for_pkg))?
+            ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood(mpkg, dep_crates_for_pkg, false))?
         }
         ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
         let check_ok = false

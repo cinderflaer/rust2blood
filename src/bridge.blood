@@ -4590,7 +4590,7 @@ priv fn gen_package_blood(ns: str, symbols: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("Package {\n    name: \"")
     out.push_str(ns)
-    out.push_str("\"\n    version: \"0.1.0\"\n    ffi: .Some { value: Ffi { symbols: [")
+    out.push_str("\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n    ffi: .Some { value: Ffi { symbols: [")
     for i in 0..symbols.len() {
         if i > 0 {
             out.push_str(", ")

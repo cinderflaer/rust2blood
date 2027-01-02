@@ -36,7 +36,7 @@ pub struct CliArgs {
 }
 
 pub fn cli_version_text() -> str {
-    "rust2blood 0.1.13 (pure Blood v0.0.30)\n"
+    "rust2blood 0.1.14 (pure Blood v0.0.30)\n"
 }
 
 pub fn cli_help_text() -> str {
@@ -392,7 +392,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             }
         } else {
             let out_file = if cfg.emit_package {
-                let pkg_src = "Package {\n    name: \"${cfg.namespace_name}\"\n    version: \"0.1.0\"\n}\n"
+                let pkg_src = "Package {\n    name: \"${cfg.namespace_name}\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n}\n"
                 std.sys.write_text(std.path.join(cfg.out_dir, "package.blood"), pkg_src) catch {
                     std.sys.IoError { .. } => return 1
                 }
