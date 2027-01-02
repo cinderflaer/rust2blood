@@ -389,6 +389,12 @@ pub fn run_translate_captured(cfg: CliArgs) -> (u8, str) needs { std.sys.Host, s
         emit_tests: !cfg.no_tests,
         emit_docs: !cfg.no_docs,
         strict: cfg.strict,
+        blood_spec_toml: ws_read_optional_toml(cfg.blood_spec_path),
+        rust_spec_toml: ws_read_optional_toml(cfg.rust_spec_path),
+        overlay_rules_toml: ws_read_optional_toml(cfg.rules_path),
+        cfg_target_os: cfg.target_os.clone(),
+        cfg_target_arch: cfg.target_arch.clone(),
+        cfg_features: ws_split_features_list(cfg.features),
     }
     let src_copy = src.clone()
     let src_dir = std.path.parent(cfg.src) catch { NotFound { .. } => "." }
@@ -489,7 +495,11 @@ pub fn run_translate_captured(cfg: CliArgs) -> (u8, str) needs { std.sys.Host, s
             std.sys.IoError { .. } => return (1, "error: failed to write ${out_file}")
         }
     }
-    let sm_entries = ws_build_file_sourcemap(cfg.src, rust_for_map, blood_rel, out.code)
+    let sm_entries = if !out.source_map.is_empty() {
+        ws_convert_emit_sourcemap(cfg.src, blood_rel, out.source_map)
+    } else {
+        ws_build_file_sourcemap(cfg.src, rust_for_map, blood_rel, out.code)
+    }
     let _ = std.sys.write_text(std.path.join(cfg.out_dir, "sourcemap.json"), format_sourcemap_json(sm_entries)) catch { _ => () }
     let check_ran = false
     let check_ok = true

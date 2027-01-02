@@ -7123,6 +7123,10 @@ priv fn run_single_crate_into(
         ws_collect_wide_struct_fields_from_ast(parsed_asts[ki], mut sc_wide_ty_fields, mut sc_wide_inits)
     }
     ws_emit_wide_field_entries(sc_wide_ty_fields, sc_wide_inits, mut sc_fn_ret_seen, mut sc_fn_ret_types)
+    let sc_bspec_toml = ws_read_optional_toml(opts.blood_spec_path)
+    let sc_rspec_toml = ws_read_optional_toml(opts.rust_spec_path)
+    let sc_rules_toml = ws_read_optional_toml(opts.rules_path)
+    let sc_cfg_feats = ws_split_features_list(opts.features)
     let crate_t_opts = TranspileOptions {
         namespace_name: pkg_name.clone(),
         emit_tests: opts.emit_tests,
@@ -7143,6 +7147,12 @@ priv fn run_single_crate_into(
         local_mods: local_mods,
         colliding_tests: sc_col_tests,
         fn_ret_types: sc_fn_ret_types,
+        blood_spec_toml: sc_bspec_toml,
+        rust_spec_toml: sc_rspec_toml,
+        overlay_rules_toml: sc_rules_toml,
+        cfg_target_os: opts.target_os.clone(),
+        cfg_target_arch: opts.target_arch.clone(),
+        cfg_features: sc_cfg_feats,
     }
     let ctx = EmitCtx.new(crate_t_opts)
 
@@ -8883,6 +8893,10 @@ pub fn run_workspace(
                     }
                 }
             }
+            let m_bspec_toml = ws_read_optional_toml(opts.blood_spec_path)
+            let m_rspec_toml = ws_read_optional_toml(opts.rust_spec_path)
+            let m_rules_toml = ws_read_optional_toml(opts.rules_path)
+            let m_cfg_feats = ws_split_features_list(opts.features)
             let t_opts = TranspileOptions {
                 namespace_name: mpkg.clone(),
                 emit_tests: opts.emit_tests,
@@ -8905,6 +8919,12 @@ pub fn run_workspace(
                 pre_macro_vals: pm_vals,
                 colliding_tests: col_tests_list,
                 fn_ret_types: fn_ret_list,
+                blood_spec_toml: m_bspec_toml,
+                rust_spec_toml: m_rspec_toml,
+                overlay_rules_toml: m_rules_toml,
+                cfg_target_os: opts.target_os.clone(),
+                cfg_target_arch: opts.target_arch.clone(),
+                cfg_features: m_cfg_feats,
             }
             emit_opts_list.push(t_opts)
             emit_mouts.push(mout)
@@ -9344,6 +9364,22 @@ pub fn run_workspace(
 // Wave 3D: Agent-First Spec Loading, FFI Links, Source Maps, Plan, Diagnose
 // ===========================================================================
 
+pub fn ws_read_optional_toml(path: str) -> str needs { std.sys.Fs } {
+    if path.trim().is_empty() { return "" }
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+pub fn ws_split_features_list(feats: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if feats.trim().is_empty() { return out }
+    let parts = feats.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
 pub fn ws_load_active_specs(
     blood_spec_path: str,
     rust_spec_path: str,
@@ -9513,6 +9549,12 @@ priv fn ws_emit_integration_tests(crate_dir: str, out_dir: str, ns: str, opts: W
             emit_tests: true,
             emit_docs: opts.emit_docs,
             strict: false,
+            blood_spec_toml: ws_read_optional_toml(opts.blood_spec_path),
+            rust_spec_toml: ws_read_optional_toml(opts.rust_spec_path),
+            overlay_rules_toml: ws_read_optional_toml(opts.rules_path),
+            cfg_target_os: opts.target_os.clone(),
+            cfg_target_arch: opts.target_arch.clone(),
+            cfg_features: ws_split_features_list(opts.features),
         }
         let res = transpile_source(raw, t_opts)
         let out_p = std.path.join(out_src, "integration_${stem}.blood")
@@ -9526,13 +9568,33 @@ priv fn ws_emit_integration_tests(crate_dir: str, out_dir: str, ns: str, opts: W
 // Rust <-> Blood Source Map (schema v2)
 // ---------------------------------------------------------------------------
 
-pub struct SourceMapEntry {
+pub struct WsSourceMapEntry {
     pub rust_file: str
     pub rust_line: u64
     pub blood_file: str
     pub blood_line: u64
     pub symbol: str
     pub kind: str
+    pub status: str = "ok"
+    pub blocked_reason: str = ""
+}
+
+pub fn ws_convert_emit_sourcemap(rust_file: str, blood_file: str, entries: Vec<SourceMapEntry>) -> Vec<WsSourceMapEntry> {
+    let out: Vec<WsSourceMapEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        out.push(WsSourceMapEntry {
+            rust_file: rust_file.clone(),
+            rust_line: e.rust_line,
+            blood_file: blood_file.clone(),
+            blood_line: e.blood_line,
+            symbol: e.rust_symbol.clone(),
+            kind: e.kind.clone(),
+            status: e.status.clone(),
+            blocked_reason: e.blocked_reason.clone(),
+        })
+    }
+    out
 }
 
 priv fn ws_extract_decl_symbol(line: str, is_blood: bool) -> (str, str) {
@@ -9576,7 +9638,7 @@ priv fn ws_extract_decl_symbol(line: str, is_blood: bool) -> (str, str) {
     (sv.to_owned(), kind)
 }
 
-pub fn ws_build_file_sourcemap(rust_file: str, rust_src: str, blood_file: str, blood_src: str) -> Vec<SourceMapEntry> {
+pub fn ws_build_file_sourcemap(rust_file: str, rust_src: str, blood_file: str, blood_src: str) -> Vec<WsSourceMapEntry> {
     let rust_lines_map = Map.new<str, u64>()
     let rlines = rust_src.lines()
     for ri in 0..rlines.len() {
@@ -9585,7 +9647,7 @@ pub fn ws_build_file_sourcemap(rust_file: str, rust_src: str, blood_file: str, b
             rust_lines_map.insert(sym, ri + 1)
         }
     }
-    let entries: Vec<SourceMapEntry> = []
+    let entries: Vec<WsSourceMapEntry> = []
     let blines = blood_src.lines()
     for bi in 0..blines.len() {
         let (bsym, bkind) = ws_extract_decl_symbol(blines[bi], true)
@@ -9604,7 +9666,7 @@ pub fn ws_build_file_sourcemap(rust_file: str, rust_src: str, blood_file: str, b
             }
         }
         if rline > 0 || bkind != "impl" {
-            entries.push(SourceMapEntry {
+            entries.push(WsSourceMapEntry {
                 rust_file: rust_file.clone(),
                 rust_line: rline,
                 blood_file: blood_file.clone(),
@@ -9617,8 +9679,8 @@ pub fn ws_build_file_sourcemap(rust_file: str, rust_src: str, blood_file: str, b
     entries
 }
 
-priv fn ws_build_report_sourcemap(input_path: str, out_dir: str, files: Vec<WorkspaceFileReport>) -> Vec<SourceMapEntry> needs { std.sys.Fs } {
-    let all: Vec<SourceMapEntry> = []
+priv fn ws_build_report_sourcemap(input_path: str, out_dir: str, files: Vec<WorkspaceFileReport>) -> Vec<WsSourceMapEntry> needs { std.sys.Fs } {
+    let all: Vec<WsSourceMapEntry> = []
     let base_in = if input_path.ends_with("Cargo.toml") {
         std.path.parent(input_path) catch { _ => "." }
     } else {
@@ -9637,20 +9699,22 @@ priv fn ws_build_report_sourcemap(input_path: str, out_dir: str, files: Vec<Work
         let sub = ws_build_file_sourcemap(f.rel_path, rsrc, f.blood_file, bsrc)
         for si in 0..sub.len() {
             let e = sub[si]
-            all.push(SourceMapEntry {
+            all.push(WsSourceMapEntry {
                 rust_file: e.rust_file.clone(),
                 rust_line: e.rust_line,
                 blood_file: e.blood_file.clone(),
                 blood_line: e.blood_line,
                 symbol: e.symbol.clone(),
                 kind: e.kind.clone(),
+                status: e.status.clone(),
+                blocked_reason: e.blocked_reason.clone(),
             })
         }
     }
     all
 }
 
-pub fn format_sourcemap_json(entries: Vec<SourceMapEntry>) -> str {
+pub fn format_sourcemap_json(entries: Vec<WsSourceMapEntry>) -> str {
     let out = std.bytes.Bytes.with_capacity(entries.len() * 96 + 64)
     out.push_str("{\"schema_version\":2,\"entries\":[")
     for i in 0..entries.len() {
@@ -9668,6 +9732,14 @@ pub fn format_sourcemap_json(entries: Vec<SourceMapEntry>) -> str {
         ws_escape_json_into(mut out, e.symbol)
         out.push_str(",\"kind\":")
         ws_escape_json_into(mut out, e.kind)
+        if !e.status.is_empty() && e.status != "ok" {
+            out.push_str(",\"status\":")
+            ws_escape_json_into(mut out, e.status)
+        }
+        if !e.blocked_reason.is_empty() {
+            out.push_str(",\"blocked_reason\":")
+            ws_escape_json_into(mut out, e.blocked_reason)
+        }
         out.push_str("}")
     }
     out.push_str("]}\n")
@@ -10016,7 +10088,7 @@ priv fn ws_diag_extract_symbol(msg: str) -> str {
     "unknown"
 }
 
-priv fn ws_diag_lookup_rust_loc(sm_entries: Vec<SourceMapEntry>, blood_file: str, blood_line: u64) -> str {
+priv fn ws_diag_lookup_rust_loc(sm_entries: Vec<WsSourceMapEntry>, blood_file: str, blood_line: u64) -> str {
     let best_line: u64 = 0
     let best_rust = ""
     let best_sym = ""
@@ -10040,8 +10112,8 @@ priv fn ws_diag_lookup_rust_loc(sm_entries: Vec<SourceMapEntry>, blood_file: str
     }
 }
 
-priv fn ws_parse_sourcemap_entries(raw: str) -> Vec<SourceMapEntry> {
-    let out: Vec<SourceMapEntry> = []
+priv fn ws_parse_sourcemap_entries(raw: str) -> Vec<WsSourceMapEntry> {
+    let out: Vec<WsSourceMapEntry> = []
     if raw.trim().is_empty() { return out }
     let parsed = parse_json_value(raw)
     let root_kvs: Vec<JsonKV> = match parsed {
@@ -10069,7 +10141,7 @@ priv fn ws_parse_sourcemap_entries(raw: str) -> Vec<SourceMapEntry> {
                         else if kv.key == "kind" { if kv.val is .Str(s) { kind = s.clone() } }
                     }
                     if !bf.is_empty() {
-                        out.push(SourceMapEntry {
+                        out.push(WsSourceMapEntry {
                             rust_file: rf,
                             rust_line: rl,
                             blood_file: bf,
