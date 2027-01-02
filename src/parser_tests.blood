@@ -1441,3 +1441,68 @@ pub fn double_ufcs<T: Trait1>(x: &<<T as Trait1>::Assoc as Trait2>::Item) -> u32
     assert saw_outer_ty
     assert saw_outer_expr
 }
+
+test "parse wave 6 exact fn_decl_line across pub crate test doc and overloaded impl methods" {
+    let src = """
+/// doc line 1
+/// doc line 2
+pub(crate) fn helper() -> u32 { 1 }
+
+#[test]
+fn unit_check() {}
+
+struct A;
+struct B;
+impl A {
+    /// method doc
+    pub fn build(&self) -> u32 { 1 }
+}
+impl B {
+    pub fn build(&self) -> u32 { 2 }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 4
+    // Line 3: pub(crate) fn helper()
+    assert ast.fn_decl_line(0) == 3
+    // Line 6: fn unit_check()
+    assert ast.fn_decl_line(1) == 6
+    // Line 12: impl A { pub fn build }
+    assert ast.fn_decl_line(2) == 12
+    // Line 15: impl B { pub fn build }
+    assert ast.fn_decl_line(3) == 15
+}
+
+test "parse wave 6 cfg_select at item stmt and expr positions" {
+    let src = """
+cfg_select! {
+    unix => {
+        pub fn os_id() -> u32 { 1 }
+    }
+    windows => {
+        pub fn os_id() -> u32 { 2 }
+    }
+    _ => {
+        pub fn os_id() -> u32 { 0 }
+    }
+}
+
+pub fn pick() -> u32 {
+    cfg_select! {
+        all(unix, not(target_os = "macos")) => { let _v = 10; }
+        _ => { let _v = 20; }
+    }
+    let x = cfg_select! {
+        unix => { 1u32 }
+        _ => { 2u32 }
+    };
+    x
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.root_items.len() == 2
+    assert ast.fns.len() == 1
+    assert ast.fn_decl_line(0) == 13
+}

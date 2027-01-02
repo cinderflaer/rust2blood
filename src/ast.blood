@@ -944,6 +944,19 @@ pub fn Ast.byte_offset_to_line(ast: Ast, offset: u32) -> u32 {
     if lo == 0 { 1 } else { lo.to_u32() }
 }
 
+/// Returns the exact 1-based line number of `fn_id`'s identifier (`pub(crate)`, `#[test]`,
+/// doc-commented, and overloaded `impl` methods), falling back to `FnDecl.span.start`.
+pub fn Ast.fn_decl_line(ast: Ast, fn_id: u32) -> u32 {
+    if fn_id == NO_ID || fn_id.to_u64() >= ast.fns.len() {
+        return 0
+    }
+    let fd = ast.fns[fn_id.to_u64()]
+    if fd.name.end > fd.name.start {
+        return ast.byte_offset_to_line(fd.name.start)
+    }
+    ast.byte_offset_to_line(fd.span.start)
+}
+
 pub fn Ast.push_ids(mut ast: Ast, xs: Vec<u32>) -> IdRange {
     let start = ast.id_pool.len().to_u32()
     let len = xs.len().to_u32()
