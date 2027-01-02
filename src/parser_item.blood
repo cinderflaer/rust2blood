@@ -6,6 +6,9 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
     if p.is_eof() || p.peek_kind() is .RBrace {
         return NO_ID
     }
+    if p.eat(.Semi) {
+        return NO_ID
+    }
     let vis = p.parse_visibility()
     let is_const = false
     let is_unsafe = false
@@ -111,13 +114,13 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                 // Path-based macro item: `crate::thread_local! { ... }`
                 let path = p.parse_path_span()
                 if p.eat(.Bang) {
-                    if p.peek_kind() is .Ident {
+                    if p.peek_kind() is .Ident || p.peek_kind() is .RawIdent {
                         let _ = p.bump()
                     }
                     match p.peek_kind() {
                         .LParen => { p.skip_balanced(.LParen, .RParen); p.eat(.Semi) }
                         .LBracket => { p.skip_balanced(.LBracket, .RBracket); p.eat(.Semi) }
-                        .LBrace => { p.skip_balanced(.LBrace, .RBrace) }
+                        .LBrace => { p.skip_balanced(.LBrace, .RBrace); p.eat(.Semi) }
                         _ => {}
                     }
                     p.ast.push_item(Item {
@@ -169,7 +172,7 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
         }
         _ => {
             // Contextual `macro name { ... }` / `macro name(...) { ... }` (Macros 2.0)
-            if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "macro" && p.peek_kind_at(1) is .Ident {
+            if p.peek_kind() is .Ident && p.tok_text_view(p.peek()) == "macro" && (p.peek_kind_at(1) is .Ident || p.peek_kind_at(1) is .RawIdent) {
                 let _ = p.bump()
                 let mname = p.parse_ident_span()
                 if p.peek_kind() is .LParen {
@@ -178,6 +181,7 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                 if p.peek_kind() is .LBrace {
                     p.skip_balanced(.LBrace, .RBrace)
                 }
+                p.eat(.Semi)
                 p.ast.push_item(Item {
                     kind: .Unsupported(mname)
                     span: p.span_from(start)
@@ -221,13 +225,13 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                 // Macro invocation at item position (e.g. `macro_rules!`, `bitflags!`, etc.)
                 let path = p.parse_path_span()
                 if p.eat(.Bang) {
-                    if p.peek_kind() is .Ident {
+                    if p.peek_kind() is .Ident || p.peek_kind() is .RawIdent {
                         let _ = p.bump()
                     }
                     match p.peek_kind() {
                         .LParen => { p.skip_balanced(.LParen, .RParen); p.eat(.Semi) }
                         .LBracket => { p.skip_balanced(.LBracket, .RBracket); p.eat(.Semi) }
-                        .LBrace => { p.skip_balanced(.LBrace, .RBrace) }
+                        .LBrace => { p.skip_balanced(.LBrace, .RBrace); p.eat(.Semi) }
                         _ => {}
                     }
                     p.ast.push_item(Item {
@@ -857,7 +861,10 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
                 let _ = p.bump()
             }
             match p.peek_kind() {
-                .LBrace => p.skip_balanced(.LBrace, .RBrace)
+                .LBrace => {
+                    p.skip_balanced(.LBrace, .RBrace)
+                    p.eat(.Semi)
+                }
                 .LParen => {
                     p.skip_balanced(.LParen, .RParen)
                     p.eat(.Semi)

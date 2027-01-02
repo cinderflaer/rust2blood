@@ -1140,3 +1140,32 @@ pub fn slice_ufcs<T>(xs: &[T], idx: usize) -> Option<&T> {
     assert span_str(ast.src, q1.item) == "len"
     assert ast.tys[q1.self_ty.to_u64()].kind is .Slice { .. }
 }
+
+test "parse wave 2e macro_rules paren bracket brace raw ident and trailing semi" {
+    let src = """
+#[macro_export]
+macro_rules! foo(
+    ($$x:expr) => { $$x + 1 };
+    ($$x:expr, $$y:expr) => [ $$x + $$y ];
+);
+macro_rules! bar[
+    ($$x:ident) => ( let $$x = 1; );
+];
+macro_rules! baz {
+    () => { 0 };
+};
+macro_rules! r#try(
+    ($$e:expr) => { $$e? };
+);
+;
+pub fn with_local_macros() -> i32 {
+    macro_rules! inner_p( () => { 1 }; );
+    macro_rules! inner_b[ () => { 2 }; ];
+    inner_p!() + inner_b!()
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 1
+    assert ast.root_items.len() == 5
+}
