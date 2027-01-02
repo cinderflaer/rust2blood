@@ -51,6 +51,13 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                     }
                 } else if txt == "auto" && p.peek_kind_at(1) is .KwTrait {
                     let _ = p.bump()
+                } else if txt == "safe" {
+                    let n1 = p.peek_kind_at(1)
+                    if n1 is .KwFn || n1 is .KwStatic {
+                        let _ = p.bump()
+                    } else {
+                        break
+                    }
                 } else if txt == "final" {
                     let n1 = p.peek_kind_at(1)
                     if n1 is .KwFn || n1 is .KwUnsafe || n1 is .KwConst || n1 is .KwAsync {
