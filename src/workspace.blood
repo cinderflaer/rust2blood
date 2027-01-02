@@ -376,7 +376,13 @@ pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
     if e.starts_with("feature") {
         let feat = ws_extract_quoted_rhs(e, "feature")
         if !feat.is_empty() {
-            return !disabled.contains(feat)
+            if disabled.contains(feat) {
+                return false
+            }
+            if disabled.contains("__cfg_feat_on=${feat}") {
+                return true
+            }
+            return true
         }
     }
     if e.starts_with("target_arch") {
@@ -956,28 +962,44 @@ pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> S
     missing
 }
 
-priv fn ws_apply_user_features(opts: WorkspaceOptions, default_feats: Set<str>, disabled_feats: Set<str>) -> (Set<str>, Set<str>) {
-    if opts.features.is_empty() && !opts.no_default_features {
-        return (default_feats.clone(), disabled_feats.clone())
-    }
-    let enabled = Set.new<str>()
-    if !opts.no_default_features {
-        for df in default_feats.items_view() {
-            let _ = enabled.insert(df.clone())
+priv fn ws_has_toml_section(cargo_toml: str, target_section: str) -> bool {
+    let lines = cargo_toml.lines()
+    for line in lines {
+        let t = ws_strip_toml_comment(line).trim()
+        if t.is_empty() { continue }
+        let hdr = ws_strip_toml_header(t)
+        if hdr == target_section {
+            return true
         }
     }
+    false
+}
+
+priv fn ws_apply_user_features(opts: WorkspaceOptions, default_feats: Set<str>, disabled_feats: Set<str>) -> (Set<str>, Set<str>) {
+    let explicit = Set.new<str>()
     if !opts.features.is_empty() {
         let parts = opts.features.split(",")
         for p in parts {
             let ft = p.trim()
             if !ft.is_empty() {
-                let _ = enabled.insert(ft)
+                let _ = explicit.insert(ft)
             }
         }
     }
+    let enabled = Set.new<str>()
+    if !opts.no_default_features {
+        for df in default_feats.items_view() {
+            if !disabled_feats.contains(df) {
+                let _ = enabled.insert(df.clone())
+            }
+        }
+    }
+    for xf in explicit.items_view() {
+        let _ = enabled.insert(xf.clone())
+    }
     let out_dis = Set.new<str>()
     for df in disabled_feats.items_view() {
-        if !enabled.contains(df) {
+        if !explicit.contains(df) {
             let _ = out_dis.insert(df.clone())
         }
     }
@@ -989,6 +1011,13 @@ priv fn ws_apply_user_features(opts: WorkspaceOptions, default_feats: Set<str>, 
         }
         if !enabled.contains("std") {
             let _ = out_dis.insert("std")
+        }
+    }
+    // Mark enabled default/user features so `#[cfg(not(feature = "..."))]` is evaluated even
+    // when no feature is disabled.
+    for ef in enabled.items_view() {
+        if !out_dis.contains(ef) {
+            let _ = out_dis.insert("__cfg_feat_on=${ef}")
         }
     }
     (enabled, out_dis)
@@ -5403,8 +5432,8 @@ pub fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys.
             return members
         }
         // A single-package Cargo.toml without [workspace] must never crawl nested example/test crates.
-        let has_pkg = content.contains("[package]")
-        let has_ws = content.contains("[workspace]")
+        let has_pkg = ws_has_toml_section(content, "[package]")
+        let has_ws = ws_has_toml_section(content, "[workspace]")
         if has_pkg && !has_ws {
             return members
         }

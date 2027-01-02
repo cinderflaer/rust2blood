@@ -6155,3 +6155,26 @@ test "w2e_blocked_reasons_in_json" {
     let j = format_workspace_report_json(rep)
     assert j.contains("\"blocked_reasons\": [\"reason one\", \"reason two\"]")
 }
+
+test "w2f_toml_section_check_and_default_feature_activation" {
+    let fake_ws = "[package]\nname = \"solo\"\n# mentions [workspace] in comment\ndescription = \"not a [workspace]\"\n"
+    assert ws_has_toml_section(fake_ws, "[package]")
+    assert !ws_has_toml_section(fake_ws, "[workspace]")
+
+    let cargo = "[package]\nname = \"fdef\"\n[features]\ndefault = [\"std\", \"unicode\"]\nstd = [\"alloc\"]\nalloc = []\nunicode = []\n"
+    let defs = ws_parse_cargo_default_features(cargo)
+    let (en, dis) = ws_apply_user_features(WorkspaceOptions {}, defs, Set.new<str>())
+    assert en.contains("std") && en.contains("alloc") && en.contains("unicode")
+    let src = "#[cfg(feature = \"std\")]\npub fn has_std() -> u32 { 1 }\n#[cfg(not(feature = \"std\"))]\npub fn no_std_fb() -> u32 { 2 }\n"
+    let stripped = ws_strip_disabled_features(src, dis)
+    assert stripped.contains("has_std")
+    assert !stripped.contains("no_std_fb")
+
+    // Default feature whose optional dep is unavailable must stay disabled unless explicitly enabled.
+    let unavail = Set.new<str>()
+    let _ = unavail.insert("unicode")
+    let (en2, dis2) = ws_apply_user_features(WorkspaceOptions {}, defs, unavail)
+    assert !en2.contains("unicode") && dis2.contains("unicode") && !dis2.contains("__cfg_feat_on=unicode")
+    let (en3, dis3) = ws_apply_user_features(WorkspaceOptions { features: "unicode" }, defs, unavail)
+    assert en3.contains("unicode") && !dis3.contains("unicode") && dis3.contains("__cfg_feat_on=unicode")
+}
