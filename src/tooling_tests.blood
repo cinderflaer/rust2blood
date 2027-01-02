@@ -5979,3 +5979,76 @@ test "zone_d_ffi_links_blood_v030" {
     assert vpkg.contains("links: [")
     assert !vpkg.contains(".Some { value: Ffi")
 }
+
+test "w2d_cli_blood_bin_crates_and_namespace_explicit" {
+    let p1 = parse_cli_args(["workspace", "in_dir", "out_dir", "--blood-bin", "/opt/blood", "--crates", "alpha,beta"])
+    assert p1.error.is_empty()
+    assert p1.blood_bin == "/opt/blood"
+    assert p1.crates_filter == "alpha,beta"
+    assert !p1.namespace_explicit
+
+    let p2 = parse_cli_args(["workspace", "in_dir", "out_dir", "--namespace", "custom_ns"])
+    assert p2.error.is_empty()
+    assert p2.namespace_name == "custom_ns"
+    assert p2.namespace_explicit
+}
+
+test "w2d_cargo_version_and_package_blood" {
+    let c1 = "[package]\nname = \"my-crate\"\nversion = \"2.4.1\"\nedition = \"2021\"\n"
+    assert ws_parse_cargo_crate_version(c1) == "2.4.1"
+    let c2 = "[package]\nname = \"ws-member\"\nversion.workspace = true\n"
+    assert ws_parse_cargo_crate_version(c2) == "0.1.0"
+    let pkg = ws_emit_package_blood_with_version("my_crate", "2.4.1", ["dep_a"], true)
+    assert pkg.contains("name: \"my_crate\"")
+    assert pkg.contains("version: \"2.4.1\"")
+    assert pkg.contains("toolchain: \"0.0.30\"")
+    assert !pkg.contains("version: \"0.1.0\"")
+}
+
+test "w2d_type_alias_conflicts_scoped" {
+    let a = parse_rust("pub struct BitBuffer { pub bits: u64 }\npub type Stream = u32;\npub type Shared = i64;\n")
+    let b = parse_rust("pub type BitBuffer = u64;\npub type Stream = u64;\npub type Shared = i64;\n")
+    let sa = analyze_ast(a)
+    let sb = analyze_ast(b)
+    let conflicts = ws_collect_type_alias_conflicts([a, b], [sa, sb])
+    assert conflicts.contains("BitBuffer")
+    assert conflicts.contains("Stream")
+    assert !conflicts.contains("Shared")
+}
+
+test "w2d_report_json_diagnostics_fields" {
+    let rep = WorkspaceReport {
+        files: [],
+        total_files: 1,
+        total_translated: 2,
+        total_blocked: 1,
+        check_ok: false,
+        check_ran: true,
+        check_output: "unbound_name: Foo",
+        missing_deps: ["serde", "tokio"],
+        cfg_skipped_files: ["tests/it.rs"],
+    }
+    let j = format_workspace_report_json(rep)
+    assert j.contains("\"check_output\": \"unbound_name: Foo\"")
+    assert j.contains("\"missing_deps\": [\"serde\", \"tokio\"]")
+    assert j.contains("\"cfg_skipped_files\": [\"tests/it.rs\"]")
+}
+
+test "w2d_single_crate_infers_name_and_version" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let base = "/tmp/twoblood_w2d_infer_meta"
+        let in_dir = "${base}/crate"
+        let out_dir = "${base}/out"
+        std.sys.Fs.make_dir_all("${in_dir}/src") catch { _ => {} }
+        std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"alpha-demo\"\nversion = \"1.7.3\"\nedition = \"2021\"\n[dependencies]\nmissing_ext = \"1.0\"\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/lib.rs", "pub fn answer() -> i32 { 42 }\n") catch { _ => {} }
+        let rep = run_workspace(in_dir, out_dir, WorkspaceOptions { check: true }) catch { _ => { assert false; return } }
+        let pkg = std.sys.Fs.read_text("${out_dir}/package.blood") catch { _ => "" }
+        let lib = std.sys.Fs.read_text("${out_dir}/src/lib.blood") catch { _ => "" }
+        assert pkg.contains("name: \"alpha_demo\"")
+        assert pkg.contains("version: \"1.7.3\"")
+        assert lib.contains("namespace alpha_demo")
+        assert rep.missing_deps.len() == 1 && rep.missing_deps[0] == "missing_ext"
+        assert rep.check_ok
+    }
+}

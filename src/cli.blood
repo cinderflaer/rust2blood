@@ -7,6 +7,7 @@ pub struct CliArgs {
     pub src: str = ""
     pub out_dir: str = ""
     pub namespace_name: str = "baport"
+    pub namespace_explicit: bool = false
     pub stdout_only: bool = false
     pub emit_package: bool = false
     pub emit_bridge: bool = false
@@ -33,6 +34,8 @@ pub struct CliArgs {
     pub target_os: str = "linux"
     pub target_arch: str = "x86_64"
     pub cfg_flags: Vec<str> = []
+    pub blood_bin: str = "blood"
+    pub crates_filter: str = ""
     pub show_help: bool = false
     pub show_version: bool = false
     pub error: str = ""
@@ -78,6 +81,8 @@ pub fn cli_help_text() -> str {
     out.push_str("  --cfg KEY[=VAL]   Enable custom #[cfg] predicate (repeatable)\n")
     out.push_str("  --target-os OS    Target OS for #[cfg(target_os = ...)] (default: linux)\n")
     out.push_str("  --target-arch A   Target arch for #[cfg(target_arch = ...)] (default: x86_64)\n")
+    out.push_str("  --blood-bin PATH  Blood compiler binary for --check/--test/--verify (default: blood)\n")
+    out.push_str("  --crates LIST     Comma-separated workspace members to emit in workspace mode\n")
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
@@ -135,6 +140,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             }
             i += 1
             parsed.namespace_name = args[i].clone()
+            parsed.namespace_explicit = true
         } else if a == "--compiler" {
             if i + 1 >= args.len() {
                 parsed.error = "missing value for --compiler"
@@ -192,6 +198,20 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             }
             i += 1
             parsed.target_arch = args[i].clone()
+        } else if a == "--blood-bin" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --blood-bin"
+                return parsed
+            }
+            i += 1
+            parsed.blood_bin = args[i].clone()
+        } else if a == "--crates" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --crates"
+                return parsed
+            }
+            i += 1
+            parsed.crates_filter = args[i].clone()
         } else if a == "--count" {
             if i + 1 >= args.len() {
                 parsed.error = "missing value for --count"
@@ -436,16 +456,21 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             }
         }
         if cfg.do_check {
-            let cmd = std.sys.command("blood")
+            let cmd = std.sys.command(cfg.blood_bin)
             cmd.args = ["--db", ".blood-db", "check"]
             cmd.cwd = cfg.out_dir
             let _cr = std.sys.Process.run(cmd) catch {
                 std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("error: failed to run blood check")
+                    std.sys.Stdio.eprintln("error: failed to run ${cfg.blood_bin} check")
                     return 1
                 }
-                std.sys.Nonzero { .. } => {
+                std.sys.Nonzero { output } => {
                     std.sys.Stdio.eprintln("error: blood check failed")
+                    if !output.stderr.trim().is_empty() {
+                        std.sys.Stdio.eprintln(output.stderr.trim())
+                    } else if !output.stdout.trim().is_empty() {
+                        std.sys.Stdio.eprintln(output.stdout.trim())
+                    }
                     return 1
                 }
             }
@@ -515,6 +540,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
         }
         let ws_opts = WorkspaceOptions {
             namespace_name: cfg.namespace_name.clone(),
+            namespace_explicit: cfg.namespace_explicit,
             check: cfg.do_check,
             run_tests: cfg.do_test,
             verify: cfg.do_verify,
@@ -532,6 +558,8 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             target_os: cfg.target_os.clone(),
             target_arch: cfg.target_arch.clone(),
             cfg_flags: cfg.cfg_flags.clone(),
+            blood_bin: cfg.blood_bin.clone(),
+            crates_filter: cfg.crates_filter.clone(),
         }
         let report = run_workspace(cfg.src, cfg.out_dir, ws_opts) catch {
             std.sys.IoError { .. } => {
@@ -554,6 +582,13 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
                 "workspace: ${report.total_files} files, ${report.total_translated} translated, ${report.total_blocked} blocked\n"
             }
             cli_write_out(summary) catch { std.sys.IoError { .. } => return 1 }
+            if !report.missing_deps.is_empty() {
+                let md_joined = std.text.join(report.missing_deps, ", ")
+                std.sys.Stdio.eprintln("warning: unvendored external deps: ${md_joined}")
+            }
+            if cfg.do_check && !report.check_ok && !report.check_output.trim().is_empty() {
+                std.sys.Stdio.eprintln(report.check_output.trim())
+            }
             if cfg.do_verify && !report.verify_ok && report.verify_output.len() > 0 {
                 std.sys.Stdio.eprintln("error: ${report.verify_output}")
             }
@@ -561,7 +596,15 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
                 std.sys.Stdio.eprintln("error: ${report.test_output}")
             }
         }
-        return if (cfg.do_check && !report.check_ok) || (cfg.do_test && (!report.check_ok || !report.test_ok)) || (cfg.do_verify && (!report.check_ok || !report.verify_ok)) { 1 } else { 0 }
+        let total_parse_errors: u64 = 0
+        for fi in 0..report.files.len() {
+            total_parse_errors += report.files[fi].parse_error_count
+        }
+        let strict_fail = cfg.strict && (report.total_blocked > 0 || total_parse_errors > 0)
+        if strict_fail && !cfg.json {
+            std.sys.Stdio.eprintln("error: --strict failed (${report.total_blocked} blocked, ${total_parse_errors} parse errors)")
+        }
+        return if strict_fail || (cfg.do_check && !report.check_ok) || (cfg.do_test && (!report.check_ok || !report.test_ok)) || (cfg.do_verify && (!report.check_ok || !report.verify_ok)) { 1 } else { 0 }
     }
 
     if cfg.command == "bench" {

@@ -8,6 +8,7 @@ namespace twoblood
 
 pub struct WorkspaceOptions {
     pub namespace_name: str = "baport"
+    pub namespace_explicit: bool = false
     pub check: bool = false
     pub run_tests: bool = false
     pub verify: bool = false
@@ -25,6 +26,8 @@ pub struct WorkspaceOptions {
     pub target_os: str = "linux"
     pub target_arch: str = "x86_64"
     pub cfg_flags: Vec<str> = []
+    pub blood_bin: str = "blood"
+    pub crates_filter: str = ""
 }
 
 pub struct WorkspaceFileReport {
@@ -55,6 +58,8 @@ pub struct WorkspaceReport {
     pub verified_fns: u64 = 0
     pub verify_output: str = ""
     pub skipped_dev_dep_items: u64 = 0
+    pub missing_deps: Vec<str> = []
+    pub cfg_skipped_files: Vec<str> = []
 }
 
 priv fn ws_write_text_fast(path: str, move text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1664,10 +1669,6 @@ priv fn ws_strip_no_std_cfg_std_io(src: str, is_no_std: bool) -> str {
     ws_bytes_str(move out)
 }
 
-pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
-    src.clone()
-}
-
 pub fn ws_extract_mod_decls_with_paths_ex(src: str, disabled: Set<str>) -> Vec<WsModDecl> {
     let normalized = ws_strip_disabled_features(src, disabled)
     let out: Vec<WsModDecl> = []
@@ -1763,6 +1764,21 @@ pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
     out.push_str(if report.check_ran { "true" } else { "false" })
     out.push_str(",\n  \"check_ok\": ")
     out.push_str(if report.check_ok { "true" } else { "false" })
+    if !report.check_output.is_empty() && !report.check_ok {
+        out.push_str(",\n  \"check_output\": ")
+        ws_escape_json_into(mut out, report.check_output)
+    }
+    out.push_str(",\n  \"missing_deps\": [")
+    for mi in 0..report.missing_deps.len() {
+        if mi > 0 { out.push_str(", ") }
+        ws_escape_json_into(mut out, report.missing_deps[mi])
+    }
+    out.push_str("],\n  \"cfg_skipped_files\": [")
+    for ci in 0..report.cfg_skipped_files.len() {
+        if ci > 0 { out.push_str(", ") }
+        ws_escape_json_into(mut out, report.cfg_skipped_files[ci])
+    }
+    out.push_str("]")
     out.push_str(",\n  \"test_ran\": ")
     out.push_str(if report.test_ran { "true" } else { "false" })
     out.push_str(",\n  \"test_ok\": ")
@@ -3296,9 +3312,95 @@ priv fn ws_collect_cg_structs(ast: Ast, mut seen: Set<str>, mut out: Vec<str>) {
     }
 }
 
-priv fn ws_collect_type_aliases(ast: Ast, sema: SemaResult, mut seen: Set<str>, mut out: Vec<str>) {
+priv fn ws_collect_type_alias_conflicts_files(files: Vec<ParsedFileData>) -> Set<str> {
+    let concrete = Set.new<str>()
+    let alias_rhs = Map.new<str, str>()
+    let conflicts = Set.new<str>()
+    for ki in 0..files.len() {
+        let ast = files[ki].ast
+        for ii in 0..ast.root_items.len() {
+            let iid = ast.root_items[ii]
+            if iid.to_u64() >= ast.items.len() { continue }
+            let ik = ast.items[iid.to_u64()].kind
+            if ik is .Struct(sid) && sid.to_u64() < ast.structs.len() {
+                let _ = concrete.insert(escape_blood_ident(span_str(ast.src, ast.structs[sid.to_u64()].name)))
+            } else if ik is .Enum(eid) && eid.to_u64() < ast.enums.len() {
+                let _ = concrete.insert(escape_blood_ident(span_str(ast.src, ast.enums[eid.to_u64()].name)))
+            } else if ik is .Trait(tid) && tid.to_u64() < ast.traits.len() {
+                let _ = concrete.insert(escape_blood_ident(span_str(ast.src, ast.traits[tid.to_u64()].name)))
+            }
+        }
+    }
+    for ki in 0..files.len() {
+        let ast = files[ki].ast
+        let sema = files[ki].sema
+        for (tk, ty_id) in sema.type_aliases.entries() {
+            if tk.is_empty() || ty_id == NO_ID { continue }
+            if concrete.contains(tk) {
+                let _ = conflicts.insert(tk.clone())
+                continue
+            }
+            let bty = map_rust_type(ast, sema, ty_id).trim()
+            if bty.is_empty() { continue }
+            if alias_rhs.get_view(tk) is .Some(prev) {
+                if prev != bty {
+                    let _ = conflicts.insert(tk.clone())
+                }
+            } else {
+                alias_rhs.insert(tk.clone(), bty)
+            }
+        }
+    }
+    conflicts
+}
+
+/// Collects type alias names that collide across modules in a crate (either shadowing
+/// a concrete struct/enum/trait in another module, or defined with differing RHS targets).
+priv fn ws_collect_type_alias_conflicts(asts: Vec<Ast>, semas: Vec<SemaResult>) -> Set<str> {
+    let concrete = Set.new<str>()
+    let alias_rhs = Map.new<str, str>()
+    let conflicts = Set.new<str>()
+    for ki in 0..asts.len() {
+        let ast = asts[ki]
+        for ii in 0..ast.root_items.len() {
+            let iid = ast.root_items[ii]
+            if iid.to_u64() >= ast.items.len() { continue }
+            let ik = ast.items[iid.to_u64()].kind
+            if ik is .Struct(sid) && sid.to_u64() < ast.structs.len() {
+                let _ = concrete.insert(escape_blood_ident(span_str(ast.src, ast.structs[sid.to_u64()].name)))
+            } else if ik is .Enum(eid) && eid.to_u64() < ast.enums.len() {
+                let _ = concrete.insert(escape_blood_ident(span_str(ast.src, ast.enums[eid.to_u64()].name)))
+            } else if ik is .Trait(tid) && tid.to_u64() < ast.traits.len() {
+                let _ = concrete.insert(escape_blood_ident(span_str(ast.src, ast.traits[tid.to_u64()].name)))
+            }
+        }
+    }
+    for ki in 0..asts.len() {
+        let ast = asts[ki]
+        let sema = semas[ki]
+        for (tk, ty_id) in sema.type_aliases.entries() {
+            if tk.is_empty() || ty_id == NO_ID { continue }
+            if concrete.contains(tk) {
+                let _ = conflicts.insert(tk.clone())
+                continue
+            }
+            let bty = map_rust_type(ast, sema, ty_id).trim()
+            if bty.is_empty() { continue }
+            if alias_rhs.get_view(tk) is .Some(prev) {
+                if prev != bty {
+                    let _ = conflicts.insert(tk.clone())
+                }
+            } else {
+                alias_rhs.insert(tk.clone(), bty)
+            }
+        }
+    }
+    conflicts
+}
+
+priv fn ws_collect_type_aliases_scoped(ast: Ast, sema: SemaResult, conflicts: Set<str>, mut seen: Set<str>, mut out: Vec<str>) {
     for (tk, ty_id) in sema.type_aliases.entries() {
-        if tk.is_empty() || ty_id == NO_ID {
+        if tk.is_empty() || ty_id == NO_ID || conflicts.contains(tk) {
             continue
         }
         let tkey = "@type:${tk}"
@@ -3311,6 +3413,11 @@ priv fn ws_collect_type_aliases(ast: Ast, sema: SemaResult, mut seen: Set<str>, 
             out.push("${tkey}=${bty}")
         }
     }
+}
+
+priv fn ws_collect_type_aliases(ast: Ast, sema: SemaResult, mut seen: Set<str>, mut out: Vec<str>) {
+    let empty = Set.new<str>()
+    ws_collect_type_aliases_scoped(ast, sema, empty, mut seen, mut out)
 }
 
 priv fn ws_collect_fn_ret_types(sema: SemaResult, mut seen: Set<str>, mut out: Vec<str>) {
@@ -4675,6 +4782,34 @@ pub fn ws_parse_cargo_lib_name(cargo_txt: str) -> str {
     ""
 }
 
+pub fn ws_parse_cargo_crate_version(cargo_txt: str) -> str {
+    let in_pkg = false
+    let lines = cargo_txt.lines()
+    for line in lines {
+        let t = line.trim()
+        let hdr = ws_strip_toml_header(t)
+        if !hdr.is_empty() {
+            in_pkg = hdr == "[package]"
+            continue
+        }
+        if in_pkg && t.starts_with("version") && !t.starts_with("version.") {
+            let eq = t.find("=") catch { NotFound => continue }
+            let rhs_v: view str = t[(eq + 1)..t.len()]
+            let rhs = rhs_v.trim()
+            if rhs.starts_with("\"") && rhs.len() >= 2 {
+                let inner_v: view str = rhs[1..rhs.len()]
+                let q2 = inner_v.find("\"") catch { NotFound => continue }
+                let ver_v: view str = inner_v[0..q2]
+                let ver = ver_v.trim()
+                if !ver.is_empty() {
+                    return ver
+                }
+            }
+        }
+    }
+    "0.1.0"
+}
+
 priv fn ws_parse_cargo_crate_name(cargo_txt: str) -> str {
     let lib_nm = ws_parse_cargo_lib_name(cargo_txt)
     if !lib_nm.is_empty() {
@@ -5174,11 +5309,14 @@ pub fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys.
     members
 }
 
-priv fn ws_emit_package_blood(name: str, deps: Vec<str>, include_toolchain: bool) -> str {
+pub fn ws_emit_package_blood_with_version(name: str, version: str, deps: Vec<str>, include_toolchain: bool) -> str {
+    let ver = if version.trim().is_empty() { "0.1.0" } else { version.trim() }
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("Package {\n    name: \"")
     out.push_str(name)
-    out.push_str("\"\n    version: \"0.1.0\"\n")
+    out.push_str("\"\n    version: \"")
+    out.push_str(ver)
+    out.push_str("\"\n")
     if include_toolchain {
         out.push_str("    toolchain: \"0.0.30\"\n")
     }
@@ -5197,6 +5335,10 @@ priv fn ws_emit_package_blood(name: str, deps: Vec<str>, include_toolchain: bool
     ws_bytes_str(move out)
 }
 
+priv fn ws_emit_package_blood(name: str, deps: Vec<str>, include_toolchain: bool) -> str {
+    ws_emit_package_blood_with_version(name, "0.1.0", deps, include_toolchain)
+}
+
 priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("Workspace {\n    members: [\n")
@@ -5209,8 +5351,9 @@ priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
     ws_bytes_str(move out)
 }
 
-priv fn ws_run_blood_check(out_dir: str) -> (bool, str) needs { std.sys.Process } {
-    let cmd = std.sys.command("blood")
+priv fn ws_run_blood_check(out_dir: str, blood_bin: str) -> (bool, str) needs { std.sys.Process } {
+    let bin = if blood_bin.trim().is_empty() { "blood" } else { blood_bin.trim() }
+    let cmd = std.sys.command(bin)
     cmd.args = ["--db", ".blood-db", "check"]
     cmd.cwd = out_dir.clone()
     let ok = true
@@ -5218,20 +5361,23 @@ priv fn ws_run_blood_check(out_dir: str) -> (bool, str) needs { std.sys.Process 
         let cres = std.sys.Process.run(cmd)?
         cres.stdout
     } catch {
-        std.sys.Nonzero { .. } => {
+        std.sys.Nonzero { output } => {
             ok = false
-            "blood check failed"
+            let se = output.stderr.trim()
+            let so = output.stdout.trim()
+            if !se.is_empty() { se } else if !so.is_empty() { so } else { "blood check failed" }
         }
         std.sys.IoError { .. } => {
             ok = false
-            "blood check io error"
+            "failed to run ${bin} check"
         }
     }
     (ok, msg)
 }
 
-priv fn ws_run_blood_test(out_dir: str) -> (bool, str) needs { std.sys.Process } {
-    let cmd = std.sys.command("blood")
+priv fn ws_run_blood_test(out_dir: str, blood_bin: str) -> (bool, str) needs { std.sys.Process } {
+    let bin = if blood_bin.trim().is_empty() { "blood" } else { blood_bin.trim() }
+    let cmd = std.sys.command(bin)
     cmd.args = ["--db", ".blood-db", "test", "--all-reaching"]
     cmd.cwd = out_dir.clone()
     let ok = true
@@ -5239,13 +5385,15 @@ priv fn ws_run_blood_test(out_dir: str) -> (bool, str) needs { std.sys.Process }
         let cres = std.sys.Process.run(cmd)?
         cres.stdout
     } catch {
-        std.sys.Nonzero { .. } => {
+        std.sys.Nonzero { output } => {
             ok = false
-            "blood test failed"
+            let se = output.stderr.trim()
+            let so = output.stdout.trim()
+            if !se.is_empty() { se } else if !so.is_empty() { so } else { "blood test failed" }
         }
         std.sys.IoError { .. } => {
             ok = false
-            "blood test io error"
+            "failed to run ${bin} test"
         }
     }
     (ok, msg)
@@ -6363,11 +6511,26 @@ priv fn run_single_crate_into(
         std.path.join(input_path, "Cargo.toml")
     }
     let cargo_dir = std.path.parent(cargo_path) catch { NotFound { .. } => "." }
+    let sc_pkg_version = "0.1.0"
+    let sc_missing_deps: Vec<str> = []
+    let sc_cfg_skipped: Vec<str> = []
     if std.sys.Fs.exists(cargo_path)? {
         let avail = Set.new<str>()
         for di in 0..dep_crates.len() {
             let _ = avail.insert(dep_crates[di].clone())
         }
+        let ctxt_meta = std.sys.Fs.read_text(cargo_path)?
+        sc_pkg_version = ws_parse_cargo_crate_version(ctxt_meta)
+        let raw_cdeps = ws_parse_cargo_deps(ctxt_meta)
+        let miss_seen = Set.new<str>()
+        for cdi in 0..raw_cdeps.len() {
+            let cdn = ws_sanitize_unit_name(raw_cdeps[cdi])
+            if !cdn.is_empty() && !avail.contains(cdn) && !miss_seen.contains(cdn) {
+                let _ = miss_seen.insert(cdn.clone())
+                sc_missing_deps.push(cdn)
+            }
+        }
+        ws_sort_strs(mut sc_missing_deps)
         let ctxt = std.sys.Fs.read_text(cargo_path)?
         disabled_feats = ws_parse_unavailable_features(ctxt, avail)
         default_feats = ws_parse_cargo_default_features(ctxt)
@@ -6395,7 +6558,7 @@ priv fn run_single_crate_into(
     let out_src = std.path.join(out_dir, "src")
     std.sys.Fs.make_dir_all(out_src)?
 
-    let pkg_blood = ws_emit_package_blood(pkg_name, dep_crates.clone(), true)
+    let pkg_blood = ws_emit_package_blood_with_version(pkg_name, sc_pkg_version, dep_crates.clone(), true)
     std.sys.write_text(std.path.join(out_dir, "package.blood"), pkg_blood)?
 
     let total_translated: u64 = 0
@@ -6454,9 +6617,11 @@ priv fn run_single_crate_into(
     for ri in 0..rel_files.len() {
         let rel = rel_files[ri]
         if !opts.emit_tests && is_test_rs_file(rel) {
+            sc_cfg_skipped.push(rel.clone())
             continue
         }
         if opts.lib_only && sc_has_lib && is_bin_rs_file(rel) {
+            sc_cfg_skipped.push(rel.clone())
             continue
         }
         let abs = std.path.join(src_root, rel)
@@ -6485,7 +6650,6 @@ priv fn run_single_crate_into(
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
         ws_collect_fn_ret_types(sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
-        ws_collect_type_aliases(ast, sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
         ws_collect_cg_structs(ast, mut sc_fn_ret_seen, mut sc_fn_ret_types)
         let sl: u64 = 0
         for ci in 0..rel.len() {
@@ -6724,11 +6888,14 @@ priv fn run_single_crate_into(
                 let new_ast = parse_rust(move rw)
                 let new_sema = analyze_ast(new_ast)
                 ws_collect_fn_ret_types(new_sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
-                ws_collect_type_aliases(new_ast, new_sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
                 parsed_asts[ki] = move new_ast
                 parsed_semas[ki] = move new_sema
             }
         }
+    }
+    let sc_type_conflicts = ws_collect_type_alias_conflicts(parsed_asts, parsed_semas)
+    for ki in 0..parsed_asts.len() {
+        ws_collect_type_aliases_scoped(parsed_asts[ki], parsed_semas[ki], sc_type_conflicts, mut sc_fn_ret_seen, mut sc_fn_ret_types)
     }
     ws_propagate_noncopy_structs(mut sc_fn_ret_seen, mut sc_fn_ret_types)
     let sc_wide_ty_fields = Map.new<str, str>()
@@ -6873,6 +7040,7 @@ pub fn run_workspace(
         let member_abs_paths: Vec<str> = []
         let member_set = Set.new<str>()
         let member_pkgs: Vec<str> = []
+        let member_versions: Vec<str> = []
         let member_raw_deps: Vec<Vec<str>> = []
         for i in 0..members.len() {
             let mabs = std.path.join(ws_root, members[i])
@@ -6882,6 +7050,7 @@ pub fn run_workspace(
             member_abs_paths.push(mabs)
             member_set.insert(pkg.clone())
             member_pkgs.push(pkg)
+            member_versions.push(ws_parse_cargo_crate_version(cargo_txt))
             member_raw_deps.push(ws_parse_cargo_deps(cargo_txt))
         }
         // Transitively resolve member-local `path = "../foo"` and `[workspace.dependencies]` path crates.
@@ -8019,9 +8188,10 @@ pub fn run_workspace(
             let mpkg = member_pkgs[i].clone()
             let r_seen = Set.new<str>()
             let r_list: Vec<str> = []
+            let crate_ty_conflicts = ws_collect_type_alias_conflicts_files(parsed_by_idx[i].files)
             for fi in 0..parsed_by_idx[i].files.len() {
                 ws_collect_fn_ret_types(parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
-                ws_collect_type_aliases(parsed_by_idx[i].files[fi].ast, parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
+                ws_collect_type_aliases_scoped(parsed_by_idx[i].files[fi].ast, parsed_by_idx[i].files[fi].sema, crate_ty_conflicts, mut r_seen, mut r_list)
                 ws_collect_cg_structs(parsed_by_idx[i].files[fi].ast, mut r_seen, mut r_list)
                 ws_collect_wide_struct_fields_from_ast(parsed_by_idx[i].files[fi].ast, mut ws_wide_ty_fields, mut ws_wide_inits)
             }
@@ -8659,15 +8829,68 @@ pub fn run_workspace(
                     }
                 }
             }
-            ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood(mpkg, dep_crates_for_pkg, false))?
+            let mver = if wi < member_versions.len() { member_versions[wi].clone() } else { "0.1.0" }
+            ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood_with_version(mpkg, mver, dep_crates_for_pkg, false))?
         }
-        ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
+        let ws_missing_deps: Vec<str> = []
+        let ws_miss_seen = Set.new<str>()
+        for wi in 0..member_raw_deps.len() {
+            for di in 0..member_raw_deps[wi].len() {
+                let dnm = ws_sanitize_unit_name(member_raw_deps[wi][di])
+                if !dnm.is_empty() && !member_set.contains(dnm) && !ws_miss_seen.contains(dnm) {
+                    let _ = ws_miss_seen.insert(dnm.clone())
+                    ws_missing_deps.push(dnm)
+                }
+            }
+        }
+        ws_sort_strs(mut ws_missing_deps)
+        let ws_emit_members: Vec<str> = []
+        if !opts.crates_filter.trim().is_empty() {
+            let want = Set.new<str>()
+            for cp in opts.crates_filter.split(",") {
+                let ct = ws_sanitize_unit_name(cp.trim())
+                if !ct.is_empty() { let _ = want.insert(ct) }
+            }
+            // Include transitive in-workspace dependencies of selected crates so workspace.blood checks cleanly.
+            let expanded = Set.new<str>()
+            let queue: Vec<str> = []
+            for wi in 0..member_pkgs.len() {
+                if want.contains(member_pkgs[wi]) && !expanded.contains(member_pkgs[wi]) {
+                    let _ = expanded.insert(member_pkgs[wi].clone())
+                    queue.push(member_pkgs[wi].clone())
+                }
+            }
+            let qi: u64 = 0
+            while qi < queue.len() {
+                let cur = queue[qi]
+                qi += 1
+                if dep_graph.get_view(cur) is .Some(ds) {
+                    for di in 0..ds.len() {
+                        if member_set.contains(ds[di]) && !expanded.contains(ds[di]) {
+                            let _ = expanded.insert(ds[di].clone())
+                            queue.push(ds[di].clone())
+                        }
+                    }
+                }
+            }
+            for wi in 0..member_pkgs.len() {
+                if expanded.contains(member_pkgs[wi]) {
+                    ws_emit_members.push(member_pkgs[wi].clone())
+                }
+            }
+            if ws_emit_members.is_empty() {
+                for wi in 0..member_pkgs.len() { ws_emit_members.push(member_pkgs[wi].clone()) }
+            }
+        } else {
+            for wi in 0..member_pkgs.len() { ws_emit_members.push(member_pkgs[wi].clone()) }
+        }
+        ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(ws_emit_members))?
         let check_ok = false
         let check_ran = false
         let check_output = ""
         if opts.check || opts.verify || opts.run_tests {
             check_ran = true
-            let (ok, msg) = ws_run_blood_check(out_dir)
+            let (ok, msg) = ws_run_blood_check(out_dir, opts.blood_bin)
             check_ok = ok
             check_output = msg
         }
@@ -8676,7 +8899,7 @@ pub fn run_workspace(
         let test_output = ""
         if opts.run_tests && check_ok {
             test_ran = true
-            let (tok, tmsg) = ws_run_blood_test(out_dir)
+            let (tok, tmsg) = ws_run_blood_test(out_dir, opts.blood_bin)
             test_ok = tok
             test_output = tmsg
         }
@@ -8721,11 +8944,34 @@ pub fn run_workspace(
             verified_fns: verified_fns,
             verify_output: verify_output,
             skipped_dev_dep_items: total_skipped_dev_ws,
+            missing_deps: ws_missing_deps,
         }
-        std.sys.write_text(std.path.join(out_dir, "translation.json"), format_workspace_report_json(report))?
+        ws_write_text_fast(std.path.join(out_dir, "translation.json"), format_workspace_report_json(report))?
         return report
     }
 
+    let sc_ns = opts.namespace_name.clone()
+    let sc_cargo_path = if input_path.ends_with("Cargo.toml") { input_path.clone() } else { std.path.join(input_path, "Cargo.toml") }
+    let sc_missing_report: Vec<str> = []
+    if std.sys.Fs.exists(sc_cargo_path)? {
+        let sc_ctxt = std.sys.Fs.read_text(sc_cargo_path)?
+        if !opts.namespace_explicit && (opts.namespace_name.is_empty() || opts.namespace_name == "baport") {
+            let inferred_nm = ws_parse_cargo_crate_name(sc_ctxt)
+            if !inferred_nm.is_empty() {
+                sc_ns = inferred_nm
+            }
+        }
+        let raw_sc_deps = ws_parse_cargo_deps(sc_ctxt)
+        let sc_ms = Set.new<str>()
+        for di in 0..raw_sc_deps.len() {
+            let dn = ws_sanitize_unit_name(raw_sc_deps[di])
+            if !dn.is_empty() && !sc_ms.contains(dn) {
+                let _ = sc_ms.insert(dn.clone())
+                sc_missing_report.push(dn)
+            }
+        }
+        ws_sort_strs(mut sc_missing_report)
+    }
     let empty_deps: Vec<str> = []
     let empty_rx: Vec<str> = []
     let empty_exp: Vec<str> = []
@@ -8739,14 +8985,14 @@ pub fn run_workspace(
     let empty_mrx: Vec<str> = []
     let empty_ld: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked, total_skipped_dev) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked, total_skipped_dev) = run_single_crate_into(input_path, out_dir, sc_ns.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
 
     let check_ok: bool = false
     let check_ran: bool = false
     let check_output: str = ""
     if opts.check || opts.verify || opts.run_tests {
         check_ran = true
-        let (ok, msg) = ws_run_blood_check(out_dir)
+        let (ok, msg) = ws_run_blood_check(out_dir, opts.blood_bin)
         check_ok = ok
         check_output = msg
     }
@@ -8755,7 +9001,7 @@ pub fn run_workspace(
     let test_output = ""
     if opts.run_tests && check_ok {
         test_ran = true
-        let (tok, tmsg) = ws_run_blood_test(out_dir)
+        let (tok, tmsg) = ws_run_blood_test(out_dir, opts.blood_bin)
         test_ok = tok
         test_output = tmsg
     }
@@ -8766,7 +9012,7 @@ pub fn run_workspace(
     if opts.verify && check_ok {
         verify_ran = true
         let verify_root = std.path.join(out_dir, ".r2b_verify")
-        let (vok, vcnt, vmsg) = ws_verify_crate(input_path, out_dir, opts.namespace_name, [], verify_root, opts)?
+        let (vok, vcnt, vmsg) = ws_verify_crate(input_path, out_dir, sc_ns, [], verify_root, opts)?
         verify_ok = vok
         verified_fns = vcnt
         verify_output = vmsg
@@ -8788,8 +9034,9 @@ pub fn run_workspace(
         verified_fns: verified_fns,
         verify_output: verify_output,
         skipped_dev_dep_items: total_skipped_dev,
+        missing_deps: sc_missing_report,
     }
     let json = format_workspace_report_json(report)
-    std.sys.write_text(std.path.join(out_dir, "translation.json"), json)?
+    ws_write_text_fast(std.path.join(out_dir, "translation.json"), move json)?
     report
 }
