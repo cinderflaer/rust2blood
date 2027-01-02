@@ -42,7 +42,7 @@ pub struct CliArgs {
 }
 
 pub fn cli_version_text() -> str {
-    "2blood 0.2.0 (pure Blood v0.0.30)\n"
+    "2blood 0.2.1 (pure Blood v0.0.30)\n"
 }
 
 pub fn cli_help_text() -> str {

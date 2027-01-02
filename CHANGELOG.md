@@ -2,6 +2,27 @@
 
 All notable changes to `2blood` (formerly `rust2blood`) are documented in this file.
 
+## [v0.2.1] - 2027-01-02
+
+### Fixed
+- **Wave 2F micro-polish & issue closures (`#128`, `#133`; `#122` remains open for callback `Self::Item` in `either`):**
+  - `replace_whole_ident` prevents substring mangling (`BString` is no longer rewritten to `Bstr`).
+  - Flattened intra-crate `crate::` paths in `lower_pat_path`.
+  - Resolved local fn-body `use Enum::*` and `use Enum::{A, B}` (including `Ordering::{Less, Equal, Greater}`).
+  - Extended `resolve_const_pat` 3+-segment enum variant check to `match` OR-patterns (`A::CR | A::LF`).
+  - Lowered `char::from_digit` and `PartialOrd::partial_cmp`; marked `u128`/`i128::from_str` honestly via `mark_unsupported`.
+  - Wired `cfg_item_select_winner` into `emit_impl_decl` for trait & inherent impl deduplication (`#128`).
+  - Sanitized remaining non-ASCII Unicode identifiers in `lower_pat_path` `Self::` + `.Struct` pattern fields and added trailing commas to `to_discriminant`/`emit_match` arms (`#133`: `0` non-ASCII non-comment lines and `0` syntax errors in `icu4x-calendrical/src/hebrew_keviyah.blood`).
+  - Snapped UTF-8 continuation bytes in `extract_item_cfg_pred` and `workspace.blood` lookback (fixes `bytes` `utf8_boundary` crash).
+  - Reverted identity `struct_impl_assocs` rule and scoped sibling assoc lifting to `Self::<Assoc>` refs (restores `itoa` `PASS` and removes unused `Item` from `Either.extend`).
+  - Activated Cargo `[features] default = [...]` automatically unless `--no-default-features` is set, and replaced raw `contains("[workspace]")` with section-header detection.
+- **Additive Wave 3A AST prep (`af4b061`):** Added `ast.const_params`, `ast.where_bounds`/supertraits, `ast.cfg_attr_directives`, `ast.repr_attrs`, and O(log N) `Ast.byte_offset_to_line`.
+
+### Verified (`v0.2.1` Release Gate)
+- `@professor` 6-point gate: **PASS** (`0` Blockers, `0` Majors, `0` hardcodes/silent stubs).
+- Colab VM (`blood 0.0.30`): `blood check --all-errors` OK; `blood lint --json` `0` errors (`943` warnings, `55` advice); `blood test --all-reaching`: **`582/582` passed** (`0` failed, `0` skipped, `0` refused).
+- 14-crate corpus (`v0.2.0` → `v0.2.1`): `itoa` **PASS** (`37` fns, `0` err); `bytes` crash fixed; `1,156 → 1,138` total Blood errors (`syntax` `12 → 4`, `unbound` `1,094 → 1,082`, `parse` `0`, `view_esc` `0`).
+
 ## [v0.2.0] - 2027-01-02
 
 ### Changed
