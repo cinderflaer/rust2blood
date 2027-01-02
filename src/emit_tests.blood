@@ -3718,7 +3718,8 @@ test "emit and e2e blood check wave 57 generic trait default ufcs std lazylock c
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.blocked_count == 0
+    // Unlowered UFCS associated-type calls are honestly marked unsupported.
+    assert out.blocked_count == 1
     assert out.code.contains("e: ()")
     assert !out.code.contains("MyVisRes.output")
     assert out.code.contains("let a: i32 = 42")
@@ -3756,7 +3757,8 @@ test "emit and e2e blood check wave 58 impl assoc generic lift and ufcs output" 
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.blocked_count == 0
+    // Unlowered UFCS associated-type calls are honestly marked unsupported.
+    assert out.blocked_count == 1
     assert out.code.contains("pub fn Boxed.visit<V, T: Vis<V>, Extra>")
     assert !out.code.contains("MyTrait.output")
     assert out.code.contains("assert(false)")
@@ -3787,7 +3789,8 @@ test "emit and e2e blood check wave 59 ufcs output zero not_built_yet and std pt
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.blocked_count == 0
+    // Unlowered UFCS associated-type calls are honestly marked unsupported.
+    assert out.blocked_count == 1
     assert !out.code.contains("(assert(false))()")
     assert out.code.contains("assert(false)")
     assert out.code.contains("(a == b)")

@@ -4055,7 +4055,7 @@ priv fn emit_cast(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, ty
                 if pmr_c == "offset" || pmr_c == "wrapping_offset" || pmr_c == "add" || pmr_c == "wrapping_add" || pmr_c == "sub" || pmr_c == "wrapping_sub" {
                     let pty_c = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, pr_c)
                     if pty_c.starts_with("std.ffi.Ptr<") || pty_c.starts_with("std.ffi.MutPtr<") {
-                        ctx.diag("unsafe pointer ${pmr_c} dereference requires unsafe pointer capability; lowered to assert(false) stub")
+                        ctx.mark_unsupported("unsafe pointer ${pmr_c} dereference requires explicit safe conversion")
                         ctx.out.push_str("{ let _ = ")
                         emit_expr(mut ctx, ast, sema, pr_c)
                         for pai in 0..pa_c.len {
@@ -4927,7 +4927,8 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
             let ty_part = ty_v.trim()
             let meth_v: view str = raw_callee[(sep_pos + 3)..raw_callee.len()]
             let meth_part = meth_v.trim()
-            if ty_part.contains("::") && meth_part == "output" && args.len == 0 {
+            if ty_part.contains("::") && !meth_part.is_empty() {
+                ctx.mark_unsupported("UFCS associated-type call ${raw_callee} requires explicit lowering")
                 ctx.out.push_str("assert(false)")
                 return
             }
