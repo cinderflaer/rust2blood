@@ -1,0 +1,92 @@
+# Declarative Blood target specification for 2blood.
+# Override at runtime with `--blood-spec <file>` without recompiling.
+
+[target]
+version = "0.0.30"
+min_pin = "0.0.30"
+ffi_links_style = "links"
+toolchain_root_only = true
+allow_generic_trait_methods = false
+allow_pub_impl = false
+allow_impl_method_vis = false
+has_native_u128 = false
+has_native_async = false
+
+[keywords]
+reserved = [
+    "region",
+    "recur",
+    "from",
+    "needs",
+    "fails",
+    "provide",
+    "layer",
+    "service",
+    "bundle",
+    "linear",
+    "view",
+    "namespace",
+    "test",
+    "try",
+    "catch",
+    "fail",
+    "defer",
+    "errdefer",
+    "is",
+    "ensures",
+    "requires",
+    "scope",
+    "fork",
+    "race",
+    "all",
+    "import",
+    "export",
+    "self",
+    "if",
+]
+
+[derives]
+non_eq = ["std.Range"]
+non_hash = ["std.Range"]
+non_ord = ["std.Range"]
+non_copy = ["str", "Vec", "Map", "Set", "std.OrderedMap", "std.VecDeque", "std.bytes.Bytes", "std.text.Builder"]
+
+[[capability]]
+service = "std.sys.Stdio"
+cap = "Stdio"
+in_host = true
+
+[[capability]]
+service = "std.sys.Env"
+cap = "Env"
+in_host = true
+
+[[capability]]
+service = "std.sys.Fs"
+cap = "Fs"
+in_host = true
+
+[[capability]]
+service = "std.sys.Process"
+cap = "Process"
+in_host = true
+
+[[capability]]
+service = "std.sys.Net"
+cap = "Net"
+in_host = true
+
+[[capability]]
+service = "std.sys.Clock"
+cap = "Clock"
+in_host = true
+
+[[capability]]
+service = "std.os.Libc"
+cap = "Libc"
+in_host = false
+
+[[capability]]
+service = "std.tasks.Tasks"
+cap = "Tasks"
+in_host = false

@@ -1,0 +1,1029 @@
+# Declarative Rust -> Blood mapping specification for 2blood.
+# Contains ONLY official Rust language / core / alloc / std items.
+# Override at runtime with `--rust-spec <file>` without recompiling.
+
+[rust]
+version = "1.101.0"
+edition = "2024"
+supported_editions = ["2015", "2018", "2021", "2024"]
+
+# ---------------------------------------------------------------------------
+# Type mappings (core / alloc / std primitives, collections, net, io, sync)
+# ---------------------------------------------------------------------------
+
+[[type_map]]
+rust = "i8"
+blood = "i8"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i8 = 0"
+
+[[type_map]]
+rust = "i16"
+blood = "i16"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i16 = 0"
+
+[[type_map]]
+rust = "i32"
+blood = "i32"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i32 = 0"
+
+[[type_map]]
+rust = "i64"
+blood = "i64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i64 = 0"
+
+[[type_map]]
+rust = "isize"
+blood = "i64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i64 = 0"
+
+[[type_map]]
+rust = "u8"
+blood = "u8"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u8 = 0"
+
+[[type_map]]
+rust = "u16"
+blood = "u16"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u16 = 0"
+
+[[type_map]]
+rust = "u32"
+blood = "u32"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u32 = 0"
+
+[[type_map]]
+rust = "u64"
+blood = "u64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u64 = 0"
+
+[[type_map]]
+rust = "usize"
+blood = "u64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u64 = 0"
+
+[[type_map]]
+rust = "f32"
+blood = "f32"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: f32 = 0.0"
+
+[[type_map]]
+rust = "f64"
+blood = "f64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: f64 = 0.0"
+
+[[type_map]]
+rust = "bool"
+blood = "bool"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: bool = false"
+
+[[type_map]]
+rust = "char"
+blood = "u32"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u32 = 'a'"
+
+[[type_map]]
+rust = "str"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
+rust = "String"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
+rust = "PathBuf"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
+rust = "OsString"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
+rust = "OsStr"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
+rust = "CString"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
+rust = "CStr"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
+rust = "ExitCode"
+blood = "i32"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i32 = 0"
+
+[[type_map]]
+rust = "VarError"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
+rust = "Infallible"
+blood = "()"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: () = ()"
+
+[[type_map]]
+rust = "Formatter"
+blood = "std.text.Builder"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x = std.text.Builder.new()"
+
+[[type_map]]
+rust = "Chars"
+blood = "std.text.Chars"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: std.text.Chars = \"\".chars()"
+
+[[type_map]]
+rust = "NonZeroU8"
+blood = "u8"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u8 = 1"
+
+[[type_map]]
+rust = "NonZeroU16"
+blood = "u16"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u16 = 1"
+
+[[type_map]]
+rust = "NonZeroU32"
+blood = "u32"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u32 = 1"
+
+[[type_map]]
+rust = "NonZeroU64"
+blood = "u64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u64 = 1"
+
+[[type_map]]
+rust = "NonZeroUsize"
+blood = "u64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: u64 = 1"
+
+[[type_map]]
+rust = "NonZeroI8"
+blood = "i8"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i8 = 1"
+
+[[type_map]]
+rust = "NonZeroI16"
+blood = "i16"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i16 = 1"
+
+[[type_map]]
+rust = "NonZeroI32"
+blood = "i32"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i32 = 1"
+
+[[type_map]]
+rust = "NonZeroI64"
+blood = "i64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i64 = 1"
+
+[[type_map]]
+rust = "NonZeroIsize"
+blood = "i64"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: i64 = 1"
+
+[[type_map]]
+rust = "Vec"
+blood = "Vec"
+arity = 1
+drop_trailing_generics = true
+is_copy = false
+probe_expr = "let _x: Vec<u64> = Vec.new<u64>()"
+
+[[type_map]]
+rust = "Option"
+blood = "Option"
+arity = 1
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: Option<u64> = .None"
+
+[[type_map]]
+rust = "Result"
+blood = "Result"
+arity = 2
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: Result<u64, str> = .Ok(0)"
+
+[[type_map]]
+rust = "HashMap"
+blood = "Map"
+arity = 2
+drop_trailing_generics = true
+is_copy = false
+probe_expr = "let _x: Map<str, u64> = Map.new<str, u64>()"
+
+[[type_map]]
+rust = "BTreeMap"
+blood = "std.OrderedMap"
+arity = 2
+drop_trailing_generics = true
+is_copy = false
+probe_expr = "let _x: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>()"
+
+[[type_map]]
+rust = "HashSet"
+blood = "Set"
+arity = 1
+drop_trailing_generics = true
+is_copy = false
+probe_expr = "let _x: Set<u64> = Set.new<u64>()"
+
+[[type_map]]
+rust = "BTreeSet"
+blood = "Set"
+arity = 1
+drop_trailing_generics = true
+is_copy = false
+probe_expr = "let _x: Set<u64> = Set.new<u64>()"
+
+[[type_map]]
+rust = "VecDeque"
+blood = "std.VecDeque"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: std.VecDeque<u64> = std.VecDeque.new<u64>()"
+
+[[type_map]]
+rust = "NonNull"
+blood = "std.ffi.MutPtr"
+arity = 1
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null()"
+
+[[type_map]]
+rust = "Range"
+blood = "std.Range"
+arity = 0
+drop_trailing_generics = true
+is_copy = true
+probe_expr = "let _x: std.Range = 0..1"
+
+[[type_map]]
+rust = "RangeInclusive"
+blood = "std.InclusiveRange"
+arity = 0
+drop_trailing_generics = true
+is_copy = true
+probe_expr = "let _x: std.InclusiveRange = 0..=1"
+
+[[type_map]]
+rust = "Ordering"
+blood = "Ordering"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: Ordering = Ordering.Equal"
+
+[[type_map]]
+rust = "std::io::Error"
+blood = "std.sys.IoError"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: Option<std.sys.IoError> = .None"
+
+[[type_map]]
+rust = "std::io::ErrorKind"
+blood = "std.sys.IoKind"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: std.sys.IoKind = std.sys.IoKind.NotFound"
+
+[[type_map]]
+rust = "std::net::Ipv4Addr"
+blood = "std.sys.Ipv4Addr"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: Option<std.sys.Ipv4Addr> = .None"
+
+[[type_map]]
+rust = "std::net::Ipv6Addr"
+blood = "std.sys.Ipv6Addr"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: Option<std.sys.Ipv6Addr> = .None"
+
+[[type_map]]
+rust = "std::net::IpAddr"
+blood = "std.sys.IpAddr"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: Option<std.sys.IpAddr> = .None"
+
+[[type_map]]
+rust = "std::net::SocketAddr"
+blood = "std.sys.SocketAddr"
+arity = 0
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: Option<std.sys.SocketAddr> = .None"
+
+[[type_map]]
+rust = "PhantomData"
+blood = "()"
+arity = 0
+drop_trailing_generics = true
+is_copy = true
+probe_expr = "let _x: () = ()"
+
+[[type_map]]
+rust = "Box"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "Rc"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "Arc"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "Cell"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "RefCell"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "Mutex"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "RwLock"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "OnceLock"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "Cow"
+blood = "$last"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "Wrapping"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = true
+probe_expr = ""
+
+[[type_map]]
+rust = "Saturating"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = true
+probe_expr = ""
+
+[[type_map]]
+rust = "ManuallyDrop"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "MaybeUninit"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[type_map]]
+rust = "Pin"
+blood = "$0"
+arity = 1
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+# ---------------------------------------------------------------------------
+# Trait mappings (mode: "map" | "show" | "erase_marker")
+# ---------------------------------------------------------------------------
+
+[[trait_map]]
+rust = "Clone"
+blood = "std.Clone"
+mode = "map"
+
+[[trait_map]]
+rust = "Copy"
+blood = "Copy"
+mode = "map"
+
+[[trait_map]]
+rust = "Eq"
+blood = "Eq"
+mode = "map"
+
+[[trait_map]]
+rust = "PartialEq"
+blood = "Eq"
+mode = "map"
+
+[[trait_map]]
+rust = "Ord"
+blood = "Ord"
+mode = "map"
+
+[[trait_map]]
+rust = "PartialOrd"
+blood = "Ord"
+mode = "map"
+
+[[trait_map]]
+rust = "Hash"
+blood = "Hash"
+mode = "map"
+
+[[trait_map]]
+rust = "Default"
+blood = "Default"
+mode = "map"
+
+[[trait_map]]
+rust = "Display"
+blood = "std.Show"
+mode = "show"
+
+[[trait_map]]
+rust = "Debug"
+blood = "std.Show"
+mode = "show"
+
+[[trait_map]]
+rust = "Send"
+blood = ""
+mode = "erase_marker"
+
+[[trait_map]]
+rust = "Sync"
+blood = ""
+mode = "erase_marker"
+
+[[trait_map]]
+rust = "Sized"
+blood = ""
+mode = "erase_marker"
+
+[[trait_map]]
+rust = "Unpin"
+blood = ""
+mode = "erase_marker"
+
+[[trait_map]]
+rust = "FusedIterator"
+blood = ""
+mode = "erase_marker"
+
+[[trait_map]]
+rust = "UnwindSafe"
+blood = ""
+mode = "erase_marker"
+
+[[trait_map]]
+rust = "RefUnwindSafe"
+blood = ""
+mode = "erase_marker"
+
+# ---------------------------------------------------------------------------
+# Method & associated function mappings
+# ---------------------------------------------------------------------------
+
+[[method_map]]
+receiver = "str"
+rust = "len"
+blood = "len"
+template = "{recv}.len()"
+mut_self = false
+is_assoc = false
+probe = "let _p: u64 = \"hi\".len()"
+
+[[method_map]]
+receiver = "str"
+rust = "is_empty"
+blood = "is_empty"
+template = "{recv}.is_empty()"
+mut_self = false
+is_assoc = false
+probe = "let _p: bool = \"hi\".is_empty()"
+
+[[method_map]]
+receiver = "str"
+rust = "trim"
+blood = "trim"
+template = "{recv}.trim()"
+mut_self = false
+is_assoc = false
+probe = "let _p: str = \" hi \".trim()"
+
+[[method_map]]
+receiver = "str"
+rust = "starts_with"
+blood = "starts_with"
+template = "{recv}.starts_with({0})"
+mut_self = false
+is_assoc = false
+probe = "let _p: bool = \"hi\".starts_with(\"h\")"
+
+[[method_map]]
+receiver = "str"
+rust = "ends_with"
+blood = "ends_with"
+template = "{recv}.ends_with({0})"
+mut_self = false
+is_assoc = false
+probe = "let _p: bool = \"hi\".ends_with(\"i\")"
+
+[[method_map]]
+receiver = "str"
+rust = "contains"
+blood = "contains"
+template = "{recv}.contains({0})"
+mut_self = false
+is_assoc = false
+probe = "let _p: bool = \"hi\".contains(\"h\")"
+
+[[method_map]]
+receiver = "str"
+rust = "as_bytes"
+blood = "std.bytes.of_str"
+template = "std.bytes.of_str({recv})"
+mut_self = false
+is_assoc = false
+probe = "let _p: Vec<u8> = std.bytes.of_str(\"hi\")"
+
+[[method_map]]
+receiver = "Vec"
+rust = "push"
+blood = "push"
+template = "{recv}.push({0})"
+mut_self = true
+is_assoc = false
+probe = "let _v: Vec<u64> = []; _v.push(1)"
+
+[[method_map]]
+receiver = "Vec"
+rust = "pop"
+blood = "pop"
+template = "{recv}.pop()"
+mut_self = true
+is_assoc = false
+probe = ""
+
+[[method_map]]
+receiver = "Vec"
+rust = "clear"
+blood = "clear"
+template = "{recv}.clear()"
+mut_self = true
+is_assoc = false
+probe = "let _v: Vec<u64> = []; _v.clear()"
+
+[[method_map]]
+receiver = "Vec"
+rust = "len"
+blood = "len"
+template = "{recv}.len()"
+mut_self = false
+is_assoc = false
+probe = "let _v: Vec<u64> = []; let _n: u64 = _v.len()"
+
+[[method_map]]
+receiver = "Vec"
+rust = "is_empty"
+blood = "is_empty"
+template = "{recv}.is_empty()"
+mut_self = false
+is_assoc = false
+probe = "let _v: Vec<u64> = []; let _b: bool = _v.is_empty()"
+
+[[method_map]]
+receiver = "u64"
+rust = "from_str"
+blood = "std.num.parse_u64"
+template = "try std.num.parse_u64({0})"
+mut_self = false
+is_assoc = true
+probe = "let _r = try std.num.parse_u64(\"42\")"
+
+[[method_map]]
+receiver = "usize"
+rust = "from_str"
+blood = "std.num.parse_u64"
+template = "try std.num.parse_u64({0})"
+mut_self = false
+is_assoc = true
+probe = ""
+
+[[method_map]]
+receiver = "i64"
+rust = "from_str"
+blood = "std.num.parse_i64"
+template = "try std.num.parse_i64({0})"
+mut_self = false
+is_assoc = true
+probe = "let _r = try std.num.parse_i64(\"-42\")"
+
+[[method_map]]
+receiver = "isize"
+rust = "from_str"
+blood = "std.num.parse_i64"
+template = "try std.num.parse_i64({0})"
+mut_self = false
+is_assoc = true
+probe = ""
+
+[[method_map]]
+receiver = "bool"
+rust = "then_some"
+blood = "then_some"
+template = "if {recv} { Option.Some({0}) } else { Option.None }"
+mut_self = false
+is_assoc = false
+probe = "let _o: Option<u64> = if true { .Some(1) } else { .None }"
+
+[[method_map]]
+receiver = "PartialEq"
+rust = "eq"
+blood = "=="
+template = "({0}) == ({1})"
+mut_self = false
+is_assoc = true
+probe = ""
+
+[[method_map]]
+receiver = "PartialEq"
+rust = "ne"
+blood = "!="
+template = "({0}) != ({1})"
+mut_self = false
+is_assoc = true
+probe = ""
+
+[[method_map]]
+receiver = "PartialOrd"
+rust = "partial_cmp"
+blood = "cmp"
+template = "Option.Some(({0}).cmp({1}))"
+mut_self = false
+is_assoc = true
+probe = ""
+
+# ---------------------------------------------------------------------------
+# Standard constant mappings
+# ---------------------------------------------------------------------------
+
+[[const_map]]
+rust = "u8::MIN"
+blood = "std.u8.MIN"
+
+[[const_map]]
+rust = "u8::MAX"
+blood = "std.u8.MAX"
+
+[[const_map]]
+rust = "u16::MIN"
+blood = "std.u16.MIN"
+
+[[const_map]]
+rust = "u16::MAX"
+blood = "std.u16.MAX"
+
+[[const_map]]
+rust = "u32::MIN"
+blood = "std.u32.MIN"
+
+[[const_map]]
+rust = "u32::MAX"
+blood = "std.u32.MAX"
+
+[[const_map]]
+rust = "u64::MIN"
+blood = "std.u64.MIN"
+
+[[const_map]]
+rust = "u64::MAX"
+blood = "std.u64.MAX"
+
+[[const_map]]
+rust = "usize::MIN"
+blood = "std.u64.MIN"
+
+[[const_map]]
+rust = "usize::MAX"
+blood = "std.u64.MAX"
+
+[[const_map]]
+rust = "i8::MIN"
+blood = "std.i8.MIN"
+
+[[const_map]]
+rust = "i8::MAX"
+blood = "std.i8.MAX"
+
+[[const_map]]
+rust = "i16::MIN"
+blood = "std.i16.MIN"
+
+[[const_map]]
+rust = "i16::MAX"
+blood = "std.i16.MAX"
+
+[[const_map]]
+rust = "i32::MIN"
+blood = "std.i32.MIN"
+
+[[const_map]]
+rust = "i32::MAX"
+blood = "std.i32.MAX"
+
+[[const_map]]
+rust = "i64::MIN"
+blood = "std.i64.MIN"
+
+[[const_map]]
+rust = "i64::MAX"
+blood = "std.i64.MAX"
+
+[[const_map]]
+rust = "isize::MIN"
+blood = "std.i64.MIN"
+
+[[const_map]]
+rust = "isize::MAX"
+blood = "std.i64.MAX"
+
+[[const_map]]
+rust = "f32::INFINITY"
+blood = "std.f32.INFINITY"
+
+[[const_map]]
+rust = "f32::NEG_INFINITY"
+blood = "std.f32.NEG_INFINITY"
+
+[[const_map]]
+rust = "f32::NAN"
+blood = "std.f32.NAN"
+
+[[const_map]]
+rust = "f64::INFINITY"
+blood = "std.f64.INFINITY"
+
+[[const_map]]
+rust = "f64::NEG_INFINITY"
+blood = "std.f64.NEG_INFINITY"
+
+[[const_map]]
+rust = "f64::NAN"
+blood = "std.f64.NAN"
+
+[[const_map]]
+rust = "char::MAX"
+blood = "0x10ffffu32"
+
+[[const_map]]
+rust = "char::REPLACEMENT_CHARACTER"
+blood = "0xfffdu32"
+
+# ---------------------------------------------------------------------------
+# Declarative honest `mark_unsupported` registry
+# ---------------------------------------------------------------------------
+
+[[unsupported]]
+rust = "mem::transmute"
+reason = "core::mem::transmute requires explicit safe conversion"
+
+[[unsupported]]
+rust = "ptr::from_ref"
+reason = "ptr::from_ref requires raw-pointer address-taking"
+
+[[unsupported]]
+rust = "ptr::from_mut"
+reason = "ptr::from_mut requires raw-pointer address-taking"
+
+[[unsupported]]
+rust = "ptr::read"
+reason = "ptr::read requires unsafe raw-pointer dereference"
+
+[[unsupported]]
+rust = "ptr::write"
+reason = "ptr::write requires unsafe raw-pointer dereference"
+
+[[unsupported]]
+rust = "ptr::copy"
+reason = "ptr::copy requires unsafe raw-pointer copy"
+
+[[unsupported]]
+rust = "ptr::copy_nonoverlapping"
+reason = "ptr::copy_nonoverlapping requires unsafe raw-pointer copy"
+
+[[unsupported]]
+rust = "ptr::drop_in_place"
+reason = "ptr::drop_in_place requires manual Drop lowering"
+
+[[unsupported]]
+rust = "slice::from_raw_parts"
+reason = "slice::from_raw_parts requires unsafe raw-pointer slice construction"
+
+[[unsupported]]
+rust = "slice::from_raw_parts_mut"
+reason = "slice::from_raw_parts_mut requires unsafe raw-pointer slice construction"
+
+[[unsupported]]
+rust = "MaybeUninit::uninit"
+reason = "MaybeUninit::uninit requires uninitialized memory semantics"
+
+[[unsupported]]
+rust = "Cell::from_mut"
+reason = "Cell::from_mut requires interior mutability aliasing"
+
+[[unsupported]]
+rust = "offset_of!"
+reason = "offset_of! requires target layout metadata"
+
+[[unsupported]]
+rust = "addr_of!"
+reason = "addr_of! requires raw-pointer address-taking"
+
+[[unsupported]]
+rust = "addr_of_mut!"
+reason = "addr_of_mut! requires raw-pointer address-taking"
+
+[[unsupported]]
+rust = "env!"
+reason = "env! requires build-time env metadata"
+
+[[unsupported]]
+rust = "option_env!"
+reason = "option_env! requires build-time env metadata"
+
+[[unsupported]]
+rust = "file!"
+reason = "file! requires active source file path in EmitCtx"

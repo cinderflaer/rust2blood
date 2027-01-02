@@ -1,0 +1,1340 @@
+namespace twoblood
+
+// ---------------------------------------------------------------------------
+// Declarative versioned target & mapping spec tables (Wave 3A)
+// ---------------------------------------------------------------------------
+
+pub struct CapabilityEntry {
+    pub service: str
+    pub cap: str
+    pub in_host: bool
+}
+
+pub struct BloodTargetSpec {
+    pub version: str
+    pub min_pin: str
+    pub ffi_links_style: str
+    pub toolchain_root_only: bool
+    pub allow_generic_trait_methods: bool
+    pub allow_pub_impl: bool
+    pub allow_impl_method_vis: bool
+    pub has_native_u128: bool
+    pub has_native_async: bool
+    pub reserved_keywords: Vec<str>
+    pub non_eq_types: Vec<str>
+    pub non_hash_types: Vec<str>
+    pub non_ord_types: Vec<str>
+    pub non_copy_types: Vec<str>
+    pub capabilities: Vec<CapabilityEntry>
+}
+
+pub struct TypeMapEntry {
+    pub rust: str
+    pub blood: str
+    pub arity: u32
+    pub drop_trailing_generics: bool
+    pub is_copy: bool
+    pub probe_expr: str
+}
+
+pub struct TraitMapEntry {
+    pub rust: str
+    pub blood: str
+    pub mode: str
+}
+
+pub struct MethodMapEntry {
+    pub receiver: str
+    pub rust: str
+    pub blood: str
+    pub template: str
+    pub mut_self: bool
+    pub is_assoc: bool
+    pub probe: str
+}
+
+pub struct ConstMapEntry {
+    pub rust: str
+    pub blood: str
+}
+
+pub struct UnsupportedEntry {
+    pub rust: str
+    pub reason: str
+}
+
+pub struct RenameRule {
+    pub from: str
+    pub to: str
+}
+
+pub struct FfiLinkRule {
+    pub name: str
+    pub kind: str
+}
+
+pub struct PortOverlayRules {
+    pub type_map: Vec<TypeMapEntry>
+    pub trait_map: Vec<TraitMapEntry>
+    pub method_map: Vec<MethodMapEntry>
+    pub const_map: Vec<ConstMapEntry>
+    pub unsupported: Vec<UnsupportedEntry>
+    pub renames: Vec<RenameRule>
+    pub skip_items: Vec<str>
+    pub ffi_links: Vec<FfiLinkRule>
+}
+
+pub fn empty_overlay_rules() -> PortOverlayRules {
+    PortOverlayRules {
+        type_map: [],
+        trait_map: [],
+        method_map: [],
+        const_map: [],
+        unsupported: [],
+        renames: [],
+        skip_items: [],
+        ffi_links: [],
+    }
+}
+
+pub struct RustMappingSpec {
+    pub version: str
+    pub edition: str
+    pub supported_editions: Vec<str>
+    pub type_map: Vec<TypeMapEntry>
+    pub trait_map: Vec<TraitMapEntry>
+    pub method_map: Vec<MethodMapEntry>
+    pub const_map: Vec<ConstMapEntry>
+    pub unsupported: Vec<UnsupportedEntry>
+}
+
+// ---------------------------------------------------------------------------
+// Cloning helpers
+// ---------------------------------------------------------------------------
+
+priv fn st_clone_strs(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+pub fn clone_blood_spec(spec: BloodTargetSpec) -> BloodTargetSpec {
+    let caps: Vec<CapabilityEntry> = []
+    for i in 0..spec.capabilities.len() {
+        let c = spec.capabilities[i]
+        caps.push(CapabilityEntry {
+            service: c.service.clone(),
+            cap: c.cap.clone(),
+            in_host: c.in_host,
+        })
+    }
+    BloodTargetSpec {
+        version: spec.version.clone(),
+        min_pin: spec.min_pin.clone(),
+        ffi_links_style: spec.ffi_links_style.clone(),
+        toolchain_root_only: spec.toolchain_root_only,
+        allow_generic_trait_methods: spec.allow_generic_trait_methods,
+        allow_pub_impl: spec.allow_pub_impl,
+        allow_impl_method_vis: spec.allow_impl_method_vis,
+        has_native_u128: spec.has_native_u128,
+        has_native_async: spec.has_native_async,
+        reserved_keywords: st_clone_strs(spec.reserved_keywords),
+        non_eq_types: st_clone_strs(spec.non_eq_types),
+        non_hash_types: st_clone_strs(spec.non_hash_types),
+        non_ord_types: st_clone_strs(spec.non_ord_types),
+        non_copy_types: st_clone_strs(spec.non_copy_types),
+        capabilities: caps,
+    }
+}
+
+pub fn clone_rust_spec(spec: RustMappingSpec) -> RustMappingSpec {
+    let tm: Vec<TypeMapEntry> = []
+    for i in 0..spec.type_map.len() {
+        let e = spec.type_map[i]
+        tm.push(TypeMapEntry {
+            rust: e.rust.clone(),
+            blood: e.blood.clone(),
+            arity: e.arity,
+            drop_trailing_generics: e.drop_trailing_generics,
+            is_copy: e.is_copy,
+            probe_expr: e.probe_expr.clone(),
+        })
+    }
+    let trm: Vec<TraitMapEntry> = []
+    for i in 0..spec.trait_map.len() {
+        let e = spec.trait_map[i]
+        trm.push(TraitMapEntry {
+            rust: e.rust.clone(),
+            blood: e.blood.clone(),
+            mode: e.mode.clone(),
+        })
+    }
+    let mm: Vec<MethodMapEntry> = []
+    for i in 0..spec.method_map.len() {
+        let e = spec.method_map[i]
+        mm.push(MethodMapEntry {
+            receiver: e.receiver.clone(),
+            rust: e.rust.clone(),
+            blood: e.blood.clone(),
+            template: e.template.clone(),
+            mut_self: e.mut_self,
+            is_assoc: e.is_assoc,
+            probe: e.probe.clone(),
+        })
+    }
+    let cm: Vec<ConstMapEntry> = []
+    for i in 0..spec.const_map.len() {
+        let e = spec.const_map[i]
+        cm.push(ConstMapEntry {
+            rust: e.rust.clone(),
+            blood: e.blood.clone(),
+        })
+    }
+    let um: Vec<UnsupportedEntry> = []
+    for i in 0..spec.unsupported.len() {
+        let e = spec.unsupported[i]
+        um.push(UnsupportedEntry {
+            rust: e.rust.clone(),
+            reason: e.reason.clone(),
+        })
+    }
+    RustMappingSpec {
+        version: spec.version.clone(),
+        edition: spec.edition.clone(),
+        supported_editions: st_clone_strs(spec.supported_editions),
+        type_map: tm,
+        trait_map: trm,
+        method_map: mm,
+        const_map: cm,
+        unsupported: um,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-IO compiled-in defaults (mirror specs/blood-0.0.30.toml & rust-to-blood.toml)
+// ---------------------------------------------------------------------------
+
+pub fn default_blood_spec() -> BloodTargetSpec {
+    BloodTargetSpec {
+        version: "0.0.30",
+        min_pin: "0.0.30",
+        ffi_links_style: "links",
+        toolchain_root_only: true,
+        allow_generic_trait_methods: false,
+        allow_pub_impl: false,
+        allow_impl_method_vis: false,
+        has_native_u128: false,
+        has_native_async: false,
+        reserved_keywords: [
+            "region", "recur", "from", "needs", "fails", "provide", "layer",
+            "service", "bundle", "linear", "view", "namespace", "test", "try",
+            "catch", "fail", "defer", "errdefer", "is", "ensures", "requires",
+            "scope", "fork", "race", "all", "import", "export", "self", "if",
+        ],
+        non_eq_types: ["std.Range"],
+        non_hash_types: ["std.Range"],
+        non_ord_types: ["std.Range"],
+        non_copy_types: [
+            "str", "Vec", "Map", "Set", "std.OrderedMap", "std.VecDeque",
+            "std.bytes.Bytes", "std.text.Builder",
+        ],
+        capabilities: [
+            CapabilityEntry { service: "std.sys.Stdio", cap: "Stdio", in_host: true },
+            CapabilityEntry { service: "std.sys.Env", cap: "Env", in_host: true },
+            CapabilityEntry { service: "std.sys.Fs", cap: "Fs", in_host: true },
+            CapabilityEntry { service: "std.sys.Process", cap: "Process", in_host: true },
+            CapabilityEntry { service: "std.sys.Net", cap: "Net", in_host: true },
+            CapabilityEntry { service: "std.sys.Clock", cap: "Clock", in_host: true },
+            CapabilityEntry { service: "std.os.Libc", cap: "Libc", in_host: false },
+            CapabilityEntry { service: "std.tasks.Tasks", cap: "Tasks", in_host: false },
+        ],
+    }
+}
+
+priv fn tm0(rust: str, blood: str, is_copy: bool, probe_expr: str) -> TypeMapEntry {
+    TypeMapEntry { rust: rust.clone(), blood: blood.clone(), arity: 0, drop_trailing_generics: false, is_copy, probe_expr: probe_expr.clone() }
+}
+
+priv fn tmg(rust: str, blood: str, arity: u32, drop_trailing_generics: bool, is_copy: bool, probe_expr: str) -> TypeMapEntry {
+    TypeMapEntry { rust: rust.clone(), blood: blood.clone(), arity, drop_trailing_generics, is_copy, probe_expr: probe_expr.clone() }
+}
+
+pub fn default_rust_spec() -> RustMappingSpec {
+    RustMappingSpec {
+        version: "1.101.0",
+        edition: "2024",
+        supported_editions: ["2015", "2018", "2021", "2024"],
+        type_map: [
+            tm0("i8", "i8", true, "let _x: i8 = 0"),
+            tm0("i16", "i16", true, "let _x: i16 = 0"),
+            tm0("i32", "i32", true, "let _x: i32 = 0"),
+            tm0("i64", "i64", true, "let _x: i64 = 0"),
+            tm0("isize", "i64", true, "let _x: i64 = 0"),
+            tm0("u8", "u8", true, "let _x: u8 = 0"),
+            tm0("u16", "u16", true, "let _x: u16 = 0"),
+            tm0("u32", "u32", true, "let _x: u32 = 0"),
+            tm0("u64", "u64", true, "let _x: u64 = 0"),
+            tm0("usize", "u64", true, "let _x: u64 = 0"),
+            tm0("f32", "f32", true, "let _x: f32 = 0.0"),
+            tm0("f64", "f64", true, "let _x: f64 = 0.0"),
+            tm0("bool", "bool", true, "let _x: bool = false"),
+            tm0("char", "u32", true, "let _x: u32 = 'a'"),
+            tm0("str", "str", false, "let _x: str = \"\""),
+            tm0("String", "str", false, "let _x: str = \"\""),
+            tm0("PathBuf", "str", false, "let _x: str = \"\""),
+            tm0("OsString", "str", false, "let _x: str = \"\""),
+            tm0("OsStr", "str", false, "let _x: str = \"\""),
+            tm0("CString", "str", false, "let _x: str = \"\""),
+            tm0("CStr", "str", false, "let _x: str = \"\""),
+            tm0("ExitCode", "i32", true, "let _x: i32 = 0"),
+            tm0("VarError", "str", false, "let _x: str = \"\""),
+            tm0("Infallible", "()", true, "let _x: () = ()"),
+            tm0("Formatter", "std.text.Builder", false, "let _x = std.text.Builder.new()"),
+            tm0("Chars", "std.text.Chars", false, "let _x: std.text.Chars = \"\".chars()"),
+            tm0("NonZeroU8", "u8", true, "let _x: u8 = 1"),
+            tm0("NonZeroU16", "u16", true, "let _x: u16 = 1"),
+            tm0("NonZeroU32", "u32", true, "let _x: u32 = 1"),
+            tm0("NonZeroU64", "u64", true, "let _x: u64 = 1"),
+            tm0("NonZeroUsize", "u64", true, "let _x: u64 = 1"),
+            tm0("NonZeroI8", "i8", true, "let _x: i8 = 1"),
+            tm0("NonZeroI16", "i16", true, "let _x: i16 = 1"),
+            tm0("NonZeroI32", "i32", true, "let _x: i32 = 1"),
+            tm0("NonZeroI64", "i64", true, "let _x: i64 = 1"),
+            tm0("NonZeroIsize", "i64", true, "let _x: i64 = 1"),
+            tmg("Vec", "Vec", 1, true, false, "let _x: Vec<u64> = Vec.new<u64>()"),
+            tmg("Option", "Option", 1, false, true, "let _x: Option<u64> = .None"),
+            tmg("Result", "Result", 2, false, true, "let _x: Result<u64, str> = .Ok(0)"),
+            tmg("HashMap", "Map", 2, true, false, "let _x: Map<str, u64> = Map.new<str, u64>()"),
+            tmg("BTreeMap", "std.OrderedMap", 2, true, false, "let _x: std.OrderedMap<str, u64> = std.OrderedMap.new<str, u64>()"),
+            tmg("HashSet", "Set", 1, true, false, "let _x: Set<u64> = Set.new<u64>()"),
+            tmg("BTreeSet", "Set", 1, true, false, "let _x: Set<u64> = Set.new<u64>()"),
+            tmg("VecDeque", "std.VecDeque", 1, false, false, "let _x: std.VecDeque<u64> = std.VecDeque.new<u64>()"),
+            tmg("NonNull", "std.ffi.MutPtr", 1, false, true, "let _x: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null()"),
+            tmg("Range", "std.Range", 0, true, true, "let _x: std.Range = 0..1"),
+            tmg("RangeInclusive", "std.InclusiveRange", 0, true, true, "let _x: std.InclusiveRange = 0..=1"),
+            tm0("Ordering", "Ordering", true, "let _x: Ordering = Ordering.Equal"),
+            tm0("std::io::Error", "std.sys.IoError", false, "let _x: Option<std.sys.IoError> = .None"),
+            tm0("std::io::ErrorKind", "std.sys.IoKind", true, "let _x: std.sys.IoKind = std.sys.IoKind.NotFound"),
+            tm0("std::net::Ipv4Addr", "std.sys.Ipv4Addr", true, "let _x: Option<std.sys.Ipv4Addr> = .None"),
+            tm0("std::net::Ipv6Addr", "std.sys.Ipv6Addr", true, "let _x: Option<std.sys.Ipv6Addr> = .None"),
+            tm0("std::net::IpAddr", "std.sys.IpAddr", true, "let _x: Option<std.sys.IpAddr> = .None"),
+            tm0("std::net::SocketAddr", "std.sys.SocketAddr", true, "let _x: Option<std.sys.SocketAddr> = .None"),
+            tmg("PhantomData", "()", 0, true, true, "let _x: () = ()"),
+            tmg("Box", r#"$0"#, 1, false, false, ""),
+            tmg("Rc", r#"$0"#, 1, false, false, ""),
+            tmg("Arc", r#"$0"#, 1, false, false, ""),
+            tmg("Cell", r#"$0"#, 1, false, false, ""),
+            tmg("RefCell", r#"$0"#, 1, false, false, ""),
+            tmg("Mutex", r#"$0"#, 1, false, false, ""),
+            tmg("RwLock", r#"$0"#, 1, false, false, ""),
+            tmg("OnceLock", r#"$0"#, 1, false, false, ""),
+            tmg("Cow", r#"$last"#, 1, false, false, ""),
+            tmg("Wrapping", r#"$0"#, 1, false, true, ""),
+            tmg("Saturating", r#"$0"#, 1, false, true, ""),
+            tmg("ManuallyDrop", r#"$0"#, 1, false, false, ""),
+            tmg("MaybeUninit", r#"$0"#, 1, false, false, ""),
+            tmg("Pin", r#"$0"#, 1, false, false, ""),
+        ],
+        trait_map: [
+            TraitMapEntry { rust: "Clone", blood: "std.Clone", mode: "map" },
+            TraitMapEntry { rust: "Copy", blood: "Copy", mode: "map" },
+            TraitMapEntry { rust: "Eq", blood: "Eq", mode: "map" },
+            TraitMapEntry { rust: "PartialEq", blood: "Eq", mode: "map" },
+            TraitMapEntry { rust: "Ord", blood: "Ord", mode: "map" },
+            TraitMapEntry { rust: "PartialOrd", blood: "Ord", mode: "map" },
+            TraitMapEntry { rust: "Hash", blood: "Hash", mode: "map" },
+            TraitMapEntry { rust: "Default", blood: "Default", mode: "map" },
+            TraitMapEntry { rust: "Display", blood: "std.Show", mode: "show" },
+            TraitMapEntry { rust: "Debug", blood: "std.Show", mode: "show" },
+            TraitMapEntry { rust: "Send", blood: "", mode: "erase_marker" },
+            TraitMapEntry { rust: "Sync", blood: "", mode: "erase_marker" },
+            TraitMapEntry { rust: "Sized", blood: "", mode: "erase_marker" },
+            TraitMapEntry { rust: "Unpin", blood: "", mode: "erase_marker" },
+            TraitMapEntry { rust: "FusedIterator", blood: "", mode: "erase_marker" },
+            TraitMapEntry { rust: "UnwindSafe", blood: "", mode: "erase_marker" },
+            TraitMapEntry { rust: "RefUnwindSafe", blood: "", mode: "erase_marker" },
+        ],
+        method_map: [
+            MethodMapEntry { receiver: "str", rust: "len", blood: "len", template: "{recv}.len()", mut_self: false, is_assoc: false, probe: "let _p: u64 = \"hi\".len()" },
+            MethodMapEntry { receiver: "str", rust: "is_empty", blood: "is_empty", template: "{recv}.is_empty()", mut_self: false, is_assoc: false, probe: "let _p: bool = \"hi\".is_empty()" },
+            MethodMapEntry { receiver: "str", rust: "trim", blood: "trim", template: "{recv}.trim()", mut_self: false, is_assoc: false, probe: "let _p: str = \" hi \".trim()" },
+            MethodMapEntry { receiver: "str", rust: "starts_with", blood: "starts_with", template: "{recv}.starts_with({0})", mut_self: false, is_assoc: false, probe: "let _p: bool = \"hi\".starts_with(\"h\")" },
+            MethodMapEntry { receiver: "str", rust: "ends_with", blood: "ends_with", template: "{recv}.ends_with({0})", mut_self: false, is_assoc: false, probe: "let _p: bool = \"hi\".ends_with(\"i\")" },
+            MethodMapEntry { receiver: "str", rust: "contains", blood: "contains", template: "{recv}.contains({0})", mut_self: false, is_assoc: false, probe: "let _p: bool = \"hi\".contains(\"h\")" },
+            MethodMapEntry { receiver: "str", rust: "as_bytes", blood: "std.bytes.of_str", template: "std.bytes.of_str({recv})", mut_self: false, is_assoc: false, probe: "let _p: Vec<u8> = std.bytes.of_str(\"hi\")" },
+            MethodMapEntry { receiver: "Vec", rust: "push", blood: "push", template: "{recv}.push({0})", mut_self: true, is_assoc: false, probe: "let _v: Vec<u64> = []; _v.push(1)" },
+            MethodMapEntry { receiver: "Vec", rust: "pop", blood: "pop", template: "{recv}.pop()", mut_self: true, is_assoc: false, probe: "" },
+            MethodMapEntry { receiver: "Vec", rust: "clear", blood: "clear", template: "{recv}.clear()", mut_self: true, is_assoc: false, probe: "let _v: Vec<u64> = []; _v.clear()" },
+            MethodMapEntry { receiver: "Vec", rust: "len", blood: "len", template: "{recv}.len()", mut_self: false, is_assoc: false, probe: "let _v: Vec<u64> = []; let _n: u64 = _v.len()" },
+            MethodMapEntry { receiver: "Vec", rust: "is_empty", blood: "is_empty", template: "{recv}.is_empty()", mut_self: false, is_assoc: false, probe: "let _v: Vec<u64> = []; let _b: bool = _v.is_empty()" },
+            MethodMapEntry { receiver: "u64", rust: "from_str", blood: "std.num.parse_u64", template: "try std.num.parse_u64({0})", mut_self: false, is_assoc: true, probe: "let _r = try std.num.parse_u64(\"42\")" },
+            MethodMapEntry { receiver: "usize", rust: "from_str", blood: "std.num.parse_u64", template: "try std.num.parse_u64({0})", mut_self: false, is_assoc: true, probe: "" },
+            MethodMapEntry { receiver: "i64", rust: "from_str", blood: "std.num.parse_i64", template: "try std.num.parse_i64({0})", mut_self: false, is_assoc: true, probe: "let _r = try std.num.parse_i64(\"-42\")" },
+            MethodMapEntry { receiver: "isize", rust: "from_str", blood: "std.num.parse_i64", template: "try std.num.parse_i64({0})", mut_self: false, is_assoc: true, probe: "" },
+            MethodMapEntry { receiver: "bool", rust: "then_some", blood: "then_some", template: "if {recv} { Option.Some({0}) } else { Option.None }", mut_self: false, is_assoc: false, probe: "let _o: Option<u64> = if true { .Some(1) } else { .None }" },
+            MethodMapEntry { receiver: "PartialEq", rust: "eq", blood: "==", template: "({0}) == ({1})", mut_self: false, is_assoc: true, probe: "" },
+            MethodMapEntry { receiver: "PartialEq", rust: "ne", blood: "!=", template: "({0}) != ({1})", mut_self: false, is_assoc: true, probe: "" },
+            MethodMapEntry { receiver: "PartialOrd", rust: "partial_cmp", blood: "cmp", template: "Option.Some(({0}).cmp({1}))", mut_self: false, is_assoc: true, probe: "" },
+        ],
+        const_map: [
+            ConstMapEntry { rust: "u8::MIN", blood: "std.u8.MIN" },
+            ConstMapEntry { rust: "u8::MAX", blood: "std.u8.MAX" },
+            ConstMapEntry { rust: "u16::MIN", blood: "std.u16.MIN" },
+            ConstMapEntry { rust: "u16::MAX", blood: "std.u16.MAX" },
+            ConstMapEntry { rust: "u32::MIN", blood: "std.u32.MIN" },
+            ConstMapEntry { rust: "u32::MAX", blood: "std.u32.MAX" },
+            ConstMapEntry { rust: "u64::MIN", blood: "std.u64.MIN" },
+            ConstMapEntry { rust: "u64::MAX", blood: "std.u64.MAX" },
+            ConstMapEntry { rust: "usize::MIN", blood: "std.u64.MIN" },
+            ConstMapEntry { rust: "usize::MAX", blood: "std.u64.MAX" },
+            ConstMapEntry { rust: "i8::MIN", blood: "std.i8.MIN" },
+            ConstMapEntry { rust: "i8::MAX", blood: "std.i8.MAX" },
+            ConstMapEntry { rust: "i16::MIN", blood: "std.i16.MIN" },
+            ConstMapEntry { rust: "i16::MAX", blood: "std.i16.MAX" },
+            ConstMapEntry { rust: "i32::MIN", blood: "std.i32.MIN" },
+            ConstMapEntry { rust: "i32::MAX", blood: "std.i32.MAX" },
+            ConstMapEntry { rust: "i64::MIN", blood: "std.i64.MIN" },
+            ConstMapEntry { rust: "i64::MAX", blood: "std.i64.MAX" },
+            ConstMapEntry { rust: "isize::MIN", blood: "std.i64.MIN" },
+            ConstMapEntry { rust: "isize::MAX", blood: "std.i64.MAX" },
+            ConstMapEntry { rust: "f32::INFINITY", blood: "std.f32.INFINITY" },
+            ConstMapEntry { rust: "f32::NEG_INFINITY", blood: "std.f32.NEG_INFINITY" },
+            ConstMapEntry { rust: "f32::NAN", blood: "std.f32.NAN" },
+            ConstMapEntry { rust: "f64::INFINITY", blood: "std.f64.INFINITY" },
+            ConstMapEntry { rust: "f64::NEG_INFINITY", blood: "std.f64.NEG_INFINITY" },
+            ConstMapEntry { rust: "f64::NAN", blood: "std.f64.NAN" },
+            ConstMapEntry { rust: "char::MAX", blood: "0x10ffffu32" },
+            ConstMapEntry { rust: "char::REPLACEMENT_CHARACTER", blood: "0xfffdu32" },
+        ],
+        unsupported: [
+            UnsupportedEntry { rust: "mem::transmute", reason: "core::mem::transmute requires explicit safe conversion" },
+            UnsupportedEntry { rust: "ptr::from_ref", reason: "ptr::from_ref requires raw-pointer address-taking" },
+            UnsupportedEntry { rust: "ptr::from_mut", reason: "ptr::from_mut requires raw-pointer address-taking" },
+            UnsupportedEntry { rust: "ptr::read", reason: "ptr::read requires unsafe raw-pointer dereference" },
+            UnsupportedEntry { rust: "ptr::write", reason: "ptr::write requires unsafe raw-pointer dereference" },
+            UnsupportedEntry { rust: "ptr::copy", reason: "ptr::copy requires unsafe raw-pointer copy" },
+            UnsupportedEntry { rust: "ptr::copy_nonoverlapping", reason: "ptr::copy_nonoverlapping requires unsafe raw-pointer copy" },
+            UnsupportedEntry { rust: "ptr::drop_in_place", reason: "ptr::drop_in_place requires manual Drop lowering" },
+            UnsupportedEntry { rust: "slice::from_raw_parts", reason: "slice::from_raw_parts requires unsafe raw-pointer slice construction" },
+            UnsupportedEntry { rust: "slice::from_raw_parts_mut", reason: "slice::from_raw_parts_mut requires unsafe raw-pointer slice construction" },
+            UnsupportedEntry { rust: "MaybeUninit::uninit", reason: "MaybeUninit::uninit requires uninitialized memory semantics" },
+            UnsupportedEntry { rust: "Cell::from_mut", reason: "Cell::from_mut requires interior mutability aliasing" },
+            UnsupportedEntry { rust: "offset_of!", reason: "offset_of! requires target layout metadata" },
+            UnsupportedEntry { rust: "addr_of!", reason: "addr_of! requires raw-pointer address-taking" },
+            UnsupportedEntry { rust: "addr_of_mut!", reason: "addr_of_mut! requires raw-pointer address-taking" },
+            UnsupportedEntry { rust: "env!", reason: "env! requires build-time env metadata" },
+            UnsupportedEntry { rust: "option_env!", reason: "option_env! requires build-time env metadata" },
+            UnsupportedEntry { rust: "file!", reason: "file! requires active source file path in EmitCtx" },
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast lookup APIs
+// ---------------------------------------------------------------------------
+
+pub fn active_blood_version(spec: BloodTargetSpec) -> str {
+    spec.version.clone()
+}
+
+pub fn is_blood_keyword_spec(spec: BloodTargetSpec, name: str) -> bool {
+    for i in 0..spec.reserved_keywords.len() {
+        if spec.reserved_keywords[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_non_derivable_field(spec: BloodTargetSpec, derive_name: str, field_ty: str) -> bool {
+    let base = strip_generic_args(field_ty.trim())
+    let xs = match derive_name {
+        "Eq" | "PartialEq" => spec.non_eq_types
+        "Hash" => spec.non_hash_types
+        "Ord" | "PartialOrd" => spec.non_ord_types
+        "Copy" => spec.non_copy_types
+        _ => return false
+    }
+    for i in 0..xs.len() {
+        if xs[i] == base || xs[i] == field_ty.trim() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_spec_non_copy(spec: BloodTargetSpec, base_ty: str) -> bool {
+    let base = strip_generic_args(base_ty.trim())
+    for i in 0..spec.non_copy_types.len() {
+        if spec.non_copy_types[i] == base {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_capability_in_host(spec: BloodTargetSpec, service_or_cap: str) -> bool {
+    for i in 0..spec.capabilities.len() {
+        let c = spec.capabilities[i]
+        if c.service == service_or_cap || c.cap == service_or_cap {
+            return c.in_host
+        }
+    }
+    false
+}
+
+pub fn lookup_type_map(spec: RustMappingSpec, rust_name: str) -> Option<TypeMapEntry> {
+    let trimmed = rust_name.trim()
+    for i in 0..spec.type_map.len() {
+        let e = spec.type_map[i]
+        if e.rust == trimmed {
+            return .Some(TypeMapEntry {
+                rust: e.rust.clone(),
+                blood: e.blood.clone(),
+                arity: e.arity,
+                drop_trailing_generics: e.drop_trailing_generics,
+                is_copy: e.is_copy,
+                probe_expr: e.probe_expr.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn lookup_trait_map(spec: RustMappingSpec, rust_name: str) -> Option<TraitMapEntry> {
+    let trimmed = rust_name.trim()
+    for i in 0..spec.trait_map.len() {
+        let e = spec.trait_map[i]
+        if e.rust == trimmed {
+            return .Some(TraitMapEntry {
+                rust: e.rust.clone(),
+                blood: e.blood.clone(),
+                mode: e.mode.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn lookup_method_map(spec: RustMappingSpec, receiver: str, method: str) -> Option<MethodMapEntry> {
+    let r = receiver.trim()
+    let m = method.trim()
+    for i in 0..spec.method_map.len() {
+        let e = spec.method_map[i]
+        if e.receiver == r && e.rust == m {
+            return .Some(MethodMapEntry {
+                receiver: e.receiver.clone(),
+                rust: e.rust.clone(),
+                blood: e.blood.clone(),
+                template: e.template.clone(),
+                mut_self: e.mut_self,
+                is_assoc: e.is_assoc,
+                probe: e.probe.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn lookup_const_map(spec: RustMappingSpec, rust_const: str) -> Option<str> {
+    let c = rust_const.trim()
+    for i in 0..spec.const_map.len() {
+        let e = spec.const_map[i]
+        if e.rust == c {
+            return .Some(e.blood.clone())
+        }
+    }
+    .None
+}
+
+pub fn lookup_unsupported(spec: RustMappingSpec, rust_name: str) -> Option<str> {
+    let k = rust_name.trim()
+    for i in 0..spec.unsupported.len() {
+        let e = spec.unsupported[i]
+        if e.rust == k {
+            return .Some(e.reason.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Dependency-free TOML parser & dumper for spec files
+// ---------------------------------------------------------------------------
+
+priv fn st_strip_comment(line: str) -> str {
+    let in_str = false
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' && in_str {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            in_str = !in_str
+        } else if b == '#' && !in_str {
+            let v: view str = line[0..i]
+            return v.trim()
+        }
+        i += 1
+    }
+    line.trim()
+}
+
+priv fn st_unescape_toml_str(s: str) -> Result<str, str> {
+    let t = s.trim()
+    if t.len() < 2 || t.byte(0) != '"' || t.byte(t.len() - 1) != '"' {
+        return .Err("expected quoted TOML string, got '${t}'")
+    }
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let i: u64 = 1
+    let end = t.len() - 1
+    while i < end {
+        let b = t.byte(i)
+        if b == '\\' && i + 1 < end {
+            let nx = t.byte(i + 1)
+            match nx {
+                '"' => out.push_byte('"')
+                '\\' => out.push_byte('\\')
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(nx)
+                }
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let res = out.to_str() catch { std.Malformed => return .Err("invalid UTF-8 in TOML string") }
+    .Ok(res)
+}
+
+priv fn st_escape_toml_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn st_parse_toml_bool(v: str) -> Result<bool, str> {
+    let t = v.trim()
+    if t == "true" { return .Ok(true) }
+    if t == "false" { return .Ok(false) }
+    .Err("expected TOML bool, got '${t}'")
+}
+
+priv fn st_parse_toml_u32(v: str) -> Result<u32, str> {
+    let t = v.trim()
+    let n = std.num.parse_u64(t) catch { _ => return .Err("expected TOML integer, got '${t}'") }
+    .Ok(n.to_u32())
+}
+
+priv fn st_parse_toml_str_array(raw: str) -> Result<Vec<str>, str> {
+    let t = raw.trim()
+    if t.len() < 2 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']' {
+        return .Err("expected TOML string array, got '${t}'")
+    }
+    let out: Vec<str> = []
+    let i: u64 = 1
+    let end = t.len() - 1
+    while i < end {
+        while i < end && (t.byte(i) == ' ' || t.byte(i) == '\t' || t.byte(i) == '\n' || t.byte(i) == '\r' || t.byte(i) == ',') {
+            i += 1
+        }
+        if i >= end { break }
+        if t.byte(i) != '"' {
+            return .Err("expected quoted element in TOML array")
+        }
+        let s_start = i
+        i += 1
+        while i < end {
+            if t.byte(i) == '\\' { i += 2; continue }
+            if t.byte(i) == '"' { i += 1; break }
+            i += 1
+        }
+        let elem_v: view str = t[s_start..i]
+        let elem = st_unescape_toml_str(elem_v.to_owned())?
+        out.push(elem)
+    }
+    .Ok(out)
+}
+
+priv fn st_split_kv(line: str) -> Result<(str, str), str> {
+    let in_str = false
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' && in_str { i += 2; continue }
+        if b == '"' { in_str = !in_str }
+        else if b == '=' && !in_str {
+            let kv: view str = line[0..i]
+            let vv: view str = line[(i + 1)..n]
+            return .Ok((kv.trim(), vv.trim()))
+        }
+        i += 1
+    }
+    .Err("expected key = value in TOML line: '${line}'")
+}
+
+pub fn load_blood_spec_toml(src: str) -> Result<BloodTargetSpec, str> {
+    let spec = default_blood_spec()
+    let saw_caps = false
+    let section = ""
+    let cur_cap = CapabilityEntry { service: "", cap: "", in_host: false }
+    let has_cur_cap = false
+    let lines = src.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = st_strip_comment(lines[i])
+        i += 1
+        if line.is_empty() { continue }
+        if line.starts_with("[[") && line.ends_with("]]") {
+            if has_cur_cap && !cur_cap.service.is_empty() {
+                spec.capabilities.push(cur_cap)
+                cur_cap = CapabilityEntry { service: "", cap: "", in_host: false }
+            }
+            let nv: view str = line[2..(line.len() - 2)]
+            section = nv.trim()
+            if section == "capability" {
+                if !saw_caps {
+                    spec.capabilities = []
+                    saw_caps = true
+                }
+                has_cur_cap = true
+            }
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            if has_cur_cap && !cur_cap.service.is_empty() {
+                spec.capabilities.push(cur_cap)
+                cur_cap = CapabilityEntry { service: "", cap: "", in_host: false }
+                has_cur_cap = false
+            }
+            let nv: view str = line[1..(line.len() - 1)]
+            section = nv.trim()
+            continue
+        }
+        let (k, raw_v) = st_split_kv(line)?
+        let v = if raw_v.starts_with("[") && !raw_v.ends_with("]") {
+            let acc = std.bytes.Bytes.with_capacity(raw_v.len() + 64)
+            acc.push_str(raw_v)
+            while i < lines.len() {
+                let nxt = st_strip_comment(lines[i])
+                i += 1
+                if nxt.is_empty() { continue }
+                acc.push_byte(' ')
+                acc.push_str(nxt)
+                if nxt.ends_with("]") { break }
+            }
+            acc.to_str() catch { std.Malformed => raw_v.clone() }
+        } else {
+            raw_v
+        }
+        match section {
+            "target" => match k {
+                "version" => { spec.version = st_unescape_toml_str(v)? }
+                "min_pin" => { spec.min_pin = st_unescape_toml_str(v)? }
+                "ffi_links_style" => { spec.ffi_links_style = st_unescape_toml_str(v)? }
+                "toolchain_root_only" => { spec.toolchain_root_only = st_parse_toml_bool(v)? }
+                "allow_generic_trait_methods" => { spec.allow_generic_trait_methods = st_parse_toml_bool(v)? }
+                "allow_pub_impl" => { spec.allow_pub_impl = st_parse_toml_bool(v)? }
+                "allow_impl_method_vis" => { spec.allow_impl_method_vis = st_parse_toml_bool(v)? }
+                "has_native_u128" => { spec.has_native_u128 = st_parse_toml_bool(v)? }
+                "has_native_async" => { spec.has_native_async = st_parse_toml_bool(v)? }
+                _ => return .Err("unknown [target] key '${k}'")
+            }
+            "keywords" => match k {
+                "reserved" => { spec.reserved_keywords = st_parse_toml_str_array(v)? }
+                _ => return .Err("unknown [keywords] key '${k}'")
+            }
+            "derives" => match k {
+                "non_eq" => { spec.non_eq_types = st_parse_toml_str_array(v)? }
+                "non_hash" => { spec.non_hash_types = st_parse_toml_str_array(v)? }
+                "non_ord" => { spec.non_ord_types = st_parse_toml_str_array(v)? }
+                "non_copy" => { spec.non_copy_types = st_parse_toml_str_array(v)? }
+                _ => return .Err("unknown [derives] key '${k}'")
+            }
+            "capability" => match k {
+                "service" => { cur_cap.service = st_unescape_toml_str(v)? }
+                "cap" => { cur_cap.cap = st_unescape_toml_str(v)? }
+                "in_host" => { cur_cap.in_host = st_parse_toml_bool(v)? }
+                _ => return .Err("unknown [[capability]] key '${k}'")
+            }
+            _ => return .Err("unknown section '[${section}]' in blood spec")
+        }
+    }
+    if has_cur_cap && !cur_cap.service.is_empty() {
+        spec.capabilities.push(cur_cap)
+    }
+    .Ok(spec)
+}
+
+pub fn load_rust_spec_toml(src: str) -> Result<RustMappingSpec, str> {
+    let spec = RustMappingSpec {
+        version: "1.101.0",
+        edition: "2024",
+        supported_editions: ["2015", "2018", "2021", "2024"],
+        type_map: [],
+        trait_map: [],
+        method_map: [],
+        const_map: [],
+        unsupported: [],
+    }
+    let section = ""
+    let cur_ty = TypeMapEntry { rust: "", blood: "", arity: 0, drop_trailing_generics: false, is_copy: false, probe_expr: "" }
+    let has_ty = false
+    let cur_tr = TraitMapEntry { rust: "", blood: "", mode: "map" }
+    let has_tr = false
+    let cur_m = MethodMapEntry { receiver: "", rust: "", blood: "", template: "", mut_self: false, is_assoc: false, probe: "" }
+    let has_m = false
+    let cur_c = ConstMapEntry { rust: "", blood: "" }
+    let has_c = false
+    let cur_u = UnsupportedEntry { rust: "", reason: "" }
+    let has_u = false
+    let lines = src.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = st_strip_comment(lines[i])
+        i += 1
+        if line.is_empty() { continue }
+        if line.starts_with("[[") && line.ends_with("]]") {
+            if has_ty && !cur_ty.rust.is_empty() { spec.type_map.push(cur_ty); cur_ty = TypeMapEntry { rust: "", blood: "", arity: 0, drop_trailing_generics: false, is_copy: false, probe_expr: "" }; has_ty = false }
+            if has_tr && !cur_tr.rust.is_empty() { spec.trait_map.push(cur_tr); cur_tr = TraitMapEntry { rust: "", blood: "", mode: "map" }; has_tr = false }
+            if has_m && !cur_m.rust.is_empty() { spec.method_map.push(cur_m); cur_m = MethodMapEntry { receiver: "", rust: "", blood: "", template: "", mut_self: false, is_assoc: false, probe: "" }; has_m = false }
+            if has_c && !cur_c.rust.is_empty() { spec.const_map.push(cur_c); cur_c = ConstMapEntry { rust: "", blood: "" }; has_c = false }
+            if has_u && !cur_u.rust.is_empty() { spec.unsupported.push(cur_u); cur_u = UnsupportedEntry { rust: "", reason: "" }; has_u = false }
+            let nv: view str = line[2..(line.len() - 2)]
+            section = nv.trim()
+            match section {
+                "type_map" => { has_ty = true }
+                "trait_map" => { has_tr = true }
+                "method_map" => { has_m = true }
+                "const_map" => { has_c = true }
+                "unsupported" => { has_u = true }
+                _ => return .Err("unknown array table '[[${section}]]' in rust spec")
+            }
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            if has_ty && !cur_ty.rust.is_empty() { spec.type_map.push(cur_ty); cur_ty = TypeMapEntry { rust: "", blood: "", arity: 0, drop_trailing_generics: false, is_copy: false, probe_expr: "" }; has_ty = false }
+            if has_tr && !cur_tr.rust.is_empty() { spec.trait_map.push(cur_tr); cur_tr = TraitMapEntry { rust: "", blood: "", mode: "map" }; has_tr = false }
+            if has_m && !cur_m.rust.is_empty() { spec.method_map.push(cur_m); cur_m = MethodMapEntry { receiver: "", rust: "", blood: "", template: "", mut_self: false, is_assoc: false, probe: "" }; has_m = false }
+            if has_c && !cur_c.rust.is_empty() { spec.const_map.push(cur_c); cur_c = ConstMapEntry { rust: "", blood: "" }; has_c = false }
+            if has_u && !cur_u.rust.is_empty() { spec.unsupported.push(cur_u); cur_u = UnsupportedEntry { rust: "", reason: "" }; has_u = false }
+            let nv: view str = line[1..(line.len() - 1)]
+            section = nv.trim()
+            continue
+        }
+        let (k, raw_v) = st_split_kv(line)?
+        let v = if raw_v.starts_with("[") && !raw_v.ends_with("]") {
+            let acc = std.bytes.Bytes.with_capacity(raw_v.len() + 64)
+            acc.push_str(raw_v)
+            while i < lines.len() {
+                let nxt = st_strip_comment(lines[i])
+                i += 1
+                if nxt.is_empty() { continue }
+                acc.push_byte(' ')
+                acc.push_str(nxt)
+                if nxt.ends_with("]") { break }
+            }
+            acc.to_str() catch { std.Malformed => raw_v.clone() }
+        } else {
+            raw_v
+        }
+        match section {
+            "rust" => match k {
+                "version" => { spec.version = st_unescape_toml_str(v)? }
+                "edition" => { spec.edition = st_unescape_toml_str(v)? }
+                "supported_editions" => { spec.supported_editions = st_parse_toml_str_array(v)? }
+                _ => return .Err("unknown [rust] key '${k}'")
+            }
+            "type_map" => match k {
+                "rust" => { cur_ty.rust = st_unescape_toml_str(v)? }
+                "blood" => { cur_ty.blood = st_unescape_toml_str(v)? }
+                "arity" => { cur_ty.arity = st_parse_toml_u32(v)? }
+                "drop_trailing_generics" => { cur_ty.drop_trailing_generics = st_parse_toml_bool(v)? }
+                "is_copy" => { cur_ty.is_copy = st_parse_toml_bool(v)? }
+                "probe_expr" => { cur_ty.probe_expr = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[type_map]] key '${k}'")
+            }
+            "trait_map" => match k {
+                "rust" => { cur_tr.rust = st_unescape_toml_str(v)? }
+                "blood" => { cur_tr.blood = st_unescape_toml_str(v)? }
+                "mode" => { cur_tr.mode = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[trait_map]] key '${k}'")
+            }
+            "method_map" => match k {
+                "receiver" => { cur_m.receiver = st_unescape_toml_str(v)? }
+                "rust" => { cur_m.rust = st_unescape_toml_str(v)? }
+                "blood" => { cur_m.blood = st_unescape_toml_str(v)? }
+                "template" => { cur_m.template = st_unescape_toml_str(v)? }
+                "mut_self" => { cur_m.mut_self = st_parse_toml_bool(v)? }
+                "is_assoc" => { cur_m.is_assoc = st_parse_toml_bool(v)? }
+                "probe" => { cur_m.probe = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[method_map]] key '${k}'")
+            }
+            "const_map" => match k {
+                "rust" => { cur_c.rust = st_unescape_toml_str(v)? }
+                "blood" => { cur_c.blood = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[const_map]] key '${k}'")
+            }
+            "unsupported" => match k {
+                "rust" => { cur_u.rust = st_unescape_toml_str(v)? }
+                "reason" => { cur_u.reason = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[unsupported]] key '${k}'")
+            }
+            _ => return .Err("unknown section '[${section}]' in rust spec")
+        }
+    }
+    if has_ty && !cur_ty.rust.is_empty() { spec.type_map.push(cur_ty) }
+    if has_tr && !cur_tr.rust.is_empty() { spec.trait_map.push(cur_tr) }
+    if has_m && !cur_m.rust.is_empty() { spec.method_map.push(cur_m) }
+    if has_c && !cur_c.rust.is_empty() { spec.const_map.push(cur_c) }
+    if has_u && !cur_u.rust.is_empty() { spec.unsupported.push(cur_u) }
+    .Ok(spec)
+}
+
+priv fn st_push_toml_array(mut out: std.bytes.Bytes, key: str, xs: Vec<str>) {
+    out.push_str(key)
+    out.push_str(" = [")
+    for i in 0..xs.len() {
+        if i > 0 { out.push_str(", ") }
+        st_escape_toml_str(mut out, xs[i])
+    }
+    out.push_str("]\n")
+}
+
+priv fn st_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn dump_blood_spec_toml(spec: BloodTargetSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("[target]\nversion = ")
+    st_escape_toml_str(mut out, spec.version)
+    out.push_str("\nmin_pin = ")
+    st_escape_toml_str(mut out, spec.min_pin)
+    out.push_str("\nffi_links_style = ")
+    st_escape_toml_str(mut out, spec.ffi_links_style)
+    out.push_str("\ntoolchain_root_only = ${st_bool_str(spec.toolchain_root_only)}")
+    out.push_str("\nallow_generic_trait_methods = ${st_bool_str(spec.allow_generic_trait_methods)}")
+    out.push_str("\nallow_pub_impl = ${st_bool_str(spec.allow_pub_impl)}")
+    out.push_str("\nallow_impl_method_vis = ${st_bool_str(spec.allow_impl_method_vis)}")
+    out.push_str("\nhas_native_u128 = ${st_bool_str(spec.has_native_u128)}")
+    out.push_str("\nhas_native_async = ${st_bool_str(spec.has_native_async)}\n\n")
+    out.push_str("[keywords]\n")
+    st_push_toml_array(mut out, "reserved", spec.reserved_keywords)
+    out.push_str("\n[derives]\n")
+    st_push_toml_array(mut out, "non_eq", spec.non_eq_types)
+    st_push_toml_array(mut out, "non_hash", spec.non_hash_types)
+    st_push_toml_array(mut out, "non_ord", spec.non_ord_types)
+    st_push_toml_array(mut out, "non_copy", spec.non_copy_types)
+    for i in 0..spec.capabilities.len() {
+        let c = spec.capabilities[i]
+        out.push_str("\n[[capability]]\nservice = ")
+        st_escape_toml_str(mut out, c.service)
+        out.push_str("\ncap = ")
+        st_escape_toml_str(mut out, c.cap)
+        out.push_str("\nin_host = ${st_bool_str(c.in_host)}\n")
+    }
+    out.to_str() catch { std.Malformed => "" }
+}
+
+pub fn dump_rust_spec_toml(spec: RustMappingSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("[rust]\nversion = ")
+    st_escape_toml_str(mut out, spec.version)
+    out.push_str("\nedition = ")
+    st_escape_toml_str(mut out, spec.edition)
+    out.push_byte('\n')
+    st_push_toml_array(mut out, "supported_editions", spec.supported_editions)
+    for i in 0..spec.type_map.len() {
+        let e = spec.type_map[i]
+        out.push_str("\n[[type_map]]\nrust = ")
+        st_escape_toml_str(mut out, e.rust)
+        out.push_str("\nblood = ")
+        st_escape_toml_str(mut out, e.blood)
+        out.push_str("\narity = ${e.arity}\ndrop_trailing_generics = ${st_bool_str(e.drop_trailing_generics)}\nis_copy = ${st_bool_str(e.is_copy)}\nprobe_expr = ")
+        st_escape_toml_str(mut out, e.probe_expr)
+        out.push_byte('\n')
+    }
+    for i in 0..spec.trait_map.len() {
+        let e = spec.trait_map[i]
+        out.push_str("\n[[trait_map]]\nrust = ")
+        st_escape_toml_str(mut out, e.rust)
+        out.push_str("\nblood = ")
+        st_escape_toml_str(mut out, e.blood)
+        out.push_str("\nmode = ")
+        st_escape_toml_str(mut out, e.mode)
+        out.push_byte('\n')
+    }
+    for i in 0..spec.method_map.len() {
+        let e = spec.method_map[i]
+        out.push_str("\n[[method_map]]\nreceiver = ")
+        st_escape_toml_str(mut out, e.receiver)
+        out.push_str("\nrust = ")
+        st_escape_toml_str(mut out, e.rust)
+        out.push_str("\nblood = ")
+        st_escape_toml_str(mut out, e.blood)
+        out.push_str("\ntemplate = ")
+        st_escape_toml_str(mut out, e.template)
+        out.push_str("\nmut_self = ${st_bool_str(e.mut_self)}\nis_assoc = ${st_bool_str(e.is_assoc)}\nprobe = ")
+        st_escape_toml_str(mut out, e.probe)
+        out.push_byte('\n')
+    }
+    for i in 0..spec.const_map.len() {
+        let e = spec.const_map[i]
+        out.push_str("\n[[const_map]]\nrust = ")
+        st_escape_toml_str(mut out, e.rust)
+        out.push_str("\nblood = ")
+        st_escape_toml_str(mut out, e.blood)
+        out.push_byte('\n')
+    }
+    for i in 0..spec.unsupported.len() {
+        let e = spec.unsupported[i]
+        out.push_str("\n[[unsupported]]\nrust = ")
+        st_escape_toml_str(mut out, e.rust)
+        out.push_str("\nreason = ")
+        st_escape_toml_str(mut out, e.reason)
+        out.push_byte('\n')
+    }
+    out.to_str() catch { std.Malformed => "" }
+}
+
+// ---------------------------------------------------------------------------
+// Probe generator for `2blood spec validate`
+// ---------------------------------------------------------------------------
+
+pub fn generate_blood_probe_source(blood_spec: BloodTargetSpec, rust_spec: RustMappingSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("namespace spec_probe\n\n")
+    out.push_str("// Generated by 2blood spec validate for Blood ${blood_spec.version} / Rust ${rust_spec.version}\n\n")
+    let ti: u64 = 0
+    for i in 0..rust_spec.type_map.len() {
+        let e = rust_spec.type_map[i]
+        if !e.probe_expr.trim().is_empty() {
+            out.push_str("pub fn probe_type_${ti}() {\n    ${e.probe_expr}\n}\n\n")
+            ti += 1
+        }
+    }
+    let mi: u64 = 0
+    for i in 0..rust_spec.method_map.len() {
+        let e = rust_spec.method_map[i]
+        if !e.probe.trim().is_empty() {
+            out.push_str("pub fn probe_method_${mi}() {\n    ${e.probe}\n}\n\n")
+            mi += 1
+        }
+    }
+    out.push_str("pub fn probe_consts() {\n")
+    for i in 0..rust_spec.const_map.len() {
+        let e = rust_spec.const_map[i]
+        out.push_str("    let _c_${i} = ${e.blood}\n")
+    }
+    out.push_str("}\n")
+    out.to_str() catch { std.Malformed => "" }
+}
+
+// ---------------------------------------------------------------------------
+// Agent-first declarative overlay rules (`--rules port-rules.toml`)
+// ---------------------------------------------------------------------------
+
+pub fn is_overlay_skipped(rules: PortOverlayRules, symbol: str) -> bool {
+    let s = symbol.trim()
+    for i in 0..rules.skip_items.len() {
+        if rules.skip_items[i] == s {
+            return true
+        }
+    }
+    false
+}
+
+pub fn lookup_overlay_rename(rules: PortOverlayRules, symbol: str) -> Option<str> {
+    let s = symbol.trim()
+    for i in 0..rules.renames.len() {
+        let r = rules.renames[i]
+        if r.from == s {
+            return .Some(r.to.clone())
+        }
+    }
+    .None
+}
+
+pub fn merge_overlay_rules(base: RustMappingSpec, overlay: PortOverlayRules) -> RustMappingSpec {
+    let out = clone_rust_spec(base)
+    for i in 0..overlay.type_map.len() {
+        let e = overlay.type_map[i]
+        let replaced = false
+        for j in 0..out.type_map.len() {
+            if out.type_map[j].rust == e.rust {
+                out.type_map[j] = TypeMapEntry {
+                    rust: e.rust.clone(),
+                    blood: e.blood.clone(),
+                    arity: e.arity,
+                    drop_trailing_generics: e.drop_trailing_generics,
+                    is_copy: e.is_copy,
+                    probe_expr: e.probe_expr.clone(),
+                }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.type_map.push(TypeMapEntry {
+                rust: e.rust.clone(),
+                blood: e.blood.clone(),
+                arity: e.arity,
+                drop_trailing_generics: e.drop_trailing_generics,
+                is_copy: e.is_copy,
+                probe_expr: e.probe_expr.clone(),
+            })
+        }
+    }
+    for i in 0..overlay.trait_map.len() {
+        let e = overlay.trait_map[i]
+        let replaced = false
+        for j in 0..out.trait_map.len() {
+            if out.trait_map[j].rust == e.rust {
+                out.trait_map[j] = TraitMapEntry {
+                    rust: e.rust.clone(),
+                    blood: e.blood.clone(),
+                    mode: e.mode.clone(),
+                }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.trait_map.push(TraitMapEntry {
+                rust: e.rust.clone(),
+                blood: e.blood.clone(),
+                mode: e.mode.clone(),
+            })
+        }
+    }
+    for i in 0..overlay.method_map.len() {
+        let e = overlay.method_map[i]
+        let replaced = false
+        for j in 0..out.method_map.len() {
+            if out.method_map[j].receiver == e.receiver && out.method_map[j].rust == e.rust {
+                out.method_map[j] = MethodMapEntry {
+                    receiver: e.receiver.clone(),
+                    rust: e.rust.clone(),
+                    blood: e.blood.clone(),
+                    template: e.template.clone(),
+                    mut_self: e.mut_self,
+                    is_assoc: e.is_assoc,
+                    probe: e.probe.clone(),
+                }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.method_map.push(MethodMapEntry {
+                receiver: e.receiver.clone(),
+                rust: e.rust.clone(),
+                blood: e.blood.clone(),
+                template: e.template.clone(),
+                mut_self: e.mut_self,
+                is_assoc: e.is_assoc,
+                probe: e.probe.clone(),
+            })
+        }
+    }
+    for i in 0..overlay.const_map.len() {
+        let e = overlay.const_map[i]
+        let replaced = false
+        for j in 0..out.const_map.len() {
+            if out.const_map[j].rust == e.rust {
+                out.const_map[j] = ConstMapEntry {
+                    rust: e.rust.clone(),
+                    blood: e.blood.clone(),
+                }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.const_map.push(ConstMapEntry {
+                rust: e.rust.clone(),
+                blood: e.blood.clone(),
+            })
+        }
+    }
+    for i in 0..overlay.unsupported.len() {
+        let e = overlay.unsupported[i]
+        let replaced = false
+        for j in 0..out.unsupported.len() {
+            if out.unsupported[j].rust == e.rust {
+                out.unsupported[j] = UnsupportedEntry {
+                    rust: e.rust.clone(),
+                    reason: e.reason.clone(),
+                }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.unsupported.push(UnsupportedEntry {
+                rust: e.rust.clone(),
+                reason: e.reason.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
+    let rules = empty_overlay_rules()
+    let section = ""
+    let cur_ty = TypeMapEntry { rust: "", blood: "", arity: 0, drop_trailing_generics: false, is_copy: false, probe_expr: "" }
+    let has_ty = false
+    let cur_tr = TraitMapEntry { rust: "", blood: "", mode: "map" }
+    let has_tr = false
+    let cur_m = MethodMapEntry { receiver: "", rust: "", blood: "", template: "", mut_self: false, is_assoc: false, probe: "" }
+    let has_m = false
+    let cur_c = ConstMapEntry { rust: "", blood: "" }
+    let has_c = false
+    let cur_u = UnsupportedEntry { rust: "", reason: "" }
+    let has_u = false
+    let cur_r = RenameRule { from: "", to: "" }
+    let has_r = false
+    let cur_f = FfiLinkRule { name: "", kind: "dylib" }
+    let has_f = false
+    let lines = src.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = st_strip_comment(lines[i])
+        i += 1
+        if line.is_empty() { continue }
+        if line.starts_with("[[") && line.ends_with("]]") {
+            if has_ty && !cur_ty.rust.is_empty() { rules.type_map.push(cur_ty); cur_ty = TypeMapEntry { rust: "", blood: "", arity: 0, drop_trailing_generics: false, is_copy: false, probe_expr: "" }; has_ty = false }
+            if has_tr && !cur_tr.rust.is_empty() { rules.trait_map.push(cur_tr); cur_tr = TraitMapEntry { rust: "", blood: "", mode: "map" }; has_tr = false }
+            if has_m && !cur_m.rust.is_empty() { rules.method_map.push(cur_m); cur_m = MethodMapEntry { receiver: "", rust: "", blood: "", template: "", mut_self: false, is_assoc: false, probe: "" }; has_m = false }
+            if has_c && !cur_c.rust.is_empty() { rules.const_map.push(cur_c); cur_c = ConstMapEntry { rust: "", blood: "" }; has_c = false }
+            if has_u && !cur_u.rust.is_empty() { rules.unsupported.push(cur_u); cur_u = UnsupportedEntry { rust: "", reason: "" }; has_u = false }
+            if has_r && !cur_r.from.is_empty() { rules.renames.push(cur_r); cur_r = RenameRule { from: "", to: "" }; has_r = false }
+            if has_f && !cur_f.name.is_empty() { rules.ffi_links.push(cur_f); cur_f = FfiLinkRule { name: "", kind: "dylib" }; has_f = false }
+            let nv: view str = line[2..(line.len() - 2)]
+            section = nv.trim()
+            match section {
+                "type_map" => { has_ty = true }
+                "trait_map" => { has_tr = true }
+                "method_map" => { has_m = true }
+                "const_map" => { has_c = true }
+                "unsupported" => { has_u = true }
+                "rename" => { has_r = true }
+                "ffi_link" => { has_f = true }
+                _ => return .Err("unknown array table '[[${section}]]' in overlay rules")
+            }
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            if has_ty && !cur_ty.rust.is_empty() { rules.type_map.push(cur_ty); cur_ty = TypeMapEntry { rust: "", blood: "", arity: 0, drop_trailing_generics: false, is_copy: false, probe_expr: "" }; has_ty = false }
+            if has_tr && !cur_tr.rust.is_empty() { rules.trait_map.push(cur_tr); cur_tr = TraitMapEntry { rust: "", blood: "", mode: "map" }; has_tr = false }
+            if has_m && !cur_m.rust.is_empty() { rules.method_map.push(cur_m); cur_m = MethodMapEntry { receiver: "", rust: "", blood: "", template: "", mut_self: false, is_assoc: false, probe: "" }; has_m = false }
+            if has_c && !cur_c.rust.is_empty() { rules.const_map.push(cur_c); cur_c = ConstMapEntry { rust: "", blood: "" }; has_c = false }
+            if has_u && !cur_u.rust.is_empty() { rules.unsupported.push(cur_u); cur_u = UnsupportedEntry { rust: "", reason: "" }; has_u = false }
+            if has_r && !cur_r.from.is_empty() { rules.renames.push(cur_r); cur_r = RenameRule { from: "", to: "" }; has_r = false }
+            if has_f && !cur_f.name.is_empty() { rules.ffi_links.push(cur_f); cur_f = FfiLinkRule { name: "", kind: "dylib" }; has_f = false }
+            let nv: view str = line[1..(line.len() - 1)]
+            section = nv.trim()
+            continue
+        }
+        let (k, raw_v) = st_split_kv(line)?
+        let v = if raw_v.starts_with("[") && !raw_v.ends_with("]") {
+            let acc = std.bytes.Bytes.with_capacity(raw_v.len() + 64)
+            acc.push_str(raw_v)
+            while i < lines.len() {
+                let nxt = st_strip_comment(lines[i])
+                i += 1
+                if nxt.is_empty() { continue }
+                acc.push_byte(' ')
+                acc.push_str(nxt)
+                if nxt.ends_with("]") { break }
+            }
+            acc.to_str() catch { std.Malformed => raw_v.clone() }
+        } else {
+            raw_v
+        }
+        match section {
+            "skip" => match k {
+                "items" => { rules.skip_items = st_parse_toml_str_array(v)? }
+                _ => return .Err("unknown [skip] key '${k}' in overlay rules")
+            }
+            "type_map" => match k {
+                "rust" => { cur_ty.rust = st_unescape_toml_str(v)? }
+                "blood" => { cur_ty.blood = st_unescape_toml_str(v)? }
+                "arity" => { cur_ty.arity = st_parse_toml_u32(v)? }
+                "drop_trailing_generics" => { cur_ty.drop_trailing_generics = st_parse_toml_bool(v)? }
+                "is_copy" => { cur_ty.is_copy = st_parse_toml_bool(v)? }
+                "probe_expr" => { cur_ty.probe_expr = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[type_map]] key '${k}'")
+            }
+            "trait_map" => match k {
+                "rust" => { cur_tr.rust = st_unescape_toml_str(v)? }
+                "blood" => { cur_tr.blood = st_unescape_toml_str(v)? }
+                "mode" => { cur_tr.mode = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[trait_map]] key '${k}'")
+            }
+            "method_map" => match k {
+                "receiver" => { cur_m.receiver = st_unescape_toml_str(v)? }
+                "rust" => { cur_m.rust = st_unescape_toml_str(v)? }
+                "blood" => { cur_m.blood = st_unescape_toml_str(v)? }
+                "template" => { cur_m.template = st_unescape_toml_str(v)? }
+                "mut_self" => { cur_m.mut_self = st_parse_toml_bool(v)? }
+                "is_assoc" => { cur_m.is_assoc = st_parse_toml_bool(v)? }
+                "probe" => { cur_m.probe = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[method_map]] key '${k}'")
+            }
+            "const_map" => match k {
+                "rust" => { cur_c.rust = st_unescape_toml_str(v)? }
+                "blood" => { cur_c.blood = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[const_map]] key '${k}'")
+            }
+            "unsupported" => match k {
+                "rust" => { cur_u.rust = st_unescape_toml_str(v)? }
+                "reason" => { cur_u.reason = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[unsupported]] key '${k}'")
+            }
+            "rename" => match k {
+                "from" => { cur_r.from = st_unescape_toml_str(v)? }
+                "to" => { cur_r.to = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[rename]] key '${k}'")
+            }
+            "ffi_link" => match k {
+                "name" => { cur_f.name = st_unescape_toml_str(v)? }
+                "kind" => { cur_f.kind = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[ffi_link]] key '${k}'")
+            }
+            _ => return .Err("unknown section '[${section}]' in overlay rules")
+        }
+    }
+    if has_ty && !cur_ty.rust.is_empty() { rules.type_map.push(cur_ty) }
+    if has_tr && !cur_tr.rust.is_empty() { rules.trait_map.push(cur_tr) }
+    if has_m && !cur_m.rust.is_empty() { rules.method_map.push(cur_m) }
+    if has_c && !cur_c.rust.is_empty() { rules.const_map.push(cur_c) }
+    if has_u && !cur_u.rust.is_empty() { rules.unsupported.push(cur_u) }
+    if has_r && !cur_r.from.is_empty() { rules.renames.push(cur_r) }
+    if has_f && !cur_f.name.is_empty() { rules.ffi_links.push(cur_f) }
+    .Ok(rules)
+}

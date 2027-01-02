@@ -1,0 +1,94 @@
+namespace twoblood
+
+test "spec_tables default blood and rust specs round-trip via TOML" {
+    let b0 = default_blood_spec()
+    let b_toml = dump_blood_spec_toml(b0)
+    let .Ok(b1) = load_blood_spec_toml(b_toml) else { assert false; return }
+    assert b1.version == "0.0.30"
+    assert b1.min_pin == "0.0.30"
+    assert b1.ffi_links_style == "links"
+    assert b1.toolchain_root_only
+    assert !b1.allow_generic_trait_methods
+    assert !b1.allow_pub_impl
+    assert !b1.allow_impl_method_vis
+    assert !b1.has_native_u128
+    assert !b1.has_native_async
+    assert b1.reserved_keywords.len() == b0.reserved_keywords.len()
+    assert b1.capabilities.len() == b0.capabilities.len()
+    assert is_blood_keyword_spec(b1, "needs")
+    assert is_blood_keyword_spec(b1, "linear")
+    assert !is_blood_keyword_spec(b1, "widget")
+    assert is_non_derivable_field(b1, "Eq", "std.Range")
+    assert is_non_derivable_field(b1, "Hash", "std.Range")
+    assert is_non_derivable_field(b1, "Ord", "std.Range")
+    assert !is_non_derivable_field(b1, "Eq", "u64")
+    assert is_spec_non_copy(b1, "Vec<u64>")
+    assert !is_spec_non_copy(b1, "u64")
+    assert is_capability_in_host(b1, "std.sys.Stdio")
+    assert !is_capability_in_host(b1, "std.os.Libc")
+
+    let r0 = default_rust_spec()
+    let r_toml = dump_rust_spec_toml(r0)
+    let .Ok(r1) = load_rust_spec_toml(r_toml) else { assert false; return }
+    assert r1.version == "1.101.0"
+    assert r1.edition == "2024"
+    assert r1.type_map.len() == r0.type_map.len()
+    assert r1.trait_map.len() == r0.trait_map.len()
+    assert r1.method_map.len() == r0.method_map.len()
+    assert r1.const_map.len() == r0.const_map.len()
+    assert r1.unsupported.len() == r0.unsupported.len()
+    assert lookup_type_map(r1, "HashMap").is_some()
+    assert lookup_type_map(r1, "NonNull").is_some()
+    assert lookup_trait_map(r1, "Display").is_some()
+    assert lookup_method_map(r1, "u64", "from_str").is_some()
+    let .Some(cmax) = lookup_const_map(r1, "u64::MAX") else { assert false; return }
+    assert cmax == "std.u64.MAX"
+    assert lookup_unsupported(r1, "mem::transmute").is_some()
+    assert lookup_unsupported(r1, "Vec::push").is_none()
+}
+
+test "spec_tables runtime TOML override flips target flags cleanly" {
+    let custom = "[target]\nversion = \"0.0.31\"\nmin_pin = \"0.0.31\"\nhas_native_u128 = true\nallow_generic_trait_methods = true\n"
+    let .Ok(spec) = load_blood_spec_toml(custom) else { assert false; return }
+    assert active_blood_version(spec) == "0.0.31"
+    assert spec.has_native_u128
+    assert spec.allow_generic_trait_methods
+    assert spec.ffi_links_style == "links"
+    assert is_blood_keyword_spec(spec, "fails")
+}
+
+test "spec_tables loads repo specs/*.toml files and generates valid probe" {
+    provide { std.sys.Host } {
+        let b_src = std.sys.Fs.read_text("specs/blood-0.0.30.toml") catch { _ => { assert false; return } }
+        let r_src = std.sys.Fs.read_text("specs/rust-to-blood.toml") catch { _ => { assert false; return } }
+        let .Ok(b) = load_blood_spec_toml(b_src) else { assert false; return }
+        let .Ok(r) = load_rust_spec_toml(r_src) else { assert false; return }
+        assert b.version == default_blood_spec().version
+        assert b.reserved_keywords.len() == default_blood_spec().reserved_keywords.len()
+        assert b.capabilities.len() == default_blood_spec().capabilities.len()
+        assert r.type_map.len() == default_rust_spec().type_map.len()
+        assert r.trait_map.len() == default_rust_spec().trait_map.len()
+        assert r.method_map.len() == default_rust_spec().method_map.len()
+        assert r.const_map.len() == default_rust_spec().const_map.len()
+        assert r.unsupported.len() == default_rust_spec().unsupported.len()
+
+        let probe = generate_blood_probe_source(b, r)
+        assert probe.contains("namespace spec_probe")
+        assert probe.contains("pub fn probe_consts()")
+        assert probe.contains("std.u64.MAX")
+        assert probe.contains("std.OrderedMap")
+    }
+}
+
+test "spec_tables overlay rules parse and merge cleanly" {
+    let ov_toml = "[skip]\nitems = [\"legacy_helper\"]\n\n[[rename]]\nfrom = \"old_fn\"\nto = \"new_fn\"\n\n[[ffi_link]]\nname = \"z\"\nkind = \"dylib\"\n\n[[type_map]]\nrust = \"MyBuf\"\nblood = \"std.bytes.Bytes\"\narity = 0\ndrop_trailing_generics = false\nis_copy = false\nprobe_expr = \"\"\n\n[[const_map]]\nrust = \"u64::MAX\"\nblood = \"std.u64.MAX\"\n"
+    let .Ok(ov) = load_overlay_rules_toml(ov_toml) else { assert false; return }
+    assert is_overlay_skipped(ov, "legacy_helper")
+    assert !is_overlay_skipped(ov, "keep_me")
+    let .Some(rn) = lookup_overlay_rename(ov, "old_fn") else { assert false; return }
+    assert rn == "new_fn"
+    assert ov.ffi_links.len() == 1 && ov.ffi_links[0].name == "z"
+    let merged = merge_overlay_rules(default_rust_spec(), ov)
+    let .Some(mb) = lookup_type_map(merged, "MyBuf") else { assert false; return }
+    assert mb.blood == "std.bytes.Bytes"
+}
