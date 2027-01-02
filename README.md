@@ -4,11 +4,11 @@
 
 <p align="center">
   <a href="/system.conf"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.30-e51e3b?style=flat-square" alt="Pure Blood v0.0.30"></a>
-  <a href="/src/main.blood"><img src="https://img.shields.io/badge/Blood%20LOC-14%2C533-b8142c?style=flat-square" alt="14,533 lines of Pure Blood"></a>
+  <a href="/src/main.blood"><img src="https://img.shields.io/badge/Blood%20LOC-70%2C006-b8142c?style=flat-square" alt="70,006 production lines of Pure Blood"></a>
   <a href="/system.conf"><img src="https://img.shields.io/badge/Rust-1.101.0%20(Ed.%202024)-d4622b?style=flat-square" alt="Rust 1.101.0 Edition 2024"></a>
   <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-3a7ca5?style=flat-square" alt="License: MIT"></a>
-  <a href="/.github/workflows/ci.yml"><img src="https://img.shields.io/badge/Tests-187%2F187-2f855a?style=flat-square" alt="187/187 Tests"></a>
-  <a href="https://github.com/cinderflaer/2blood/releases"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64-4a5568?style=flat-square" alt="Platform: Linux x86_64"></a>
+  <a href="/.github/workflows/ci.yml"><img src="https://img.shields.io/badge/Tests-578%2F578-2f855a?style=flat-square" alt="578/578 Tests"></a>
+  <a href="https://github.com/cinderflaer/2blood/releases"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20arm64-4a5568?style=flat-square" alt="Platform: Linux x86_64 | arm64"></a>
 </p>
 
 <p align="center">
@@ -23,9 +23,9 @@
 
 <br>
 
-**2blood** is a native **Rust 1.101.0 (Edition 2024) → Blood (`v0.0.30`)** transpiler, multi-file workspace migrator, multi-host C-ABI bridge generator, and differential verifier written in **100% Pure Blood (`v0.0.30`)**. It compiles to a single native binary with **zero Python**, **zero Tree-sitter C bindings**, and **zero pinned nightly `rustc_private`** dependencies. The compiler tree under [`/src`](/src) holds `25` `.blood` files (`0` `.c`/`.h` files, `0` `std.Unsafe`).
+**2blood** is a native **Rust 1.101.0 (Edition 2024) → Blood (`v0.0.30`)** transpiler, multi-file workspace migrator, multi-host C-ABI bridge generator, and differential verifier written in **100% Pure Blood (`v0.0.30`)**. It compiles to a single native binary with **zero Python**, **zero Tree-sitter C bindings**, and **zero pinned nightly `rustc_private`** dependencies. The compiler tree under [`/src`](/src) holds `26` `.blood` files (`18` non-test production files totaling `70,006` LOC excluding `*_tests.blood` and inline tests, `8` test files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
-> **Status:** `v0.1.9` ships `187/187` passing native tests (including Issue `#31` mangled trait-impl call-site resolution on `str`/`[u8]`/`std::ffi::CStr`, compound `where`-clause trait bounds with HRTB stripping and Rust std-trait filtering, zero-arg closure IIFE unwrapping, multi-segment local-mod struct-literal stripping, `ptr::from_ref`/`from_mut` and `slice::from_raw_parts`, `env!`/`offset_of!`/`cfg_select!`/`izip!`, sub-second parallel Pass 1b macro caching, Cargo workspace globs & `--vendor <dir>`, and differential verification against `rustc 1.101.0 -C overflow-checks=yes`). On `rust-lang/rust/compiler/` (`79` crates, `2,285` `.rs` files, `~43 MB`, Linux `x86_64`, zero `rustc`-specific code), `2blood workspace compiler out --no-tests` transpiles **`1,651` `.blood` files (`28,033 / 28,254` functions = `99.22%`, `221` blocked, `−89.1%`)** in **`0.911 s` best / `0.974 s` median** (`24.6×` faster than `22.4 s`, `-j 1`: `2.723 s`, `100%` bit-identical) with **`0` structural errors** (`syntax_error`, `duplicate_definition`, `unsupported_type`, `unsupported_pattern`, `region_escape_loop_control`, `priv`-qualified), **`7,201` `unbound_name` (`−71.15%` from `24,963`)**, `56` `type_argument`, `40` `not_built_yet`, and **`6/79` zero-error crates** (`rustc_driver`, `rustc_error_codes`, `rustc_graphviz`, `rustc_llvm`, `rustc_main`, `rustc_ty_walk`); full mode with all 82 test files (`1,733` `.blood` files, **`28,842 / 29,078` = `99.19%`**) runs in **`0.923 s` best / `0.936 s` median** (`-j 1`: `2.734 s`, `100%` bit-identical) with **`0` structural errors**, `7,739` `unbound_name`, and **`5/79` zero-error crates**. Reproducible zero-Nix [`vsection`](https://github.com/cinderflaer/Vsection) builds live in [`/system.conf`](/system.conf).
+> **Status:** `v0.2.0` renames `rust2blood` → **`2blood`** (`twoblood` Blood package, `toolchain: "0.0.30"`) and ships **`578/578` passing native tests** (`0` lint errors, `0` third-party/corpus hardcodes across all 18 production files, verified by adversarial diff audit). Highlights include a boolean `#[cfg(...)]` evaluator (`CfgContext`) with mutual-exclusion deduplication, recursive `macro_rules!` expansion, full `Ffi.links` manifest emission, cross-module type-alias conflict scoping, Cargo `[package].name`/`version` inference, `--cfg`/`--target-os`/`--target-arch`/`--blood-bin`/`--crates` CLI flags, honest `mark_unsupported` diagnostics replacing silent unsafe/third-party stubs, and fixes for issues `#122–#133`. On a 14-crate real-world Rust corpus (`either`, `smallvec`, `bytes`, `bitflags`, `num-traits`, `itoa`, `ryu`, `indexmap`, `hashbrown`, `regex-syntax`, `icu4x-{yoke,zerovec,calendrical}`, `serde_core`), `2blood v0.2.0` achieves **`0` parse errors** across `6,952` functions (`980` honestly blocked, `1/14` zero-error crate `itoa`, `1,156` total Blood errors including `serde_core`'s expanded `711` fns / `1,076` on the 13-crate baseline comparison vs `1,222` in `v0.1.14`). Reproducible zero-Nix [`vsection`](https://github.com/cinderflaer/Vsection) builds live in [`/system.conf`](/system.conf).
 
 <table width="100%">
   <tr>
@@ -151,7 +151,12 @@ install -Dm755 2blood ~/.local/bin/2blood
 | `--edges` | Include boundary vectors (`MIN`, `MAX`, `-0.0`, `INFINITY`, `NEG_INFINITY`, byte slices) |
 | `--count N` / `--seed S` | Sample count per function (default `32`) and PRNG seed (default `42`) |
 | `--bench` | Compare native Rust vs Blood execution latency during `--verify` |
-| `--check` | Run `blood check` on the generated Blood package |
+| `--check` | Run `blood check --all-errors` on the generated Blood package and print full diagnostics |
+| `--blood-bin PATH` | Override path to `blood` binary used by `--check`/`--test`/`--build`/`--verify` |
+| `--crates LIST` | Filter workspace members to comma-separated crate names (retaining transitive in-workspace `deps:`) |
+| `--cfg KEY[=VAL]` | Enable custom `#[cfg(...)]` flag or key/value pair (e.g. `--cfg feature=serde`) |
+| `--target-os OS` | Override target OS for `#[cfg(target_os = "...")]` evaluation (default: `linux`) |
+| `--target-arch ARCH` | Override target arch for `#[cfg(target_arch = "...")]` evaluation (default: `x86_64`) |
 | `--strict` | Exit non-zero if any function is blocked or has parse errors |
 | `--json` | Emit machine-readable JSON summary report |
 | `--no-tests` / `--no-docs` | Omit `#[test]` lowering or doc comments |
@@ -177,9 +182,9 @@ Rust 1.101.0 source (.rs / Cargo.toml)
 | **Tokens & Lexer** | [`src/token.blood`](/src/token.blood), [`src/lexer.blood`](/src/lexer.blood) | Zero-copy spans, Rust 2024 tokens, weak `union`, nested block comments, raw & C-strings |
 | **Arena AST & Parser** | [`src/ast.blood`](/src/ast.blood), [`src/parser.blood`](/src/parser.blood), [`src/parser_item.blood`](/src/parser_item.blood), [`src/parser_expr.blood`](/src/parser_expr.blood) | Flat `u32` `id_pool` arena (no per-node `Vec` allocations), full items/exprs/patterns/let-chains/const-generics |
 | **Semantic Analysis** | [`src/sema.blood`](/src/sema.blood), [`src/sema_types.blood`](/src/sema_types.blood) | Struct/enum/trait/method tables, Rust→Blood type mapping, keyword escaping, transitive `mut`/`needs`/`fails` |
-| **Code Emitter** | [`src/emit.blood`](/src/emit.blood), [`src/emit_expr.blood`](/src/emit_expr.blood), [`src/emit_iter.blood`](/src/emit_iter.blood), [`src/emit_macros.blood`](/src/emit_macros.blood) | Blood `v0.0.30` codegen, iterator chain fusion, macro expansion, lossless 128-bit const splitting, TODO stubs |
-| **Tooling & CLI** | [`src/bridge.blood`](/src/bridge.blood), [`src/verify.blood`](/src/verify.blood), [`src/workspace.blood`](/src/workspace.blood), [`src/cli.blood`](/src/cli.blood), [`src/main.blood`](/src/main.blood) | C-ABI host bindings, differential verifier, crate migrator, benchmark runner, CLI |
-| **Test Suites** | [`src/lexer_tests.blood`](/src/lexer_tests.blood), [`src/parser_tests.blood`](/src/parser_tests.blood), [`src/sema_tests.blood`](/src/sema_tests.blood), [`src/emit_tests.blood`](/src/emit_tests.blood), [`src/tooling_tests.blood`](/src/tooling_tests.blood) | `72/72` unit, live E2E `blood check`, runtime, and verifier tests |
+| **Code Emitter & Macros** | [`src/macro_expand.blood`](/src/macro_expand.blood), [`src/emit.blood`](/src/emit.blood), [`src/emit_expr.blood`](/src/emit_expr.blood), [`src/emit_iter.blood`](/src/emit_iter.blood), [`src/emit_macros.blood`](/src/emit_macros.blood) | Boolean `#[cfg(...)]` evaluator (`CfgContext`), recursive `macro_rules!` expansion, Blood `v0.0.30` codegen, iterator chain fusion, lossless 128-bit const splitting, honest `// TODO(2blood)` stubs |
+| **Tooling & CLI** | [`src/bridge.blood`](/src/bridge.blood), [`src/verify.blood`](/src/verify.blood), [`src/workspace.blood`](/src/workspace.blood), [`src/cli.blood`](/src/cli.blood), [`src/main.blood`](/src/main.blood) | C-ABI host bindings (`Ffi.links`), differential verifier, multi-crate resolver, benchmark runner, CLI |
+| **Test Suites** | [`src/lexer_tests.blood`](/src/lexer_tests.blood), [`src/parser_tests.blood`](/src/parser_tests.blood), [`src/macro_cfg_tests.blood`](/src/macro_cfg_tests.blood), [`src/sema_tests.blood`](/src/sema_tests.blood), [`src/emit_items_tests.blood`](/src/emit_items_tests.blood), [`src/emit_tests.blood`](/src/emit_tests.blood), [`src/iter_tests.blood`](/src/iter_tests.blood), [`src/tooling_tests.blood`](/src/tooling_tests.blood) | `578/578` unit, live E2E `blood check`, runtime, and verifier tests |
 
 ---
 
@@ -209,11 +214,12 @@ blood build --release --opt 3 -o 2blood
 
 ## Honest Limits
 
-- **No procedural macro expansion or Cargo build-script execution:** `2blood` operates purely on Rust syntax and semantic analysis without loading `rustc_private`. Proc-macros and complex `macro_rules!` bodies are emitted as explicit `// TODO(2blood)` stubs.
-- **`async`/`.await`, inline `asm!`, and raw pointer arithmetic (`*mut T`):** Emit clean stub functions rather than unsound code; use `--strict` to fail CI on any stubbed function.
-- **128-bit arithmetic inside function bodies:** `u128`/`i128` constants >64-bit split losslessly into `(u64, u64)` `(lo, hi)` pairs, while >64-bit literals inside function bodies are flagged as unsupported instead of truncating silently.
+- **No procedural macro expansion or Cargo build-script execution:** `2blood` operates purely on Rust syntax and semantic analysis without loading `rustc_private`. Proc-macros, unexpanded third-party macros, `env!`/`option_env!`, `file!`, `offset_of!`, and expression-position `thread_local!` emit explicit `// TODO(2blood)` stubs and diagnostics rather than fake values.
+- **`async`/`.await`, inline `asm!`, `transmute`, and unsafe raw pointers (`*const T`/`*mut T`, `addr_of!`, `slice::from_raw_parts`):** Emit honest blocked stubs rather than unsound code or silent null pointers; use `--strict` to fail CI on any stubbed function.
+- **128-bit arithmetic inside function bodies:** `u128`/`i128` constants >64-bit split losslessly into `(u64, u64)` `(lo, hi)` pairs, while >64-bit literals/128-bit `from_*_bytes` inside function bodies are flagged as unsupported instead of truncating silently.
 - **`--edges` on unchecked integer arithmetic:** Inputs such as `i32::MIN + i32::MIN` intentionally panic on the Rust reference side under `rustc -C overflow-checks=yes`.
 - **Borrow-checker aliasing & custom `Drop`:** Complex mutable reference graphs, interior mutability (`Cell`/`RefCell`), and custom destructors require manual review after translation.
+- **Real-world multi-crate coverage is improving:** On our 14-crate corpus, parsing succeeds with `0` errors across `6,952` functions, but `13/14` crates still require manual porting for unlowered stdlib/trait-call/const-generic items (see `translation.json` `blocked_reasons` and `--check` output).
 
 ---
 
