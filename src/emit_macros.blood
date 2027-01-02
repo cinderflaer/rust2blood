@@ -40,6 +40,25 @@ priv fn macro_expr_needs_parens(ast: Ast, expr_id: u32) -> bool {
     }
 }
 
+pub fn lookup_macro_unsupported_reason(spec: RustMappingSpec, macro_key: str) -> str {
+    if lookup_unsupported(spec, macro_key) is .Some(reason) {
+        return reason
+    }
+    "unsupported macro: ${macro_key}"
+}
+
+priv fn emit_spec_unsupported_macro(mut ctx: EmitCtx, macro_key: str, fallback_out: str, detail: str) {
+    let base = lookup_macro_unsupported_reason(default_rust_spec(), macro_key)
+    let msg = if detail.is_empty() {
+        base
+    } else {
+        "${base} (${detail})"
+    }
+    ctx.diag(msg)
+    ctx.mark_unsupported(msg)
+    ctx.out.push_str(fallback_out)
+}
+
 priv fn byte_offset_to_line_col(src: str, off: u32) -> (u64, u64) {
     let lim = off.to_u64()
     if lim > src.len() { lim = src.len() }
@@ -135,18 +154,12 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         "option_env" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
-            let msg = "option_env!(${inner_raw}) requires build-time env metadata"
-            ctx.diag(msg)
-            ctx.mark_unsupported(msg)
-            ctx.out.push_str("{ let _oe: Option<str> = .None; _oe }")
+            emit_spec_unsupported_macro(mut ctx, "option_env!", "{ let _oe: Option<str> = .None; _oe }", inner_raw)
             return
         }
         "env" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
-            let msg = "env!(${inner_raw}) requires build-time env metadata"
-            ctx.diag(msg)
-            ctx.mark_unsupported(msg)
-            ctx.out.push_str("\"\"")
+            emit_spec_unsupported_macro(mut ctx, "env!", "\"\"", inner_raw)
             return
         }
         "include_str" => {
@@ -167,10 +180,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         "offset_of" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
-            let msg = "offset_of!(${inner_raw}) requires target layout metadata"
-            ctx.diag(msg)
-            ctx.mark_unsupported(msg)
-            ctx.out.push_byte('0')
+            emit_spec_unsupported_macro(mut ctx, "offset_of!", "0", inner_raw)
             return
         }
         "line" => {
@@ -184,10 +194,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "file" => {
-            let msg = "file! requires active source file path in EmitCtx"
-            ctx.diag(msg)
-            ctx.mark_unsupported(msg)
-            ctx.out.push_str("\"\"")
+            emit_spec_unsupported_macro(mut ctx, "file!", "\"\"", "")
             return
         }
         "module_path" => {
@@ -242,10 +249,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "addr_of" | "addr_of_mut" => {
-            let msg = "${seg}! requires raw-pointer address-taking"
-            ctx.diag(msg)
-            ctx.mark_unsupported(msg)
-            ctx.out.push_str("()")
+            emit_spec_unsupported_macro(mut ctx, "${seg}!", "()", "")
             return
         }
         "cfg_select" => {

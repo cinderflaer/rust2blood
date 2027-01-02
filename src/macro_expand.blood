@@ -2015,3 +2015,117 @@ pub fn expand_thread_local_item(raw: str) -> Option<str> {
     }
     .Some(out.to_str() catch { std.Malformed => "" })
 }
+
+// ---------------------------------------------------------------------------
+// Wave 3B: #[cfg_attr(pred, attrs...)] evaluator + item macro expansion
+// ---------------------------------------------------------------------------
+
+pub fn split_cfg_attr_top_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            i += 1
+            while i < n {
+                if s.byte(i) == '\\' { i += 2; continue }
+                if s.byte(i) == '"' { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if b == '(' { paren += 1 }
+        else if b == ')' && paren > 0 { paren -= 1 }
+        else if b == '[' { bracket += 1 }
+        else if b == ']' && bracket > 0 { bracket -= 1 }
+        else if b == ',' && paren == 0 && bracket == 0 {
+            let pv: view str = s[start..i]
+            let pt = pv.trim()
+            if !pt.is_empty() {
+                out.push(pt)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tv: view str = s[start..n]
+    let tt = tv.trim()
+    if !tt.is_empty() {
+        out.push(tt)
+    }
+    out
+}
+
+/// Evaluates `#[cfg_attr(predicate, attr1, attr2, ...)]` against `cfg`.
+/// Returns the active inner attribute strings if `predicate` is true, else `[]`.
+pub fn eval_cfg_attr_directive(predicate: str, attr_list: str, cfg: CfgContext) -> Vec<str> {
+    if !eval_cfg_pred(cfg, predicate) {
+        return []
+    }
+    split_cfg_attr_top_commas(attr_list)
+}
+
+/// Parses and evaluates a raw `#[cfg_attr(...)]` attribute string against `cfg`.
+/// Handles nested `cfg_attr(p1, cfg_attr(p2, attr))` recursively.
+pub fn eval_cfg_attr_directive_raw(attr_raw: str, cfg: CfgContext) -> Vec<str> {
+    let t = attr_raw.trim()
+    if t.starts_with("#![") && t.ends_with("]") && t.len() >= 4 {
+        let iv: view str = t[3..(t.len() - 1)]
+        t = iv.trim()
+    } else if t.starts_with("#[") && t.ends_with("]") && t.len() >= 3 {
+        let iv: view str = t[2..(t.len() - 1)]
+        t = iv.trim()
+    }
+    let .Some(inner) = cfg_unwrap_op(t, "cfg_attr") else {
+        return []
+    }
+    let parts = split_cfg_attr_top_commas(inner)
+    if parts.len() < 2 {
+        return []
+    }
+    if !eval_cfg_pred(cfg, parts[0]) {
+        return []
+    }
+    let out: Vec<str> = []
+    for i in 1..parts.len() {
+        let p = parts[i]
+        if p.starts_with("cfg_attr(") {
+            let nested = eval_cfg_attr_directive_raw(p, cfg)
+            for ni in 0..nested.len() {
+                out.push(nested[ni].clone())
+            }
+        } else {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Expands item-generating `macro_rules!` invocations recursively with bounded depth.
+/// Returns `Some(expanded_rust_items)` when at least one expansion succeeded.
+pub fn expand_macro_call_items(defs: Map<str, MacroRuleDef>, name: str, args_src: str, max_depth: u32) -> Option<str> {
+    let normalized = args_src.trim()
+    let wrapped = if normalized.len() >= 2 {
+        let f = normalized.byte(0)
+        let l = normalized.byte(normalized.len() - 1)
+        if (f == '(' && l == ')') || (f == '[' && l == ']') || (f == '{' && l == '}') {
+            normalized.clone()
+        } else {
+            "(${normalized})"
+        }
+    } else {
+        "(${normalized})"
+    }
+    let .Some(expanded) = expand_macro_call_recursive(defs, name, wrapped, max_depth) else {
+        return .None
+    }
+    let trimmed = expanded.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(trimmed)
+}

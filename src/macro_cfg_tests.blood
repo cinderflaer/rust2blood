@@ -179,3 +179,52 @@ test "include_str and include_bytes emit accurate missing-file diagnostics" {
     assert out2.diagnostics[0].contains("missing.bin")
     assert !out2.diagnostics[0].contains("use workspace or CLI mode")
 }
+
+test "cfg_attr directive evaluator handles nested predicates and multi-attr lists" {
+    let cfg = default_cfg_context()
+    let none = eval_cfg_attr_directive("feature = \"serde\"", "derive(Serialize, Deserialize)", cfg)
+    assert none.is_empty()
+
+    let unix_attrs = eval_cfg_attr_directive_raw("#[cfg_attr(unix, derive(Copy, Clone), allow(dead_code))]", cfg)
+    assert unix_attrs.len() == 2
+    assert unix_attrs[0] == "derive(Copy, Clone)"
+    assert unix_attrs[1] == "allow(dead_code)"
+
+    let nested = eval_cfg_attr_directive_raw("#[cfg_attr(all(unix, not(windows)), cfg_attr(feature = \"extra\", repr(C)))]", cfg)
+    assert nested.is_empty()
+    cfg_context_with_flag(mut cfg, "feature=extra")
+    let nested_on = eval_cfg_attr_directive_raw("#[cfg_attr(all(unix, not(windows)), cfg_attr(feature = \"extra\", repr(C)))]", cfg)
+    assert nested_on.len() == 1 && nested_on[0] == "repr(C)"
+}
+
+test "expand_macro_call_items expands multi-arm recursive item macros" {
+    let defs = Map.new<str, MacroRuleDef>()
+    let m1 = r#"macro_rules! make_const { ($v:vis $name:ident : $t:ty = $val:expr) => { $v const $name: $t = $val; }; }"#
+    let m2 = r#"macro_rules! make_consts { ( $( $v:vis $n:ident = $e:expr ),+ $(,)? ) => { $( make_const!($v $n : u64 = $e) )+ }; }"#
+    if parse_macro_rules_def(m1, Span { start: 0, end: m1.len().to_u32() }, "m", true) is .Some(d1) {
+        register_macro_def(mut defs, d1)
+    }
+    if parse_macro_rules_def(m2, Span { start: 0, end: m2.len().to_u32() }, "m", true) is .Some(d2) {
+        register_macro_def(mut defs, d2)
+    }
+    let exp = expand_macro_call_items(defs, "make_consts", "pub A = 1, B = 2", 8)
+    assert exp.is_some()
+    if exp is .Some(s) {
+        assert s.contains("pub const A: u64 = 1;")
+        assert s.contains("const B: u64 = 2;")
+    }
+}
+
+test "rich format specifiers and spec_tables unsupported macro policies" {
+    let src = "pub fn fmt_all(x: u64, o: Option<u64>) -> String {\n    let a = format!(\"{0}-{0}\", \"hi\");\n    let b = format!(\"{x:x}:{x:X}:{x:b}\", x = x);\n    let c = format!(\"{o:?}\");\n    format!(\"{a}|{b}|{c}\")\n}\n"
+    let out = transpile_source(src, default_opts())
+    assert out.blocked_count == 0
+    assert out.code.contains("std.enc.Case.Lower")
+    assert out.code.contains("std.enc.Case.Upper")
+    assert out.code.contains("Some(")
+
+    let spec = default_rust_spec()
+    assert lookup_macro_unsupported_reason(spec, "offset_of!").contains("target layout")
+    assert lookup_macro_unsupported_reason(spec, "addr_of!").contains("raw-pointer")
+    assert lookup_macro_unsupported_reason(spec, "env!").contains("build-time env")
+}
