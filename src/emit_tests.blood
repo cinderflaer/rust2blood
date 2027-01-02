@@ -9560,4 +9560,19 @@ probe = ""
         }
         """)?
     }
+    // 10. Generic enum Self::Variant in specialized impl emits .None (never LocalResult<T>.None),
+    //     and macro-in-type-arg marks unsupported instead of leaking raw `!`.
+    let b2_src = """
+    pub enum LocalRes<T> { None, Single(T) }
+    impl<T> LocalRes<T> {
+        pub fn empty() -> Self { Self::None }
+    }
+    pub fn bad_macro_ty(_x: Punctuated<u32, Token![,]>) {}
+    """
+    let b2_out = transpile_source(b2_src, TranspileOptions {})
+    assert b2_out.parse_errors.is_empty()
+    assert !b2_out.code.contains("LocalRes<T>.None")
+    assert b2_out.code.contains(".None")
+    assert b2_out.blocked_count == 1
+    assert b2_out.code.contains("macro type invocation")
 }

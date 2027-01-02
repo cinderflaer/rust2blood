@@ -1245,7 +1245,7 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                             }
                         } else if up.ends_with("::*") {
                             let base_v: view str = up[0..(up.len() - 3)]
-                            let base_u = base_v.trim()
+                            let base_u = strip_rel_mod_prefix(base_v.trim())
                             let owner_u = if base_u == "Ordering" || base_u == "cmp::Ordering" || base_u == "std::cmp::Ordering" || base_u == "core::cmp::Ordering" {
                                 if ctx.uses_atomic_ordering { "std.sync.Ordering" } else { "Ordering" }
                             } else if base_u == "atomic::Ordering" || base_u == "std::sync::atomic::Ordering" || base_u == "core::sync::atomic::Ordering" {
@@ -3485,6 +3485,23 @@ priv fn emit_path(mut ctx: EmitCtx, sema: SemaResult, raw_in: str) {
         for i in 0..parts.len() {
             if i > 0 {
                 ctx.out.push_byte('.')
+            }
+            if i == 0 && parts.len() == 2 && ((parts[0] == "Self" && !ctx.current_self_ty.is_empty() && ctx.current_self_ty.contains("<")) || parts[0].contains("<")) {
+                let sbase_e = if parts[0] == "Self" { strip_generic_args(ctx.current_self_ty) } else { strip_generic_args(parts[0]) }
+                if sema.enums.get_view(sbase_e) is .Some(se_info) {
+                    let is_var_s = false
+                    for vn_s in se_info.variants {
+                        if vn_s == parts[1] {
+                            is_var_s = true
+                            break
+                        }
+                    }
+                    if is_var_s {
+                        ctx.out.push_byte('.')
+                        ctx.out.push_str(escape_blood_ident(parts[1]))
+                        return
+                    }
+                }
             }
             if i == 0 && parts[i] == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.out.push_str(ctx.current_self_ty)

@@ -1161,6 +1161,12 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
         ctx.out.push_str("()")
         return
     }
+    if ast.find_macro_ty(ty_id) is .Some(mty_info) {
+        let mpath_s = span_str(ast.src, mty_info.path)
+        ctx.mark_unsupported("macro type invocation '${mpath_s}!' requires manual lowering")
+        ctx.out.push_str("()")
+        return
+    }
     let tk = ast.tys[ty_id.to_u64()].kind
     // Recurse structurally so `alias::Type` / `dep::submod::Type` are preserved inside refs, slices, tuples, arrays, and generic args.
     match tk {
