@@ -56,14 +56,55 @@ priv fn byte_offset_to_line_col(src: str, off: u32) -> (u64, u64) {
     (line, col)
 }
 
-pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, body_start: u32, body_end: u32, args: IdRange) {
-    let seg = strip_self_prefix(name)
-    match seg {
-        "info" | "debug" | "trace" | "warn" | "error"
-        | "info_span" | "debug_span" | "trace_span" | "warn_span" | "error_span" | "span" => {
-            ctx.out.push_str("()")
-            return
+priv fn is_known_builtin_macro(leaf: str) -> bool {
+    match leaf {
+        "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq" | "debug_assert_ne"
+        | "assert_matches" | "debug_assert_matches"
+        | "assert_lt" | "assert_le" | "assert_gt" | "assert_ge"
+        | "debug_assert_lt" | "debug_assert_le" | "debug_assert_gt" | "debug_assert_ge"
+        | "vec" | "format" | "format_args"
+        | "write" | "writeln" | "print" | "println" | "eprint" | "eprintln"
+        | "panic" | "todo" | "unimplemented" | "unreachable"
+        | "matches" | "dbg" | "concat" | "stringify" | "cfg"
+        | "env" | "option_env" | "include_str" | "include_bytes"
+        | "line" | "column" | "file" | "module_path" | "offset_of"
+        | "thread_local" | "try" | "r#try" | "addr_of" | "addr_of_mut"
+        | "cfg_select" => true
+        _ => false
+    }
+}
+
+priv fn normalize_builtin_macro_name(name: str) -> str {
+    let s = strip_self_prefix(name.trim())
+    let p = s.clone()
+    if p.starts_with("::") {
+        let v: view str = p[2..p.len()]
+        p = v.trim()
+    }
+    let stripped = if p.starts_with("core::") {
+        let v: view str = p[6..p.len()]
+        v.trim()
+    } else if p.starts_with("std::") {
+        let v: view str = p[5..p.len()]
+        v.trim()
+    } else if p.starts_with("alloc::") {
+        let v: view str = p[7..p.len()]
+        v.trim()
+    } else {
+        ""
+    }
+    if !stripped.is_empty() {
+        let leaf = last_path_segment(stripped)
+        if is_known_builtin_macro(leaf) {
+            return leaf.clone()
         }
+    }
+    s
+}
+
+pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, body_start: u32, body_end: u32, args: IdRange) {
+    let seg = normalize_builtin_macro_name(name)
+    match seg {
         "stringify" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
             emit_blood_escaped_str_lit(mut ctx, inner_raw)
@@ -93,20 +134,27 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "option_env" => {
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
+            let msg = "option_env!(${inner_raw}) requires build-time env metadata"
+            ctx.diag(msg)
+            ctx.mark_unsupported(msg)
             ctx.out.push_str("{ let _oe: Option<str> = .None; _oe }")
             return
         }
         "env" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
-            match inner_raw {
-                "\"CARGO_PKG_VERSION\"" => ctx.out.push_str("\"0.1.0\"")
-                "\"CARGO_PKG_NAME\"" => ctx.out.push_str("\"app\"")
-                "\"CARGO_PKG_VERSION_MAJOR\"" => ctx.out.push_str("\"0\"")
-                "\"CARGO_PKG_VERSION_MINOR\"" => ctx.out.push_str("\"1\"")
-                "\"CARGO_PKG_VERSION_PATCH\"" => ctx.out.push_str("\"0\"")
-                "\"CARGO_MANIFEST_DIR\"" => ctx.out.push_str("\".\"")
-                _ => ctx.out.push_str("\"\"")
-            }
+            let msg = "env!(${inner_raw}) requires build-time env metadata"
+            ctx.diag(msg)
+            ctx.mark_unsupported(msg)
+            ctx.out.push_str("\"\"")
+            return
+        }
+        "include_str" => {
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
+            let msg = "include_str!(${inner_raw}) requires a readable source-relative path (use workspace or CLI mode)"
+            ctx.diag(msg)
+            ctx.mark_unsupported(msg)
+            ctx.out.push_str("\"\"")
             return
         }
         "include_bytes" => {
@@ -118,6 +166,10 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "offset_of" => {
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
+            let msg = "offset_of!(${inner_raw}) requires target layout metadata"
+            ctx.diag(msg)
+            ctx.mark_unsupported(msg)
             ctx.out.push_byte('0')
             return
         }
@@ -132,6 +184,9 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "file" => {
+            let msg = "file! requires active source file path in EmitCtx"
+            ctx.diag(msg)
+            ctx.mark_unsupported(msg)
             ctx.out.push_str("\"\"")
             return
         }
@@ -187,28 +242,11 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "addr_of" | "addr_of_mut" => {
-            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
-                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-            } else {
-                ctx.out.push_str("()")
-            }
+            let msg = "${seg}! requires raw-pointer address-taking"
+            ctx.diag(msg)
+            ctx.mark_unsupported(msg)
+            ctx.out.push_str("()")
             return
-        }
-        "izip" => {
-            if args.len >= 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
-                ctx.out.push_byte('(')
-                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-                ctx.out.push_byte(')')
-                for zi in 1..args.len {
-                    let zidx = (args.start + zi).to_u64()
-                    if zidx < ast.id_pool.len() {
-                        ctx.out.push_str(".zip(")
-                        emit_expr(mut ctx, ast, sema, ast.id_pool[zidx])
-                        ctx.out.push_byte(')')
-                    }
-                }
-                return
-            }
         }
         "cfg_select" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
@@ -227,28 +265,17 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             ctx.out.push_str("{}")
             return
         }
-        "cfg_if" => {
-            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
-            let picked = eval_cfg_if_body(inner_raw)
-            if !picked.trim().is_empty() {
-                let sub_src = "fn __cfg_if() { ${picked} }"
-                let sub_ast = parse_rust(move sub_src)
-                if sub_ast.parse_errors.is_empty() && sub_ast.fns.len() == 1 && sub_ast.fns[0].body != NO_ID {
-                    let sub_sema = analyze_ast(sub_ast)
-                    ctx.out.push_str("{ ")
-                    emit_block_contents(mut ctx, sub_ast, sub_sema, sub_ast.fns[0].body)
-                    ctx.out.push_str(" }")
-                    return
-                }
-            }
-            ctx.out.push_str("{}")
-            return
-        }
         "thread_local" => {
+            let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
+            if expand_thread_local_item(inner_raw) is .Some(expanded) {
+                let msg = "thread_local! expanded item requires item-level lowering: ${expanded}"
+                ctx.diag(msg)
+            }
+            ctx.mark_unsupported("unsupported thread_local! in expression position")
             ctx.out.push_str("{}")
             return
         }
-        "vec" | "smallvec" | "thin_vec" => {
+        "vec" => {
             emit_vec_macro(mut ctx, ast, sema, body_start, body_end, args)
             return
         }
@@ -274,13 +301,13 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             emit_format_macro(mut ctx, ast, sema, args)
             ctx.out.push_byte(')')
         }
-        "assert" | "debug_assert" => emit_assert_macro(mut ctx, ast, sema, args)
-        "assert_eq" | "debug_assert_eq" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "!=")
-        "assert_ne" | "debug_assert_ne" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "==")
-        "assert_lt" | "debug_assert_lt" => emit_assert_cmp_macro(mut ctx, ast, sema, args, ">=")
-        "assert_le" | "debug_assert_le" => emit_assert_cmp_macro(mut ctx, ast, sema, args, ">")
-        "assert_gt" | "debug_assert_gt" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "<=")
-        "assert_ge" | "debug_assert_ge" => emit_assert_cmp_macro(mut ctx, ast, sema, args, "<")
+        "assert" | "debug_assert" => emit_assert_macro(mut ctx, ast, sema, body_start, body_end, args)
+        "assert_eq" | "debug_assert_eq" => emit_assert_cmp_macro(mut ctx, ast, sema, body_start, body_end, args, "!=", seg)
+        "assert_ne" | "debug_assert_ne" => emit_assert_cmp_macro(mut ctx, ast, sema, body_start, body_end, args, "==", seg)
+        "assert_lt" | "debug_assert_lt" => emit_assert_cmp_macro(mut ctx, ast, sema, body_start, body_end, args, ">=", seg)
+        "assert_le" | "debug_assert_le" => emit_assert_cmp_macro(mut ctx, ast, sema, body_start, body_end, args, ">", seg)
+        "assert_gt" | "debug_assert_gt" => emit_assert_cmp_macro(mut ctx, ast, sema, body_start, body_end, args, "<=", seg)
+        "assert_ge" | "debug_assert_ge" => emit_assert_cmp_macro(mut ctx, ast, sema, body_start, body_end, args, "<", seg)
         "unimplemented" => {
             ctx.out.push_str("assert(false)")
         }
@@ -392,18 +419,12 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                     ctx.macro_expand_depth -= 1
                     return
                 }
-                let qname = name.replace("::", ".")
-                let found_def: Option<MacroRuleDef> = if ctx.macro_defs.get_view(qname) is .Some(md0) {
-                    .Some(clone_macro_def(md0))
-                } else if ctx.macro_defs.get_view(seg) is .Some(md) {
-                    .Some(clone_macro_def(md))
-                } else {
-                    .None
-                }
-                if found_def is .Some(mdef) {
+                let found_def: Option<MacroRuleDef> = lookup_macro_def(ctx.macro_defs, name)
+                if found_def is .Some(_) {
                     let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
                     let wrapped = "(${inner_raw})"
-                    if expand_macro_call(mdef, wrapped) is .Some(expanded) {
+                    let max_rec: u32 = if ctx.macro_expand_depth < 16 { 16 - ctx.macro_expand_depth } else { 1 }
+                    if expand_macro_call_recursive(ctx.macro_defs, name, wrapped, max_rec) is .Some(expanded) {
                         let wrap_src = "fn __m() { ${expanded} }"
                         let sub_ast = parse_rust(move wrap_src)
                         if sub_ast.parse_errors.len() == 0 && sub_ast.fns.len() == 1 {
@@ -452,15 +473,6 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                         }
                     }
                 }
-            }
-            let leaf = last_path_segment(seg)
-            match leaf {
-                "const_assert" | "static_assert" | "const_assert_eq" | "const_assert_ne"
-                | "assert_eq_size" | "assert_impl_all" | "assert_impl_any" | "assert_fields" => {
-                    ctx.out.push_str("()")
-                    return
-                }
-                _ => {}
             }
             ctx.mark_unsupported("unsupported macro: ${name}!")
             ctx.out.push_str("()")
@@ -654,12 +666,18 @@ priv fn eval_concat_macro_str(raw: str) -> str {
         } else if part.starts_with("'") && part.ends_with("'") && part.len() >= 3 {
             let inner_v: view str = part[1..(part.len() - 1)]
             out.push_str(unescape_concat_str(inner_v.to_owned()))
-        } else if part.starts_with("stringify!(") && part.ends_with(")") && part.len() >= 12 {
-            let inner_v: view str = part[11..(part.len() - 1)]
-            out.push_str(inner_v.trim())
-        } else if part.starts_with("concat!(") && part.ends_with(")") && part.len() >= 9 {
-            let inner_v: view str = part[8..(part.len() - 1)]
-            out.push_str(eval_concat_macro_str(inner_v))
+        } else if (part.starts_with("stringify!(") || part.starts_with("core::stringify!(") || part.starts_with("std::stringify!(")) && part.ends_with(")") {
+            let bang = part.find("!(") catch { NotFound => part.len() }
+            if bang + 2 < part.len() {
+                let inner_v: view str = part[(bang + 2)..(part.len() - 1)]
+                out.push_str(inner_v.trim())
+            }
+        } else if (part.starts_with("concat!(") || part.starts_with("core::concat!(") || part.starts_with("std::concat!(")) && part.ends_with(")") {
+            let bang = part.find("!(") catch { NotFound => part.len() }
+            if bang + 2 < part.len() {
+                let inner_v: view str = part[(bang + 2)..(part.len() - 1)]
+                out.push_str(eval_concat_macro_str(inner_v))
+            }
         } else if !part.is_empty() {
             out.push_str(normalize_concat_lit(part))
         }
@@ -672,12 +690,82 @@ priv fn eval_concat_macro_str(raw: str) -> str {
     out.to_str() catch { std.Malformed => "" }
 }
 
+priv fn skip_rust_str_char_or_comment(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return n }
+    let b = s.byte(i)
+    if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+        let j = i + 2
+        while j < n && s.byte(j) != '\n' { j += 1 }
+        return j
+    }
+    if b == '"' {
+        let j = i + 1
+        while j < n {
+            if s.byte(j) == '\\' { j += 2; continue }
+            if s.byte(j) == '"' { return j + 1 }
+            j += 1
+        }
+        return n
+    }
+    if (b == 'r' || (b == 'b' && i + 1 < n && s.byte(i + 1) == 'r')) {
+        let k = if b == 'b' { i + 2 } else { i + 1 }
+        let hashes: u64 = 0
+        while k < n && s.byte(k) == '#' { hashes += 1; k += 1 }
+        if k < n && s.byte(k) == '"' {
+            let j = k + 1
+            while j < n {
+                if s.byte(j) == '"' {
+                    let ok = true
+                    for h in 0..hashes {
+                        if j + 1 + h >= n || s.byte(j + 1 + h) != '#' {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok { return j + 1 + hashes }
+                }
+                j += 1
+            }
+            return n
+        }
+    }
+    if b == '\'' {
+        // Distinguish char literal ('x', '\n', '\x41', '\u{...}') from lifetime ('a, 'static).
+        if i + 2 < n && s.byte(i + 1) != '\\' && s.byte(i + 2) == '\'' {
+            return i + 3
+        }
+        if i + 3 < n && s.byte(i + 1) == '\\' {
+            let j = i + 2
+            while j < n && j < i + 12 && s.byte(j) != '\n' {
+                if s.byte(j) == '\'' {
+                    return j + 1
+                }
+                j += 1
+            }
+        }
+        return i + 1
+    }
+    i
+}
+
 pub fn eval_cfg_if_body(raw: str) -> str {
+    eval_cfg_if_body_with_cfg(raw, default_cfg_context())
+}
+
+pub fn eval_cfg_if_body_with_cfg(raw: str, cfg: CfgContext) -> str {
     let n = raw.len()
     let i: u64 = 0
     while i < n {
-        while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\n' || raw.byte(i) == '\r') {
-            i += 1
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                i += 1
+            } else if b == '/' && i + 1 < n && raw.byte(i + 1) == '/' {
+                i = skip_rust_str_char_or_comment(raw, i)
+            } else {
+                break
+            }
         }
         if i >= n { break }
         let matched = false
@@ -706,12 +794,13 @@ pub fn eval_cfg_if_body(raw: str) -> str {
         if is_else && !has_if {
             matched = true
         } else if has_if {
-            // Expect `#[cfg(...)]`
             if i + 6 < n && raw.byte(i) == '#' && raw.byte(i + 1) == '[' {
                 let pstart = i + 2
                 let bdepth: u32 = 1
                 i += 2
                 while i < n && bdepth > 0 {
+                    let nx = skip_rust_str_char_or_comment(raw, i)
+                    if nx > i { i = nx; continue }
                     let ch = raw.byte(i)
                     if ch == '[' { bdepth += 1 }
                     else if ch == ']' {
@@ -725,7 +814,7 @@ pub fn eval_cfg_if_body(raw: str) -> str {
                 if i < n { i += 1 }
                 if attr_s.starts_with("cfg(") && attr_s.ends_with(")") && attr_s.len() >= 5 {
                     let pred_v: view str = attr_s[4..(attr_s.len() - 1)]
-                    matched = eval_cfg_macro_pred(pred_v)
+                    matched = eval_cfg_pred(cfg, pred_v)
                 }
             } else {
                 break
@@ -733,8 +822,11 @@ pub fn eval_cfg_if_body(raw: str) -> str {
         } else {
             break
         }
-        while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\n' || raw.byte(i) == '\r') {
-            i += 1
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 }
+            else if b == '/' && i + 1 < n && raw.byte(i + 1) == '/' { i = skip_rust_str_char_or_comment(raw, i) }
+            else { break }
         }
         if i >= n || raw.byte(i) != '{' {
             break
@@ -743,6 +835,8 @@ pub fn eval_cfg_if_body(raw: str) -> str {
         let depth: u32 = 1
         i += 1
         while i < n && depth > 0 {
+            let nx = skip_rust_str_char_or_comment(raw, i)
+            if nx > i { i = nx; continue }
             let ch = raw.byte(i)
             if ch == '{' { depth += 1 }
             else if ch == '}' {
@@ -762,17 +856,26 @@ pub fn eval_cfg_if_body(raw: str) -> str {
 }
 
 pub fn eval_cfg_select_body(raw: str) -> str {
+    eval_cfg_select_body_with_cfg(raw, default_cfg_context())
+}
+
+pub fn eval_cfg_select_body_with_cfg(raw: str, cfg: CfgContext) -> str {
     let n = raw.len()
     let i: u64 = 0
     let first_body = ""
     while i < n {
-        while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\n' || raw.byte(i) == '\r' || raw.byte(i) == ',') {
-            i += 1
+        while i < n {
+            let b = raw.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' { i += 1 }
+            else if b == '/' && i + 1 < n && raw.byte(i + 1) == '/' { i = skip_rust_str_char_or_comment(raw, i) }
+            else { break }
         }
         if i >= n { break }
         let pred_start = i
         let pdepth: u32 = 0
         while i < n {
+            let nx = skip_rust_str_char_or_comment(raw, i)
+            if nx > i { i = nx; continue }
             let ch = raw.byte(i)
             if ch == '(' { pdepth += 1 }
             else if ch == ')' && pdepth > 0 { pdepth -= 1 }
@@ -795,6 +898,8 @@ pub fn eval_cfg_select_body(raw: str) -> str {
             let bdepth: u32 = 1
             i += 1
             while i < n && bdepth > 0 {
+                let nx = skip_rust_str_char_or_comment(raw, i)
+                if nx > i { i = nx; continue }
                 let ch = raw.byte(i)
                 if ch == '{' { bdepth += 1 }
                 else if ch == '}' {
@@ -809,8 +914,11 @@ pub fn eval_cfg_select_body(raw: str) -> str {
         } else {
             let estart = i
             let d: u32 = 0
-            while i < n && !(d == 0 && raw.byte(i) == ',') {
+            while i < n {
+                let nx = skip_rust_str_char_or_comment(raw, i)
+                if nx > i { i = nx; continue }
                 let ch = raw.byte(i)
+                if d == 0 && ch == ',' { break }
                 if ch == '(' || ch == '[' || ch == '{' { d += 1 }
                 else if (ch == ')' || ch == ']' || ch == '}') && d > 0 { d -= 1 }
                 i += 1
@@ -821,7 +929,7 @@ pub fn eval_cfg_select_body(raw: str) -> str {
         if first_body.is_empty() {
             first_body = body.clone()
         }
-        if pred == "_" || eval_cfg_macro_pred(pred) {
+        if pred == "_" || eval_cfg_pred(cfg, pred) {
             return body
         }
     }
@@ -829,64 +937,7 @@ pub fn eval_cfg_select_body(raw: str) -> str {
 }
 
 priv fn eval_cfg_macro_pred(raw: str) -> bool {
-    let t = raw.trim()
-    if t.is_empty() {
-        return false
-    }
-    if t.starts_with("not(") && t.ends_with(")") && t.len() >= 5 {
-        let inner_v: view str = t[4..(t.len() - 1)]
-        return !eval_cfg_macro_pred(inner_v)
-    }
-    if t.starts_with("all(") && t.ends_with(")") && t.len() >= 5 {
-        let inner_v: view str = t[4..(t.len() - 1)]
-        let rest = inner_v.trim()
-        while !rest.is_empty() {
-            let c = find_top_level_comma(rest)
-            let pv: view str = if c < rest.len() { rest[0..c] } else { rest[0..rest.len()] }
-            if !eval_cfg_macro_pred(pv) {
-                return false
-            }
-            if c >= rest.len() { break }
-            let nv: view str = rest[(c + 1)..rest.len()]
-            rest = nv.trim()
-        }
-        return true
-    }
-    if t.starts_with("any(") && t.ends_with(")") && t.len() >= 5 {
-        let inner_v: view str = t[4..(t.len() - 1)]
-        let rest = inner_v.trim()
-        while !rest.is_empty() {
-            let c = find_top_level_comma(rest)
-            let pv: view str = if c < rest.len() { rest[0..c] } else { rest[0..rest.len()] }
-            if eval_cfg_macro_pred(pv) {
-                return true
-            }
-            if c >= rest.len() { break }
-            let nv: view str = rest[(c + 1)..rest.len()]
-            rest = nv.trim()
-        }
-        return false
-    }
-    let eq_pos = t.find("=") catch { NotFound => t.len() }
-    if eq_pos < t.len() {
-        let lv: view str = t[0..eq_pos]
-        let rv: view str = t[(eq_pos + 1)..t.len()]
-        let k = lv.trim()
-        let v = rv.trim()
-        if (k == "target_os" && v == "\"linux\"")
-            || (k == "target_family" && v == "\"unix\"")
-            || (k == "target_arch" && v == "\"x86_64\"")
-            || (k == "target_pointer_width" && v == "\"64\"")
-            || (k == "target_endian" && v == "\"little\"")
-            || (k == "target_env" && v == "\"gnu\"") {
-            return true
-        }
-        return false
-    }
-    if t == "unix" {
-        return true
-    }
-    false
+    eval_cfg_pred(default_cfg_context(), raw)
 }
 
 priv fn emit_assert_matches_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
@@ -916,23 +967,12 @@ priv fn find_top_level_comma(s: str) -> u64 {
     let i: u64 = 0
     let n = s.len()
     while i < n {
-        let b = s.byte(i)
-        if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < n {
-                if s.byte(i) == '\\' {
-                    i += 2
-                    continue
-                }
-                if s.byte(i) == q {
-                    i += 1
-                    break
-                }
-                i += 1
-            }
+        let nx = skip_rust_str_char_or_comment(s, i)
+        if nx > i {
+            i = nx
             continue
         }
+        let b = s.byte(i)
         if b == '(' { paren += 1 }
         else if b == ')' && paren > 0 { paren -= 1 }
         else if b == '[' { bracket += 1 }
@@ -958,23 +998,9 @@ priv fn split_top_level_or(s: str) -> Vec<str> {
     let i: u64 = 0
     let n = s.len()
     while i < n {
+        let nx = skip_rust_str_char_or_comment(s, i)
+        if nx > i { i = nx; continue }
         let b = s.byte(i)
-        if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < n {
-                if s.byte(i) == '\\' {
-                    i += 2
-                    continue
-                }
-                if s.byte(i) == q {
-                    i += 1
-                    break
-                }
-                i += 1
-            }
-            continue
-        }
         if b == '(' { paren += 1 }
         else if b == ')' && paren > 0 { paren -= 1 }
         else if b == '[' { bracket += 1 }
@@ -1008,23 +1034,9 @@ priv fn has_top_level_range(s: str) -> bool {
         let i: u64 = 0
         let n = alt.len()
         while i < n {
+            let nx = skip_rust_str_char_or_comment(alt, i)
+            if nx > i { i = nx; continue }
             let b = alt.byte(i)
-            if b == '"' || b == '\'' {
-                let q = b
-                i += 1
-                while i < n {
-                    if alt.byte(i) == '\\' {
-                        i += 2
-                        continue
-                    }
-                    if alt.byte(i) == q {
-                        i += 1
-                        break
-                    }
-                    i += 1
-                }
-                continue
-            }
             if b == '(' { paren += 1 }
             else if b == ')' && paren > 0 { paren -= 1 }
             else if b == '[' { bracket += 1 }
@@ -1050,23 +1062,9 @@ priv fn split_matches_guard(s: str) -> (str, str) {
     let i: u64 = 0
     let n = s.len()
     while i < n {
+        let nx = skip_rust_str_char_or_comment(s, i)
+        if nx > i { i = nx; continue }
         let b = s.byte(i)
-        if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < n {
-                if s.byte(i) == '\\' {
-                    i += 2
-                    continue
-                }
-                if s.byte(i) == q {
-                    i += 1
-                    break
-                }
-                i += 1
-            }
-            continue
-        }
         if b == '(' { paren += 1 }
         else if b == ')' && paren > 0 { paren -= 1 }
         else if b == '[' { bracket += 1 }
@@ -1725,23 +1723,9 @@ priv fn has_top_level_semi(s: str) -> bool {
     let i: u64 = 0
     let n = s.len()
     while i < n {
+        let nx = skip_rust_str_char_or_comment(s, i)
+        if nx > i { i = nx; continue }
         let b = s.byte(i)
-        if b == '"' || b == '\'' {
-            let q = b
-            i += 1
-            while i < n {
-                if s.byte(i) == '\\' {
-                    i += 2
-                    continue
-                }
-                if s.byte(i) == q {
-                    i += 1
-                    break
-                }
-                i += 1
-            }
-            continue
-        }
         if b == '(' { paren += 1 }
         else if b == ')' && paren > 0 { paren -= 1 }
         else if b == '[' { bracket += 1 }
@@ -2960,13 +2944,59 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
     emit_expr(mut ctx, ast, sema, fmt_id)
 }
 
-priv fn emit_assert_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRange) {
+priv fn emit_assert_arg_from_raw(mut ctx: EmitCtx, sema: SemaResult, raw_arg: str) {
+    let t = raw_arg.trim()
+    if t.is_empty() {
+        ctx.out.push_str("false")
+        return
+    }
+    let esrc = t.clone()
+    let etoks = lex(esrc)
+    let ep = Parser {
+        toks: etoks
+        pos: 0
+        ast: Ast.new(move esrc)
+        no_struct_lit: false
+    }
+    let parsed_e = ep.parse_expr(0)
+    if ep.ast.parse_errors.is_empty() && parsed_e != NO_ID {
+        emit_expr(mut ctx, ep.ast, sema, parsed_e)
+    } else {
+        let msg = "assert arg could not be parsed: ${t}"
+        ctx.diag(msg)
+        ctx.mark_unsupported(msg)
+        ctx.out.push_str("false")
+    }
+}
+
+priv fn protect_assert_blocked_reason(mut ctx: EmitCtx, saved_br: str, macro_name: str) {
+    if saved_br.is_empty() && ctx.blocked_reason.starts_with("unsupported macro: ") {
+        let inner = ctx.blocked_reason.clone()
+        ctx.blocked_reason = "assert arg (${macro_name}!): ${inner}"
+    }
+}
+
+priv fn emit_assert_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange) {
+    let saved_br = ctx.blocked_reason.clone()
     if args.len == 0 || args.start.to_u64() >= ast.id_pool.len() {
+        let raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
+        if raw.is_empty() {
+            ctx.mark_unsupported("malformed assert! macro")
+            ctx.out.push_str("assert(false)")
+            return
+        }
+        let c = find_top_level_comma(raw)
+        let first_v: view str = if c < raw.len() { raw[0..c] } else { raw[0..raw.len()] }
+        ctx.out.push_str("assert(")
+        emit_assert_arg_from_raw(mut ctx, sema, first_v.to_owned())
+        ctx.out.push_byte(')')
+        protect_assert_blocked_reason(mut ctx, saved_br, "assert")
         return
     }
     ctx.out.push_str("assert(")
     emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
     ctx.out.push_byte(')')
+    protect_assert_blocked_reason(mut ctx, saved_br, "assert")
 }
 
 priv fn is_bare_leading_dot_ctor(ast: Ast, expr_id: u32) -> bool {
@@ -2988,12 +3018,7 @@ priv fn is_bare_leading_dot_ctor(ast: Ast, expr_id: u32) -> bool {
     }
 }
 
-priv fn emit_assert_cmp_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args: IdRange, fail_op: str) {
-    if args.len < 2 || (args.start + 1).to_u64() >= ast.id_pool.len() {
-        return
-    }
-    let lhs = ast.id_pool[args.start.to_u64()]
-    let rhs = ast.id_pool[(args.start + 1).to_u64()]
+priv fn emit_assert_cmp_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, body_start: u32, body_end: u32, args: IdRange, fail_op: str, macro_name: str) {
     let ok_op = match fail_op {
         "!=" => "=="
         "==" => "!="
@@ -3003,6 +3028,34 @@ priv fn emit_assert_cmp_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args
         "<" => ">="
         _ => "=="
     }
+    let saved_br = ctx.blocked_reason.clone()
+    if args.len < 2 || (args.start + 1).to_u64() >= ast.id_pool.len() {
+        let raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
+        let c1 = find_top_level_comma(raw)
+        if c1 >= raw.len() {
+            let msg = "malformed ${macro_name}! macro (expected 2 arguments)"
+            ctx.diag(msg)
+            ctx.mark_unsupported(msg)
+            ctx.out.push_str("assert(false)")
+            return
+        }
+        let lhs_v: view str = raw[0..c1]
+        let rest_v: view str = raw[(c1 + 1)..raw.len()]
+        let rest_s = rest_v.trim()
+        let c2 = find_top_level_comma(rest_s)
+        let rhs_v: view str = if c2 < rest_s.len() { rest_s[0..c2] } else { rest_s[0..rest_s.len()] }
+        ctx.out.push_str("assert((")
+        emit_assert_arg_from_raw(mut ctx, sema, lhs_v.to_owned())
+        ctx.out.push_str(") ")
+        ctx.out.push_str(ok_op)
+        ctx.out.push_str(" (")
+        emit_assert_arg_from_raw(mut ctx, sema, rhs_v.to_owned())
+        ctx.out.push_str("))")
+        protect_assert_blocked_reason(mut ctx, saved_br, macro_name)
+        return
+    }
+    let lhs = ast.id_pool[args.start.to_u64()]
+    let rhs = ast.id_pool[(args.start + 1).to_u64()]
     if (ok_op == "==" || ok_op == "!=") && is_bare_leading_dot_ctor(ast, lhs) && !is_bare_leading_dot_ctor(ast, rhs) {
         let tmp = lhs
         lhs = rhs
@@ -3015,4 +3068,5 @@ priv fn emit_assert_cmp_macro(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, args
     ctx.out.push_str(" (")
     emit_expr(mut ctx, ast, sema, rhs)
     ctx.out.push_str("))")
+    protect_assert_blocked_reason(mut ctx, saved_br, macro_name)
 }

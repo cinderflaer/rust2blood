@@ -28,8 +28,11 @@ priv fn me_is_ident_tok(t: str) -> bool {
     if t.is_empty() {
         return false
     }
+    if t.starts_with("r#") && t.len() > 2 {
+        return true
+    }
     let b = t.byte(0)
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80
 }
 
 priv fn me_is_num_tok(t: str) -> bool {
@@ -149,7 +152,7 @@ priv fn me_join_tokens(toks: Vec<str>) -> str {
             continue
         }
         if i > 0 && !prev.is_empty() {
-            let need_space = if prev == "::" || cur == "::" || prev == "." || cur == "." || cur == "," || cur == ";" || cur == ":" || cur == "(" || prev == "(" || cur == ")" || cur == "[" || prev == "[" || cur == "]" || prev == "#" || prev == "$" || prev == "!" || cur == "!" || prev == "&" || prev == "'" || (prev == "<" && (cur == "'" || cur == ">")) || (cur == ">" && prev.starts_with("'")) {
+            let need_space = if prev == "::" || cur == "::" || prev == "." || cur == "." || prev == ".." || cur == ".." || prev == "..=" || cur == "..=" || cur == "," || cur == ";" || cur == ":" || cur == "(" || prev == "(" || cur == ")" || cur == "[" || prev == "[" || cur == "]" || prev == "#" || prev == "$" || prev == "!" || cur == "!" || prev == "&" || prev == "'" || prev == "r#" || (prev == "<" && (cur == "'" || cur == ">")) || (cur == ">" && prev.starts_with("'")) {
                 false
             } else if me_is_word_tok(prev) && me_is_word_tok(cur) {
                 true
@@ -398,6 +401,8 @@ priv fn me_is_literal_tok(t: str) -> bool {
     let b = t.byte(0)
     (b >= '0' && b <= '9') || b == '"' || b == '\'' || t == "true" || t == "false"
         || t.starts_with("b\"") || t.starts_with("b'") || t.starts_with("r\"") || t.starts_with("r#")
+        || t.starts_with("br\"") || t.starts_with("br#") || t.starts_with("c\"")
+        || t.starts_with("cr\"") || t.starts_with("cr#")
 }
 
 priv fn me_match_frag(frag: str, input: Vec<str>, i_pos: u64, i_end: u64, next_lit: str) -> Option<u64> {
@@ -620,6 +625,14 @@ priv fn me_collect_pattern_vars_split(matcher: Vec<str>, lo: u64, hi: u64, mut d
 priv fn me_collect_all_pattern_vars(matcher: Vec<str>, lo: u64, hi: u64, mut out: Vec<str>) {
     let i = lo
     while i < hi {
+        if matcher[i] == "$" && i + 1 < hi && matcher[i + 1] == "(" {
+            let sub_end = me_find_balanced_end(matcher, i + 1, hi)
+            if sub_end < hi {
+                me_collect_all_pattern_vars(matcher, i + 2, sub_end, mut out)
+                i = sub_end + 1
+                continue
+            }
+        }
         if matcher[i] == "$" && i + 3 < hi && me_is_ident_tok(matcher[i + 1]) && matcher[i + 2] == ":" && me_is_ident_tok(matcher[i + 3]) {
             out.push(matcher[i + 1].clone())
             i += 4
@@ -836,6 +849,17 @@ priv fn me_find_rep_len_nested_only(template: Vec<str>, lo: u64, hi: u64, nested
                         }
                     }
                     i = bend + 1
+                    continue
+                }
+            }
+            if name == "(" {
+                let sub_end = me_find_balanced_end(template, i + 1, hi)
+                if sub_end < hi {
+                    let sub_len = me_find_rep_len_nested_only(template, i + 2, sub_end, nested_reps)
+                    if sub_len > 0 {
+                        return sub_len
+                    }
+                    i = sub_end + 1
                     continue
                 }
             }
@@ -1288,4 +1312,706 @@ pub fn expand_macro_call(def: MacroRuleDef, args_src: str) -> Option<str> {
         }
     }
     .None
+}
+
+// ---------------------------------------------------------------------------
+// Boolean #[cfg(...)] evaluator & mutual-exclusion deduplication (#128)
+// ---------------------------------------------------------------------------
+
+pub struct CfgContext {
+    pub target_os: str
+    pub target_arch: str
+    pub target_family: str
+    pub target_pointer_width: str
+    pub target_endian: str
+    pub target_env: str
+    pub is_test: bool
+    pub debug_assertions: bool
+    pub features: Set<str>
+    pub flags: Set<str>
+    pub kv: Map<str, Vec<str>>
+}
+
+pub fn default_cfg_context() -> CfgContext {
+    let flags: Set<str> = Set.new()
+    flags.insert("unix")
+    CfgContext {
+        target_os: "linux",
+        target_arch: "x86_64",
+        target_family: "unix",
+        target_pointer_width: "64",
+        target_endian: "little",
+        target_env: "gnu",
+        is_test: false,
+        debug_assertions: true,
+        features: Set.new(),
+        flags,
+        kv: Map.new<str, Vec<str>>(),
+    }
+}
+
+pub fn clone_cfg_context(cfg: CfgContext) -> CfgContext {
+    let features: Set<str> = Set.new()
+    for f in cfg.features.items_view() {
+        features.insert(f.clone())
+    }
+    let flags: Set<str> = Set.new()
+    for fl in cfg.flags.items_view() {
+        flags.insert(fl.clone())
+    }
+    let kv = Map.new<str, Vec<str>>()
+    for (k, vs) in cfg.kv.entries() {
+        kv.insert(k.clone(), me_clone_str_vec(vs))
+    }
+    CfgContext {
+        target_os: cfg.target_os.clone(),
+        target_arch: cfg.target_arch.clone(),
+        target_family: cfg.target_family.clone(),
+        target_pointer_width: cfg.target_pointer_width.clone(),
+        target_endian: cfg.target_endian.clone(),
+        target_env: cfg.target_env.clone(),
+        is_test: cfg.is_test,
+        debug_assertions: cfg.debug_assertions,
+        features,
+        flags,
+        kv,
+    }
+}
+
+priv fn cfg_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        let iv: view str = t[1..(t.len() - 1)]
+        return iv.to_owned()
+    }
+    t.clone()
+}
+
+pub fn cfg_context_set_target(mut cfg: CfgContext, target_os: str, target_arch: str) {
+    let os = cfg_strip_quotes(target_os)
+    let arch = cfg_strip_quotes(target_arch)
+    if !os.is_empty() {
+        cfg.target_os = os.clone()
+        let _ = cfg.flags.remove("unix")
+        let _ = cfg.flags.remove("windows")
+        if os == "windows" {
+            cfg.target_family = "windows"
+            cfg.target_env = "msvc"
+            cfg.flags.insert("windows")
+        } else if os == "wasm32" || os == "wasi" || os == "none" {
+            cfg.target_family = "wasm"
+            cfg.target_env = ""
+        } else {
+            cfg.target_family = "unix"
+            cfg.target_env = if os == "linux" { "gnu" } else { "" }
+            cfg.flags.insert("unix")
+        }
+    }
+    if !arch.is_empty() {
+        cfg.target_arch = arch.clone()
+        if arch == "x86" || arch == "arm" || arch == "wasm32" || arch == "mips" || arch == "powerpc" {
+            cfg.target_pointer_width = "32"
+        } else if arch == "avr" || arch == "msp430" {
+            cfg.target_pointer_width = "16"
+        } else {
+            cfg.target_pointer_width = "64"
+        }
+        cfg.target_endian = if arch == "powerpc64" || arch == "s390x" || arch == "sparc64" || arch == "mips" {
+            "big"
+        } else {
+            "little"
+        }
+    }
+}
+
+pub fn cfg_context_with_flag(mut cfg: CfgContext, raw_flag: str) {
+    let t = raw_flag.trim()
+    if t.is_empty() {
+        return
+    }
+    let eq_pos = t.find("=") catch { NotFound => t.len() }
+    if eq_pos < t.len() {
+        let kv: view str = t[0..eq_pos]
+        let vv: view str = t[(eq_pos + 1)..t.len()]
+        let k = kv.trim()
+        let v = cfg_strip_quotes(vv.to_owned())
+        match k {
+            "feature" => {
+                cfg.features.insert(v)
+            }
+            "target_os" => cfg_context_set_target(mut cfg, v, "")
+            "target_arch" => cfg_context_set_target(mut cfg, "", v)
+            "target_family" => { cfg.target_family = v }
+            "target_pointer_width" => { cfg.target_pointer_width = v }
+            "target_endian" => { cfg.target_endian = v }
+            "target_env" => { cfg.target_env = v }
+            _ => {
+                let existing = if cfg.kv.get_view(k) is .Some(ev) {
+                    me_clone_str_vec(ev)
+                } else {
+                    []
+                }
+                if !existing.contains(v) {
+                    existing.push(v)
+                }
+                cfg.kv.insert(k.clone(), existing)
+            }
+        }
+        return
+    }
+    match t {
+        "test" => { cfg.is_test = true }
+        "debug_assertions" => { cfg.debug_assertions = true }
+        "unix" => {
+            cfg.flags.insert("unix")
+            let _ = cfg.flags.remove("windows")
+            cfg.target_family = "unix"
+        }
+        "windows" => {
+            cfg.flags.insert("windows")
+            let _ = cfg.flags.remove("unix")
+            cfg.target_family = "windows"
+            cfg.target_os = "windows"
+        }
+        _ => { let _ = cfg.flags.insert(t.clone()) }
+    }
+}
+
+pub fn cfg_context_disable_flag(mut cfg: CfgContext, raw_flag: str) {
+    let t = raw_flag.trim()
+    if t.is_empty() {
+        return
+    }
+    let eq_pos = t.find("=") catch { NotFound => t.len() }
+    if eq_pos < t.len() {
+        let kv: view str = t[0..eq_pos]
+        let vv: view str = t[(eq_pos + 1)..t.len()]
+        let k = kv.trim()
+        let v = cfg_strip_quotes(vv.to_owned())
+        if k == "feature" {
+            let _ = cfg.features.remove(v)
+        } else if cfg.kv.get_view(k) is .Some(ev) {
+            let kept: Vec<str> = []
+            for i in 0..ev.len() {
+                if ev[i] != v {
+                    kept.push(ev[i].clone())
+                }
+            }
+            cfg.kv.insert(k.clone(), kept)
+        }
+        return
+    }
+    match t {
+        "test" => { cfg.is_test = false }
+        "debug_assertions" => { cfg.debug_assertions = false }
+        _ => { let _ = cfg.flags.remove(t) }
+    }
+}
+
+pub fn strip_cfg_attr_wrapper(attr_raw: str) -> str {
+    let t = attr_raw.trim()
+    if t.starts_with("#![") && t.ends_with("]") && t.len() >= 4 {
+        let iv: view str = t[3..(t.len() - 1)]
+        t = iv.trim()
+    } else if t.starts_with("#[") && t.ends_with("]") && t.len() >= 3 {
+        let iv: view str = t[2..(t.len() - 1)]
+        t = iv.trim()
+    }
+    if t.starts_with("cfg(") && t.ends_with(")") && t.len() >= 5 {
+        let iv: view str = t[4..(t.len() - 1)]
+        return iv.trim()
+    }
+    ""
+}
+
+priv fn cfg_split_top_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let paren: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            i += 1
+            while i < n {
+                if s.byte(i) == '\\' { i += 2; continue }
+                if s.byte(i) == '"' { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if b == '(' { paren += 1 }
+        else if b == ')' && paren > 0 { paren -= 1 }
+        else if b == ',' && paren == 0 {
+            let pv: view str = s[start..i]
+            let pt = pv.trim()
+            if !pt.is_empty() {
+                out.push(pt)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tv: view str = s[start..n]
+    let tt = tv.trim()
+    if !tt.is_empty() {
+        out.push(tt)
+    }
+    out
+}
+
+priv fn cfg_find_matching_paren(s: str, open_idx: u64) -> u64 {
+    let depth: u64 = 0
+    let i = open_idx
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            i += 1
+            while i < n {
+                if s.byte(i) == '\\' { i += 2; continue }
+                if s.byte(i) == '"' { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if b == '(' { depth += 1 }
+        else if b == ')' {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn cfg_unwrap_op(s: str, op_name: str) -> Option<str> {
+    let t = s.trim()
+    let prefix = "${op_name}("
+    if !t.starts_with(prefix) {
+        return .None
+    }
+    let open_idx = prefix.len() - 1
+    let close_idx = cfg_find_matching_paren(t, open_idx)
+    if close_idx != t.len() - 1 {
+        return .None
+    }
+    let iv: view str = t[prefix.len()..close_idx]
+    .Some(iv.trim())
+}
+
+pub fn eval_cfg_pred(cfg: CfgContext, raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() {
+        return false
+    }
+    if t == "true" { return true }
+    if t == "false" { return false }
+    if cfg_unwrap_op(t, "cfg") is .Some(inner) {
+        return eval_cfg_pred(cfg, inner)
+    }
+    if cfg_unwrap_op(t, "not") is .Some(inner) {
+        return !eval_cfg_pred(cfg, inner)
+    }
+    if cfg_unwrap_op(t, "all") is .Some(inner) {
+        let parts = cfg_split_top_commas(inner)
+        for pi in 0..parts.len() {
+            if !eval_cfg_pred(cfg, parts[pi]) {
+                return false
+            }
+        }
+        return true
+    }
+    if cfg_unwrap_op(t, "any") is .Some(inner) {
+        let parts = cfg_split_top_commas(inner)
+        for pi in 0..parts.len() {
+            if eval_cfg_pred(cfg, parts[pi]) {
+                return true
+            }
+        }
+        return false
+    }
+    let eq_pos = t.find("=") catch { NotFound => t.len() }
+    if eq_pos < t.len() {
+        let lv: view str = t[0..eq_pos]
+        let rv: view str = t[(eq_pos + 1)..t.len()]
+        let k = lv.trim()
+        let v = cfg_strip_quotes(rv.to_owned())
+        if cfg.kv.get_view(k) is .Some(vals) {
+            return vals.contains(v)
+        }
+        match k {
+            "feature" => return cfg.features.contains(v)
+            "target_os" => return cfg.target_os == v
+            "target_arch" => return cfg.target_arch == v
+            "target_family" => return cfg.target_family == v
+            "target_pointer_width" => return cfg.target_pointer_width == v
+            "target_endian" => return cfg.target_endian == v
+            "target_env" => return cfg.target_env == v
+            "target_has_atomic" => {
+                if v == "8" || v == "16" || v == "32" || v == "ptr" {
+                    return true
+                }
+                if v == "64" {
+                    return cfg.target_pointer_width == "64"
+                }
+                return false
+            }
+            "panic" => return v == "unwind"
+            _ => return false
+        }
+    }
+    match t {
+        "test" => cfg.is_test
+        "debug_assertions" => cfg.debug_assertions
+        "unix" => cfg.target_family == "unix" || cfg.flags.contains("unix")
+        "windows" => cfg.target_family == "windows" || cfg.flags.contains("windows")
+        "doc" | "doctest" | "miri" => cfg.flags.contains(t)
+        _ => cfg.flags.contains(t)
+    }
+}
+
+pub fn eval_cfg_attr_enabled(attr_raw: str, cfg: CfgContext) -> bool {
+    let pred = strip_cfg_attr_wrapper(attr_raw)
+    if pred.is_empty() {
+        return true
+    }
+    eval_cfg_pred(cfg, pred)
+}
+
+pub fn eval_cfg_attr_enabled_default(attr_raw: str) -> bool {
+    eval_cfg_attr_enabled(attr_raw, default_cfg_context())
+}
+
+pub fn cfg_items_list_enabled(attrs: Vec<str>, cfg: CfgContext) -> bool {
+    for i in 0..attrs.len() {
+        if !eval_cfg_attr_enabled(attrs[i], cfg) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cfg_canonical_pred(raw: str) -> str {
+    let t = raw.trim()
+    let stripped = strip_cfg_attr_wrapper(t)
+    if !stripped.is_empty() {
+        t = stripped
+    }
+    // Unwrap double negation `not(not(X))` -> `X`
+    let changed = true
+    while changed {
+        changed = false
+        if cfg_unwrap_op(t, "not") is .Some(n1) {
+            if cfg_unwrap_op(n1, "not") is .Some(n2) {
+                t = n2.trim()
+                changed = true
+            }
+        }
+    }
+    // Normalize spaces around `=` and inside `not(...)`
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let in_str = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '"' {
+            in_str = !in_str
+            out.push_byte(b)
+        } else if in_str {
+            out.push_byte(b)
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            continue
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => t.clone() }
+}
+
+pub fn cfg_preds_mutually_exclusive(a_raw: str, b_raw: str) -> bool {
+    let a = cfg_canonical_pred(a_raw)
+    let b = cfg_canonical_pred(b_raw)
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    if cfg_unwrap_op(a, "not") is .Some(na) {
+        if cfg_canonical_pred(na) == b {
+            return true
+        }
+    }
+    if cfg_unwrap_op(b, "not") is .Some(nb) {
+        if cfg_canonical_pred(nb) == a {
+            return true
+        }
+    }
+    if (a == "unix" && b == "windows") || (a == "windows" && b == "unix") {
+        return true
+    }
+    if (a == "target_endian=\"little\"" && b == "target_endian=\"big\"")
+        || (a == "target_endian=\"big\"" && b == "target_endian=\"little\"") {
+        return true
+    }
+    if (a == "target_pointer_width=\"32\"" && b == "target_pointer_width=\"64\"")
+        || (a == "target_pointer_width=\"64\"" && b == "target_pointer_width=\"32\"") {
+        return true
+    }
+    if a.starts_with("target_os=") && b.starts_with("target_os=") && a != b {
+        return true
+    }
+    if a.starts_with("target_arch=") && b.starts_with("target_arch=") && a != b {
+        return true
+    }
+    false
+}
+
+/// Returns 1 if `pred_a` wins, 2 if `pred_b` wins, or 0 if not mutually exclusive.
+pub fn cfg_item_select_winner(pred_a: str, pred_b: str, cfg: CfgContext) -> i8 {
+    if !cfg_preds_mutually_exclusive(pred_a, pred_b) {
+        return 0
+    }
+    let a_on = eval_cfg_pred(cfg, pred_a)
+    let b_on = eval_cfg_pred(cfg, pred_b)
+    if a_on && !b_on {
+        return 1
+    }
+    if b_on && !a_on {
+        return 2
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Cross-module macro registry & recursive expansion helpers
+// ---------------------------------------------------------------------------
+
+pub fn register_macro_def(mut defs: Map<str, MacroRuleDef>, def: MacroRuleDef) {
+    let bare = def.name.clone()
+    let crate_nm = def.defining_crate.clone()
+    defs.insert(bare.clone(), clone_macro_def(def))
+    if !crate_nm.is_empty() {
+        defs.insert("${crate_nm}.${bare}", clone_macro_def(def))
+        defs.insert("${crate_nm}::${bare}", clone_macro_def(def))
+    }
+}
+
+pub fn lookup_macro_def(defs: Map<str, MacroRuleDef>, name: str) -> Option<MacroRuleDef> {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if defs.get_view(trimmed) is .Some(d0) {
+        return .Some(clone_macro_def(d0))
+    }
+    let stripped = strip_self_prefix(trimmed)
+    if defs.get_view(stripped) is .Some(d1) {
+        return .Some(clone_macro_def(d1))
+    }
+    let dotted = stripped.replace("::", ".")
+    if defs.get_view(dotted) is .Some(d2) {
+        return .Some(clone_macro_def(d2))
+    }
+    let leaf = last_path_segment(stripped)
+    if defs.get_view(leaf) is .Some(d3) {
+        return .Some(clone_macro_def(d3))
+    }
+    .None
+}
+
+priv fn me_find_inner_macro_call(s: str, defs: Map<str, MacroRuleDef>) -> Option<(u64, u64, str, str)> {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            while i < n && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '"' {
+            i += 1
+            while i < n {
+                if s.byte(i) == '\\' { i += 2; continue }
+                if s.byte(i) == '"' { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':' {
+            let start = i
+            while i < n {
+                let c = s.byte(i)
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let name_end = i
+            let k = i
+            while k < n && (s.byte(k) == ' ' || s.byte(k) == '\t') { k += 1 }
+            if k < n && s.byte(k) == '!' {
+                let nv: view str = s[start..name_end]
+                let mname = nv.to_owned()
+                if mname == "macro_rules" || mname == "stringify" || mname == "concat" || mname == "cfg" {
+                    i = k + 1
+                    continue
+                }
+                if lookup_macro_def(defs, mname) is .Some(_) {
+                    let dstart = k + 1
+                    while dstart < n && (s.byte(dstart) == ' ' || s.byte(dstart) == '\t' || s.byte(dstart) == '\n' || s.byte(dstart) == '\r') {
+                        dstart += 1
+                    }
+                    if dstart < n && (s.byte(dstart) == '(' || s.byte(dstart) == '[' || s.byte(dstart) == '{') {
+                        let open = s.byte(dstart)
+                        let close: u8 = if open == '(' { ')' } else if open == '[' { ']' } else { '}' }
+                        let depth: u64 = 0
+                        let p = dstart
+                        while p < n {
+                            let ch = s.byte(p)
+                            if ch == '"' {
+                                p += 1
+                                while p < n {
+                                    if s.byte(p) == '\\' { p += 2; continue }
+                                    if s.byte(p) == '"' { p += 1; break }
+                                    p += 1
+                                }
+                                continue
+                            }
+                            if ch == open { depth += 1 }
+                            else if ch == close {
+                                if depth > 0 { depth -= 1 }
+                                if depth == 0 {
+                                    let argv: view str = s[dstart..(p + 1)]
+                                    return .Some((start, p + 1, mname, argv.to_owned()))
+                                }
+                            }
+                            p += 1
+                        }
+                    }
+                }
+                i = k + 1
+                continue
+            }
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn expand_macro_call_recursive(defs: Map<str, MacroRuleDef>, name: str, args_src: str, max_depth: u32) -> Option<str> {
+    if max_depth == 0 {
+        return .None
+    }
+    let .Some(def) = lookup_macro_def(defs, name) else {
+        return .None
+    }
+    let .Some(cur) = expand_macro_call(def, args_src) else {
+        return .None
+    }
+    let rem = max_depth - 1
+    let steps: u32 = 0
+    while rem > 0 && steps < 32 && cur.len() < 524288 {
+        if me_find_inner_macro_call(cur, defs) is .Some((lo, hi, inner_name, inner_args)) {
+            if expand_macro_call_recursive(defs, inner_name, inner_args, rem) is .Some(repl) {
+                let prefix_v: view str = cur[0..lo]
+                let suffix_v: view str = cur[hi..cur.len()]
+                let next = std.bytes.Bytes.with_capacity(prefix_v.len() + repl.len() + suffix_v.len())
+                next.push_str(prefix_v)
+                next.push_str(repl)
+                next.push_str(suffix_v)
+                cur = next.to_str() catch { std.Malformed => break }
+                steps += 1
+                rem -= 1
+                continue
+            }
+        }
+        break
+    }
+    .Some(cur)
+}
+
+// ---------------------------------------------------------------------------
+// Built-in std macro helper: std::thread_local!
+// ---------------------------------------------------------------------------
+
+pub fn extract_macro_body_delim(args_src: str) -> Option<(u8, str)> {
+    let trimmed = args_src.trim()
+    if trimmed.len() < 2 {
+        return .None
+    }
+    let first = trimmed.byte(0)
+    let last = trimmed.byte(trimmed.len() - 1)
+    let ok = (first == '(' && last == ')') || (first == '[' && last == ']') || (first == '{' && last == '}')
+    if !ok {
+        return .None
+    }
+    let inner_v: view str = trimmed[1..(trimmed.len() - 1)]
+    .Some((first, inner_v.to_owned()))
+}
+
+pub fn expand_thread_local_item(raw: str) -> Option<str> {
+    let body = if extract_macro_body_delim(raw) is .Some((_, inner)) { inner } else { raw.clone() }
+    let toks = me_lex_strs(body)
+    let n = toks.len()
+    let i: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64)
+    let emitted: u64 = 0
+    while i < n {
+        while i < n && toks[i] == "#" && i + 1 < n && toks[i + 1] == "[" {
+            let aend = me_find_balanced_end(toks, i + 1, n)
+            if aend >= n { break }
+            i = aend + 1
+        }
+        let vis = ""
+        if i < n && toks[i] == "pub" {
+            let vend = i + 1
+            if vend < n && toks[vend] == "(" {
+                let pend = me_find_balanced_end(toks, vend, n)
+                if pend < n { vend = pend + 1 }
+            }
+            vis = me_join_tokens(me_tok_slice(toks, i, vend))
+            i = vend
+        }
+        if i + 3 >= n || toks[i] != "static" || !me_is_ident_tok(toks[i + 1]) || toks[i + 2] != ":" {
+            i += 1
+            continue
+        }
+        let name = toks[i + 1].clone()
+        i += 3
+        let ty_start = i
+        while i < n && toks[i] != "=" { i += 1 }
+        if i >= n { break }
+        let ty_s = me_join_tokens(me_tok_slice(toks, ty_start, i)).trim()
+        i += 1
+        let val_start = i
+        let pd: u64 = 0
+        let bd: u64 = 0
+        let cd: u64 = 0
+        while i < n {
+            let tk = toks[i]
+            if tk == "(" { pd += 1 }
+            else if tk == ")" && pd > 0 { pd -= 1 }
+            else if tk == "[" { bd += 1 }
+            else if tk == "]" && bd > 0 { bd -= 1 }
+            else if tk == "{" { cd += 1 }
+            else if tk == "}" && cd > 0 { cd -= 1 }
+            else if tk == ";" && pd == 0 && bd == 0 && cd == 0 { break }
+            i += 1
+        }
+        let val_s = me_join_tokens(me_tok_slice(toks, val_start, i)).trim()
+        if !vis.is_empty() {
+            out.push_str(vis)
+            out.push_byte(' ')
+        }
+        out.push_str("fn ${name}() -> ${ty_s} { ${val_s} }\n")
+        emitted += 1
+        if i < n && toks[i] == ";" { i += 1 }
+    }
+    if emitted == 0 {
+        return .None
+    }
+    .Some(out.to_str() catch { std.Malformed => "" })
 }

@@ -1,0 +1,157 @@
+namespace twoblood
+
+test "cfg boolean evaluator handles all/any/not/features/targets" {
+    let cfg = default_cfg_context()
+    assert eval_cfg_pred(cfg, "unix")
+    assert !eval_cfg_pred(cfg, "windows")
+    assert eval_cfg_pred(cfg, "target_os = \"linux\"")
+    assert eval_cfg_pred(cfg, "target_arch = \"x86_64\"")
+    assert eval_cfg_pred(cfg, "target_pointer_width = \"64\"")
+    assert eval_cfg_pred(cfg, "target_endian = \"little\"")
+    assert eval_cfg_pred(cfg, "all()")
+    assert !eval_cfg_pred(cfg, "any()")
+    assert eval_cfg_pred(cfg, "true")
+    assert !eval_cfg_pred(cfg, "false")
+    assert !eval_cfg_pred(cfg, "feature = \"serde\"")
+    assert eval_cfg_pred(cfg, "not(feature = \"serde\")")
+    assert eval_cfg_pred(cfg, "all(any(unix, windows), not(target_os = \"macos\"))")
+    assert eval_cfg_pred(cfg, "all(unix, not(windows),)")
+
+    cfg_context_with_flag(mut cfg, "feature=serde")
+    cfg_context_with_flag(mut cfg, "has_total_cmp")
+    cfg_context_with_flag(mut cfg, "test")
+    assert eval_cfg_pred(cfg, "feature = \"serde\"")
+    assert eval_cfg_pred(cfg, "has_total_cmp")
+    assert !eval_cfg_pred(cfg, "not(has_total_cmp)")
+    assert eval_cfg_pred(cfg, "test")
+    assert eval_cfg_attr_enabled("#[cfg(all(feature = \"serde\", has_total_cmp))]", cfg)
+
+    cfg_context_disable_flag(mut cfg, "has_total_cmp")
+    assert !eval_cfg_pred(cfg, "has_total_cmp")
+    assert eval_cfg_pred(cfg, "not(has_total_cmp)")
+
+    cfg_context_set_target(mut cfg, "windows", "x86")
+    assert eval_cfg_pred(cfg, "windows")
+    assert !eval_cfg_pred(cfg, "unix")
+    assert eval_cfg_pred(cfg, "target_os = \"windows\"")
+    assert eval_cfg_pred(cfg, "target_pointer_width = \"32\"")
+}
+
+test "cfg mutual exclusion dedup (#128 num-traits total_cmp)" {
+    let cfg = default_cfg_context()
+    assert cfg_preds_mutually_exclusive("has_total_cmp", "not(has_total_cmp)")
+    assert cfg_preds_mutually_exclusive("#[cfg(has_total_cmp)]", "#[cfg(not(has_total_cmp))]")
+    assert cfg_preds_mutually_exclusive("not(not(foo))", "not(foo)")
+    assert cfg_preds_mutually_exclusive("unix", "windows")
+    assert cfg_preds_mutually_exclusive("target_os = \"linux\"", "target_os = \"windows\"")
+    assert cfg_preds_mutually_exclusive("target_endian = \"little\"", "target_endian = \"big\"")
+    assert !cfg_preds_mutually_exclusive("feature = \"a\"", "feature = \"b\"")
+
+    // Default (has_total_cmp unset) -> not(has_total_cmp) wins (2)
+    assert cfg_item_select_winner("has_total_cmp", "not(has_total_cmp)", cfg) == 2
+    assert cfg_item_select_winner("unix", "windows", cfg) == 1
+    assert cfg_item_select_winner("feature = \"a\"", "feature = \"b\"", cfg) == 0
+
+    cfg_context_with_flag(mut cfg, "has_total_cmp")
+    assert cfg_item_select_winner("has_total_cmp", "not(has_total_cmp)", cfg) == 1
+}
+
+test "cfg_if and cfg_select handle strings with braces, comments, and features" {
+    let body = "if #[cfg(feature = \"fast\")] { let s = \"}\"; 1 // {\n } else if #[cfg(unix)] { let s = \"{\"; 2 } else { 3 }"
+    let cfg_default = default_cfg_context()
+    assert eval_cfg_if_body_with_cfg(body, cfg_default).contains("2")
+
+    let cfg_fast = default_cfg_context()
+    cfg_context_with_flag(mut cfg_fast, "feature=\"fast\"")
+    assert eval_cfg_if_body_with_cfg(body, cfg_fast).contains("1")
+
+    let sel = "feature = \"fast\" => { \"}\" }, target_os = \"linux\" => { \"ok\" }, _ => { \"fallback\" }"
+    assert eval_cfg_select_body_with_cfg(sel, cfg_default).contains("\"ok\"")
+    assert eval_cfg_select_body_with_cfg(sel, cfg_fast).contains("\"}\"")
+}
+
+test "macro_rules nested repetitions, optional, and fragment specifiers" {
+    let src = r#"macro_rules! mat { ( $( [ $( $x:expr ),* ] );* ) => { vec![ $( vec![ $( $x ),* ] ),* ] }; }"#
+    let sp = Span { start: 0, end: src.len().to_u32() }
+    let def_opt = parse_macro_rules_def(src, sp, "mylib", true)
+    assert def_opt.is_some()
+    if def_opt is .Some(def) {
+        let exp = expand_macro_call(def, "([1, 2]; [3, 4])")
+        assert exp.is_some()
+        if exp is .Some(s) {
+            assert s.contains("vec![vec![1, 2], vec![3, 4]]")
+        }
+    }
+
+    let opt_src = r#"macro_rules! opt_arg { ( $a:expr $( , $b:expr )? ) => { ( $a $( , $b )? ) }; }"#
+    let osp = Span { start: 0, end: opt_src.len().to_u32() }
+    if parse_macro_rules_def(opt_src, osp, "mylib", false) is .Some(odev) {
+        assert expand_macro_call(odev, "(10)").is_some()
+        let exp2 = expand_macro_call(odev, "(10, 20)")
+        assert exp2.is_some()
+        if exp2 is .Some(s2) {
+            assert s2.contains("10, 20")
+        }
+    }
+}
+
+test "macro registry and recursive expansion with bounded depth" {
+    let defs = Map.new<str, MacroRuleDef>()
+    let s1 = r#"macro_rules! inner { ( $x:expr ) => { $x + 1 }; }"#
+    let s2 = r#"macro_rules! outer { ( $y:expr ) => { inner!($y) * 2 }; }"#
+    if parse_macro_rules_def(s1, Span { start: 0, end: s1.len().to_u32() }, "mycrate", true) is .Some(d1) {
+        register_macro_def(mut defs, d1)
+    }
+    if parse_macro_rules_def(s2, Span { start: 0, end: s2.len().to_u32() }, "mycrate", true) is .Some(d2) {
+        register_macro_def(mut defs, d2)
+    }
+    assert lookup_macro_def(defs, "mycrate::inner").is_some()
+    assert lookup_macro_def(defs, "mycrate.outer").is_some()
+    let rec = expand_macro_call_recursive(defs, "mycrate::outer", "(5)", 8)
+    assert rec.is_some()
+    if rec is .Some(out) {
+        assert out.contains("5 + 1") && out.contains("* 2")
+    }
+}
+
+test "std thread_local expander and honest diagnostics for unsupported macros" {
+    let tl = "{ pub static COUNTER: u64 = 0; }"
+    let tl_exp = expand_thread_local_item(tl)
+    assert tl_exp.is_some()
+    if tl_exp is .Some(s) {
+        assert s.contains("pub fn COUNTER() -> u64 { 0 }")
+    }
+
+    let u1 = transpile_source("fn f() -> u64 { offset_of!(Foo, bar) }\n", default_opts())
+    assert u1.blocked_count > 0
+
+    let u2 = transpile_source("fn f() -> u64 { custom_log!(1) }\n", default_opts())
+    assert u2.blocked_count > 0
+
+    let u3 = transpile_source("fn f() -> &'static str { env!(\"UNKNOWN_VAR\") }\n", default_opts())
+    assert u3.blocked_count > 0
+}
+
+test "qualified std/core macros and assert_eq nested macro (#129)" {
+    let src1 = "#[test]\nfn t_nested() {\n    let x = 1;\n    assert_eq!(serde_json::json!([{\"a\": 1}]), x);\n}\n"
+    let out1 = transpile_source(src1, default_opts())
+    assert !out1.code.contains("omitted unknown stmt macro assert_eq!")
+    assert out1.blocked_count > 0
+    assert out1.fns.len() == 1 && out1.fns[0].reason.contains("assert arg (assert_eq!)")
+
+    let src2 = "fn f() -> u64 {\n    core::assert_eq!(1, 1);\n    std::assert_ne!(1, 2);\n    let v = alloc::vec![1, 2, 3];\n    let s = core::concat!(\"a\", \"-\", core::stringify!(b));\n    if s == \"a-b\" { v.len() } else { 0 }\n}\n"
+    let out2 = transpile_source(src2, default_opts())
+    assert out2.blocked_count == 0
+    assert out2.code.contains("assert((1) == (1))")
+    assert out2.code.contains("assert((1) != (2))")
+    assert out2.code.contains("[1, 2, 3]")
+    assert out2.code.contains("\"a-b\"")
+}
+
+test "find_top_level_comma handles lifetimes without confusing quotes" {
+    let s = "Foo::<'a, 'static>(1, 2), bar"
+    let pos = find_top_level_comma(s)
+    assert pos < s.len()
+    let left: view str = s[0..pos]
+    assert left.trim() == "Foo::<'a, 'static>(1, 2)"
+}
