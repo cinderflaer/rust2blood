@@ -10225,6 +10225,18 @@ priv fn ws_diag_fix_category(code: str, msg: str) -> str {
     "other"
 }
 
+pub fn ws_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let lim = max_bytes
+    while lim > 0 && (s.byte(lim) & 0xC0) == 0x80 {
+        lim -= 1
+    }
+    let sv: view str = s[0..lim]
+    sv.trim()
+}
+
 priv fn ws_diag_normalize_sig(msg: str) -> str {
     let t = msg.trim()
     let cut = t.len()
@@ -10262,8 +10274,7 @@ priv fn ws_diag_normalize_sig(msg: str) -> str {
     }
     let s = out.to_str() catch { std.Malformed { .. } => base }
     if s.len() > 96 {
-        let sv2: view str = s[0..96]
-        return sv2.trim()
+        return ws_truncate_utf8(s, 96)
     }
     if s.is_empty() { "unknown" } else { s }
 }
@@ -10424,7 +10435,7 @@ pub fn diagnose_check_output(out_dir: str, check_ok: bool, check_output: str, so
                 let sv: view str = pt[(pipe + 3)..pt.len()]
                 let cand = sv.trim()
                 if !cand.is_empty() && !cand.starts_with("^") {
-                    snip = if cand.len() > 120 { let c2: view str = cand[0..120]; c2.trim() } else { cand }
+                    snip = ws_truncate_utf8(cand, 120)
                     break
                 }
             }
@@ -10508,8 +10519,7 @@ pub fn diagnose_check_output(out_dir: str, check_ok: bool, check_output: str, so
     }
     let omitted = if total_clusters > kept.len() { total_clusters - kept.len() } else { 0 }
     let cli_err = if !check_ok && total_diags == 0 {
-        let ct = check_output.trim()
-        if ct.len() > 300 { let cv: view str = ct[0..300]; cv.trim() } else { ct }
+        ws_truncate_utf8(check_output.trim(), 300)
     } else {
         ""
     }

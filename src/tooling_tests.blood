@@ -6461,6 +6461,16 @@ test "w5d_diagnose_syntax_first_snippet_and_cli_error" {
     let dr_cli = diagnose_check_output("out", false, "error: no package.blood found in directory", "", 10)
     assert !dr_cli.check_ok && dr_cli.total_diagnostics == 0 && dr_cli.cli_error.contains("no package.blood")
     assert format_diagnose_json(dr_cli).contains("\"cli_error\":")
+
+    // Multi-byte UTF-8 straddling byte cutoffs (96 / 120 / 300) must never panic.
+    let pad95 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let t96 = ws_truncate_utf8("${pad95}é_tail", 96)
+    assert t96.len() == 95 && t96 == pad95
+    let mb_raw = "[load] rejected syntax_error: ${pad95}é_msg at ./src/lib.blood:1:1\n   |\n 1 | ${pad95}aaaaaaaaaaaaaaaaaaaaaaaaé_snip\n"
+    let dr_mb = diagnose_check_output("out", false, mb_raw, "", 10)
+    assert dr_mb.cluster_count == 1 && dr_mb.clusters[0].sample_snippet.len() <= 120
+    let dr_mb_cli = diagnose_check_output("out", false, "${pad95}${pad95}${pad95}aaaaaaaaaaaaaaé_cli", "", 10)
+    assert dr_mb_cli.cli_error.len() <= 300
 }
 
 test "w5d_plan_cfg_and_features_filtering" {
