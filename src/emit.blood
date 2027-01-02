@@ -896,7 +896,7 @@ priv fn is_any_trait_bound(raw: str) -> bool {
 priv fn is_std_wrapper_type(name: str) -> bool {
     match name {
         "Box" | "Arc" | "Rc" | "Pin" | "Cell" | "RefCell" | "UnsafeCell"
-        | "Mutex" | "RwLock" | "ManuallyDrop" | "MaybeUninit" | "NonNull"
+        | "Mutex" | "RwLock" | "ManuallyDrop" | "MaybeUninit"
         | "NonZero" | "OnceLock" | "LazyLock" | "Weak"
         | "Wrapping" | "Saturating" | "AtomicPtr" => true
         _ => false
@@ -1042,6 +1042,10 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
             let rp = span_str(ast.src, path)
             if rp == "io::Error" || rp == "std::io::Error" || (rp == "Error" && ctx.uses_io_error && !sema.structs.contains_str("Error") && !sema.enums.contains_str("Error")) {
                 ctx.out.push_str("std.sys.IoError")
+                return
+            }
+            if rp == "io::ErrorKind" || rp == "std::io::ErrorKind" || (rp == "ErrorKind" && ctx.uses_io_error && !sema.enums.contains_str("ErrorKind") && !sema.structs.contains_str("ErrorKind")) {
+                ctx.out.push_str("std.sys.IoKind")
                 return
             }
             if rp == "fmt::Error" || rp == "std::fmt::Error" || rp == "core::fmt::Error" || (rp == "Error" && ctx.uses_fmt_error && !sema.structs.contains_str("Error") && !sema.enums.contains_str("Error")) {
@@ -1216,6 +1220,17 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     ctx.out.push_str("std.Range")
                     return
                 }
+            }
+            if (raw_path == "NonNull" || raw_path == "ptr::NonNull" || raw_path == "core::ptr::NonNull" || raw_path == "std::ptr::NonNull") && !ctx.local_def_set.contains("NonNull") && !sema.structs.contains_str("NonNull") {
+                if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
+                    let nn_aid = ast.id_pool[args.start.to_u64()]
+                    ctx.out.push_str("std.ffi.MutPtr<")
+                    ctx.emit_type(ast, sema, nn_aid)
+                    ctx.out.push_byte('>')
+                } else {
+                    ctx.out.push_str("std.ffi.MutPtr<u8>")
+                }
+                return
             }
             if raw_path == "Hasher" && (ctx.local_def_set.contains("Hasher") || sema.structs.contains_str("Hasher") || sema.enums.contains_str("Hasher")) {
                 ctx.out.push_str("Hasher")
@@ -3500,7 +3515,8 @@ priv fn emit_param_list(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, params: Id
                 }
                 let is_ret_wrap = !ctx.current_fn_ret.is_empty() && (ctx.current_fn_ret.starts_with("Option<") || ctx.current_fn_ret.starts_with("Result<") || (ctx.current_fn_ret.contains("<") && !raw.is_empty() && ctx.current_fn_body != NO_ID))
                 let is_closure_param = final_ty.contains(" -> ")
-                let needs_move = !is_closure_param && !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (is_ret_wrap && (final_ty == "T" || final_ty.contains("<"))) || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw)) || expr_moves_param_in_cursor_walk(ast, ctx.current_fn_body, raw) || (ctx.current_fn_ret.starts_with("Result<") && expr_returns_param_in_err(ast, ctx.current_fn_body, raw)))))
+                let is_bare_ty_param = !final_ty.is_empty() && !final_ty.contains("<") && !final_ty.contains(".") && !final_ty.contains("[") && !final_ty.contains("(") && !sema.structs.contains_str(final_ty) && !sema.enums.contains_str(final_ty) && !is_builtin_prelude_owner(final_ty) && !is_int_blood_type(final_ty) && final_ty != "str" && final_ty != "bool" && final_ty != "char" && final_ty != "f32" && final_ty != "f64" && final_ty != "()"
+                let needs_move = !is_closure_param && !is_param_mut(ast, p) && !is_ref && !is_copy_type(sema, final_ty) && (final_ty == ctx.current_fn_ret || (is_ret_wrap && (final_ty == "T" || final_ty.contains("<"))) || (!raw.is_empty() && ctx.current_fn_body != NO_ID && (expr_moves_param_into_insert(ast, ctx.current_fn_body, raw) || (final_ty.starts_with("Vec<") && expr_moves_for_elem_into_insert(ast, ctx.current_fn_body, raw)) || expr_moves_param_in_cursor_walk(ast, ctx.current_fn_body, raw) || (ctx.current_fn_ret.starts_with("Result<") && expr_returns_param_in_err(ast, ctx.current_fn_body, raw)) || (!ctx.in_trait_impl && is_bare_ty_param && expr_moves_param_into_struct_or_ctor(ast, ctx.current_fn_body, raw)))))
                 if needs_move {
                     ctx.out.push_str("move ")
                 }
@@ -4029,24 +4045,34 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
 }
 
 priv fn trait_suffix_snake(trait_name: str) -> str {
-    if trait_name.is_empty() {
+    let base = strip_generic_args(trait_name).trim()
+    if base.is_empty() {
         return ""
     }
-    let buf = std.bytes.Bytes.with_capacity(trait_name.len() + 4)
-    for i in 0..trait_name.len() {
-        let b = trait_name.byte(i)
+    let buf = std.bytes.Bytes.with_capacity(base.len() + 4)
+    let prev_us = true
+    for i in 0..base.len() {
+        let b = base.byte(i)
         if b >= 'A' && b <= 'Z' {
-            if i > 0 {
+            if buf.len() > 0 && !prev_us {
                 buf.push_byte('_')
             }
             buf.push_byte(b + 32)
+            prev_us = false
         } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
             buf.push_byte(b)
-        } else {
+            prev_us = false
+        } else if !prev_us && buf.len() > 0 {
             buf.push_byte('_')
+            prev_us = true
         }
     }
-    buf.to_str() catch { std.Malformed => "dup" }
+    let out = buf.to_str() catch { std.Malformed => "dup" }
+    while out.ends_with("_") && out.len() > 0 {
+        let tv: view str = out[0..(out.len() - 1)]
+        out = tv.to_owned()
+    }
+    out
 }
 
 priv fn strip_rel_path_prefixes_in_sig(raw: str) -> str {
@@ -4750,6 +4776,168 @@ priv fn find_where_keyword(header: str) -> u64 {
         i += 1
     }
     n
+}
+
+priv fn expr_moves_param_into_struct_or_ctor(ast: Ast, expr_id: u32, pname: str) -> bool {
+    let uses_total = count_expr_ident_uses(ast, expr_id, pname, 0)
+    if uses_total != 1 {
+        return false
+    }
+    expr_moves_param_into_ctor_d(ast, expr_id, pname, 0)
+}
+
+priv fn count_expr_ident_uses(ast: Ast, expr_id: u32, pname: str, depth: u32) -> u32 {
+    if expr_id == NO_ID || depth > 24 || expr_id.to_u64() >= ast.exprs.len() { return 0 }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Path { path, .. } => if span_str(ast.src, path) == pname { 1 } else { 0 }
+        .Block { stmts, tail, .. } => {
+            let total = count_expr_ident_uses(ast, tail, pname, depth + 1)
+            for i in 0..stmts.len {
+                let idx = (stmts.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let sid = ast.id_pool[idx]
+                    if sid.to_u64() < ast.stmts.len() {
+                        match ast.stmts[sid.to_u64()].kind {
+                            .Expr { expr, .. } => { total += count_expr_ident_uses(ast, expr, pname, depth + 1) }
+                            .Let { init, else_br, .. } => {
+                                total += count_expr_ident_uses(ast, init, pname, depth + 1)
+                                total += count_expr_ident_uses(ast, else_br, pname, depth + 1)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            total
+        }
+        .StructLit { fields, rest, .. } => {
+            let total = count_expr_ident_uses(ast, rest, pname, depth + 1)
+            for i in 0..fields.len {
+                let idx = (fields.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let fid = ast.id_pool[idx]
+                    if fid.to_u64() < ast.field_inits.len() {
+                        total += count_expr_ident_uses(ast, ast.field_inits[fid.to_u64()].value, pname, depth + 1)
+                    }
+                }
+            }
+            total
+        }
+        .Call { callee, args, .. } => {
+            let total = count_expr_ident_uses(ast, callee, pname, depth + 1)
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    total += count_expr_ident_uses(ast, ast.id_pool[idx], pname, depth + 1)
+                }
+            }
+            total
+        }
+        .MethodCall { receiver, args, .. } => {
+            let total = count_expr_ident_uses(ast, receiver, pname, depth + 1)
+            for i in 0..args.len {
+                let idx = (args.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    total += count_expr_ident_uses(ast, ast.id_pool[idx], pname, depth + 1)
+                }
+            }
+            total
+        }
+        .If { cond, then_br, else_br } => {
+            count_expr_ident_uses(ast, cond, pname, depth + 1)
+                + count_expr_ident_uses(ast, then_br, pname, depth + 1)
+                + count_expr_ident_uses(ast, else_br, pname, depth + 1)
+        }
+        .Match { scrutinee, arms } => {
+            let total = count_expr_ident_uses(ast, scrutinee, pname, depth + 1)
+            for i in 0..arms.len {
+                let idx = (arms.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    let aid = ast.id_pool[idx]
+                    if aid.to_u64() < ast.arms.len() {
+                        total += count_expr_ident_uses(ast, ast.arms[aid.to_u64()].guard, pname, depth + 1)
+                        total += count_expr_ident_uses(ast, ast.arms[aid.to_u64()].body, pname, depth + 1)
+                    }
+                }
+            }
+            total
+        }
+        .Return { val } => count_expr_ident_uses(ast, val, pname, depth + 1)
+        .Paren { inner } => count_expr_ident_uses(ast, inner, pname, depth + 1)
+        .Unary { operand, .. } => count_expr_ident_uses(ast, operand, pname, depth + 1)
+        .Binary { lhs, rhs, .. } => count_expr_ident_uses(ast, lhs, pname, depth + 1) + count_expr_ident_uses(ast, rhs, pname, depth + 1)
+        .Field { target, .. } => count_expr_ident_uses(ast, target, pname, depth + 1)
+        .Index { target, index } => count_expr_ident_uses(ast, target, pname, depth + 1) + count_expr_ident_uses(ast, index, pname, depth + 1)
+        .Tuple { elems } | .Array { elems } => {
+            let total: u32 = 0
+            for i in 0..elems.len {
+                let idx = (elems.start + i).to_u64()
+                if idx < ast.id_pool.len() {
+                    total += count_expr_ident_uses(ast, ast.id_pool[idx], pname, depth + 1)
+                }
+            }
+            total
+        }
+        .Cast { expr, .. } | .TryOp { expr } => count_expr_ident_uses(ast, expr, pname, depth + 1)
+        _ => 0
+    }
+}
+
+priv fn expr_moves_param_into_ctor_d(ast: Ast, expr_id: u32, pname: str, depth: u32) -> bool {
+    if expr_id == NO_ID || depth > 16 || expr_id.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[expr_id.to_u64()].kind {
+        .Block { tail, .. } => expr_moves_param_into_ctor_d(ast, tail, pname, depth + 1)
+        .Return { val } => expr_moves_param_into_ctor_d(ast, val, pname, depth + 1)
+        .Paren { inner } => expr_moves_param_into_ctor_d(ast, inner, pname, depth + 1)
+        .If { then_br, else_br, .. } => expr_moves_param_into_ctor_d(ast, then_br, pname, depth + 1) || expr_moves_param_into_ctor_d(ast, else_br, pname, depth + 1)
+        .Match { arms, .. } => {
+            for ai in 0..arms.len {
+                let aidx = (arms.start + ai).to_u64()
+                if aidx < ast.id_pool.len() {
+                    let aid = ast.id_pool[aidx]
+                    if aid.to_u64() < ast.arms.len() && expr_moves_param_into_ctor_d(ast, ast.arms[aid.to_u64()].body, pname, depth + 1) { return true }
+                }
+            }
+            false
+        }
+        .StructLit { fields, .. } => {
+            for fi in 0..fields.len {
+                let fidx = (fields.start + fi).to_u64()
+                if fidx < ast.id_pool.len() {
+                    let fid = ast.id_pool[fidx]
+                    if fid.to_u64() < ast.field_inits.len() {
+                        let fv = unwrap_parens_id(ast, ast.field_inits[fid.to_u64()].value)
+                        if fv != NO_ID && fv.to_u64() < ast.exprs.len() && ast.exprs[fv.to_u64()].kind is .Path { path: fp, .. } && span_str(ast.src, fp) == pname {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Call { callee, args, .. } => {
+            let is_ctor_call = false
+            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: cp, .. } {
+                let cpr = last_path_segment(span_str(ast.src, cp))
+                if !cpr.is_empty() && cpr.byte(0) >= 'A' && cpr.byte(0) <= 'Z' {
+                    is_ctor_call = true
+                }
+            }
+            if is_ctor_call {
+                for ai in 0..args.len {
+                    let aidx = (args.start + ai).to_u64()
+                    if aidx < ast.id_pool.len() {
+                        let av = unwrap_parens_id(ast, ast.id_pool[aidx])
+                        if av != NO_ID && av.to_u64() < ast.exprs.len() && ast.exprs[av.to_u64()].kind is .Path { path: ap, .. } && span_str(ast.src, ap) == pname {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
 }
 
 priv fn expr_returns_param_in_err(ast: Ast, expr_id: u32, pname: str) -> bool {
@@ -5654,16 +5842,30 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
         "${owner_base}.${method_name}"
     }
     if ctx.emitted_fns.contains(blood_name) || (owner_ty.is_empty() && (ctx.emitted_consts.contains(blood_name) || ctx.emitted_types.contains(blood_name))) {
-        let tsuf = trait_suffix_snake(trait_name)
-        let candidate = if !tsuf.is_empty() {
-            "${blood_name}_${tsuf}"
-        } else if owner_ty.is_empty() {
-            "${blood_name}_fn"
+        let base_leaf = strip_r_hash_ident(method_name)
+        let base_bn = if owner_ty.is_empty() {
+            strip_r_hash_ident(blood_name)
+        } else if !ctx.is_foreign_impl && is_simple_blood_ident(owner_base) && !is_builtin_prelude_owner(owner_base) {
+            if trait_name == "From" && raw_name == "from" {
+                "${owner_base}.from_val"
+            } else {
+                "${owner_base}.${base_leaf}"
+            }
         } else {
-            "${blood_name}_${ctx.fresh_tmp("dup")}"
+            strip_r_hash_ident(blood_name)
+        }
+        let tsuf = trait_suffix_snake(trait_name)
+        let candidate = if !tsuf.is_empty() && tsuf != base_leaf && tsuf != base_bn && !base_bn.ends_with("_${tsuf}") {
+            "${base_bn}_${tsuf}"
+        } else if !tsuf.is_empty() {
+            "${base_bn}_trait"
+        } else if owner_ty.is_empty() {
+            "${base_bn}_fn"
+        } else {
+            "${base_bn}_${ctx.fresh_tmp("dup")}"
         }
         if ctx.emitted_fns.contains(candidate) || (owner_ty.is_empty() && (ctx.emitted_consts.contains(candidate) || ctx.emitted_types.contains(candidate))) {
-            blood_name = "${blood_name}_${ctx.fresh_tmp("dup")}"
+            blood_name = "${base_bn}_${ctx.fresh_tmp("dup")}"
         } else {
             blood_name = candidate
         }

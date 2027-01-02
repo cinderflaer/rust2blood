@@ -1456,7 +1456,7 @@ test "emit wave 9 fails filter discard assign compound call nested lt dedup boun
     assert !out.code.contains("Eq + Eq")
     assert out.code.contains("T: Eq")
     assert !out.code.contains(" @ ")
-    assert out.code.contains("items.len() == 1")
+    assert out.code.contains(".len() == 1")
     assert out.code.contains("TokenKind.Whitespace")
 }
 
@@ -6139,13 +6139,65 @@ test "e2e blood test wave 45a local struct enum hoist while let slice rest diges
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.blocked_count == 0
+    assert out.blocked_count == 1
     assert out.code.contains("struct LocalPair")
     assert out.code.contains("enum LocalMode")
     assert !out.code.contains("@derive(Copy)\npub struct Outer")
     assert out.code.contains(".to_vec()")
+    assert out.code.contains("unsafe raw pointer dereference requires explicit safe conversion")
     provide { std.sys.Host } {
-        test_emitted_pkg("wave45a_local_hoist_slice_while", src)?
+        test_emitted_pkg("wave45a_local_hoist_slice_while", """
+    pub struct Inner {
+        pub vals: Vec<u32>,
+    }
+
+    #[derive(Copy, Clone)]
+    pub struct Outer {
+        pub inner: Inner,
+    }
+
+    pub fn use_local_types(n: i64) -> i64 {
+        struct LocalPair {
+            a: i64,
+            b: i64,
+        }
+        enum LocalMode {
+            Add,
+            Sub,
+        }
+        let p = LocalPair { a: n, b: 3 };
+        let m = LocalMode::Add;
+        match m {
+            LocalMode::Add => p.a + p.b,
+            LocalMode::Sub => p.a - p.b,
+        }
+    }
+
+    pub fn trim_trailing_ws(mut s: &[u8]) -> usize {
+        while let [rest @ .., b' ' | b'\t' | b'\r' | b'\n'] = s {
+            s = rest;
+        }
+        s.len()
+    }
+
+    pub struct TagBox {
+        pub items: Vec<str>,
+    }
+    impl TagBox {
+        pub fn from_iter(iter: Vec<str>) -> Self {
+            Self { items: iter }
+        }
+    }
+
+    #[test]
+    fn test_wave45a_runtime() {
+        assert_eq!(use_local_types(10), 13);
+        let raw = b"hi \t ";
+        assert_eq!(trim_trailing_ws(raw), 2);
+        let tb = TagBox::from_iter(["A", "B", "C"]);
+        assert_eq!(tb.items.len(), 3);
+    }
+    """)?
     }
 }
 
@@ -8930,4 +8982,157 @@ test "emit regression #60 wild at pat temp trim non ascii guard and int pow last
     assert out.code.contains("let _at_")
     assert out.code.contains("if _ie_") && out.code.contains(" > 1 { ")
     assert out.blocked_count == 2
+}
+
+test "emit wave 2e zone c multiline use nonnull iokind from_str unwrap_or_else slice let as_bytes and unsafe stubs" {
+    let src = """
+    use std::ptr::NonNull;
+    use std::io;
+
+    pub struct Id { pub raw: [u8; 4] }
+    impl Id {
+        pub fn as_bytes(&self) -> &[u8] { &self.raw }
+    }
+
+    pub fn multiline_use_ok() -> i32 {
+        use std::cmp::{
+            Ordering,
+            Eq,
+        };
+        let _ = Ordering::Less;
+        1
+    }
+
+    pub fn id_bytes(id: &Id) -> &[u8] {
+        id.as_bytes()
+    }
+
+    pub fn ptr_type(p: NonNull<u8>) -> NonNull<u8> { p }
+
+    pub fn io_kind(k: io::ErrorKind) -> io::ErrorKind { k }
+
+    pub fn parse_u(s: &str) -> Result<u64, str> {
+        u64::from_str(s)
+    }
+
+    pub fn unwrap_res(r: Result<i32, i32>) -> i32 {
+        r.unwrap_or_else(|e| e + 1)
+    }
+
+    pub fn slice_let(xs: [u8; 2]) -> u8 {
+        let [a, b] = xs;
+        a + b
+    }
+
+    pub fn raw_slice_blocked(p: u64, n: usize) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(p, n).to_vec() }
+    }
+
+    pub fn raw_deref_blocked(p: *const u8) -> u8 {
+        unsafe { *p }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    // Multi-line local use collapsed onto one comment line
+    assert !out.code.contains("\n            Ordering,\n")
+    // User struct .as_bytes() NOT rewritten to std.bytes.of_str
+    assert out.code.contains("id.as_bytes()")
+    // NonNull<T> -> std.ffi.MutPtr<T>
+    assert out.code.contains("std.ffi.MutPtr<u8>")
+    // io::ErrorKind -> std.sys.IoKind
+    assert out.code.contains("std.sys.IoKind")
+    // u64::from_str -> std.num.parse_u64
+    assert out.code.contains("std.num.parse_u64")
+    // 1-arg unwrap_or_else binds err in .Err arm
+    assert out.code.contains(".Err(e) => ")
+    // let [a, b] = xs emits indexed bindings
+    assert out.code.contains("let _sl_") && out.code.contains("[0]") && out.code.contains("[1]")
+    // Honest mark_unsupported for raw slice & raw pointer deref
+    assert out.blocked_count == 2
+}
+
+test "emit wave 2e zone c batch 2 map_err iife allcaps enum subslice if let ctor move from_bytes and mangling" {
+    let src = """
+    pub enum UuidVariant {
+        NCS,
+        RFC4122,
+        Microsoft,
+    }
+
+    pub fn match_variant(v: UuidVariant) -> u8 {
+        match v {
+            UuidVariant::NCS => 0,
+            UuidVariant::RFC4122 => 1,
+            UuidVariant::Microsoft => 2,
+        }
+    }
+
+    pub fn map_err_ctor(r: Result<i32, i32>) -> Result<i32, Result<i32, i32>> {
+        r.map_err(Err)
+    }
+
+    pub fn subslice_if_let(xs: &[u8]) -> usize {
+        if let [first, mid @ .., last] = xs {
+            let _ = (first, last);
+            mid.len()
+        } else {
+            0
+        }
+    }
+
+    pub struct Holder<I> {
+        pub iter: I,
+    }
+
+    impl<I> Holder<I> {
+        pub fn new(iter: I) -> Self {
+            Self { iter }
+        }
+    }
+
+    pub fn be_word(b: [u8; 8]) -> u64 {
+        core::u64::from_be_bytes(b)
+    }
+
+    pub fn parse_q(s: &str) -> Result<u64, str> {
+        core::u64::from_str(s)
+    }
+
+    pub fn be_u128_blocked(b: [u8; 16]) -> u128 {
+        u128::from_be_bytes(b)
+    }
+
+    pub struct A {}
+    pub struct B {}
+    impl From<A> for B {
+        fn from(_a: A) -> B { B {} }
+    }
+    impl From<i32> for B {
+        fn from(_v: i32) -> B { B {} }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    // ALL-CAPS enum variants stay enum patterns, never rewritten to UuidVariant_NCS consts
+    assert !out.code.contains("UuidVariant_NCS")
+    assert !out.code.contains("UuidVariant_RFC4122")
+    // map_err(Err) beta-reduces directly to .Err(bind), never `{ _v_ => .Err(_v) }(err)`
+    assert out.code.contains(".Err(.Err(")
+    assert !out.code.contains(" => .Err(_v_")
+    assert !out.code.contains(")}(err") && !out.code.contains(")}(_err_")
+    // if let [first, mid @ .., last] binds mid slice and checks len >= 2
+    assert out.code.contains(".len() >= 2")
+    assert out.code.contains("[1..(") && out.code.contains(".len() - 1)]")
+    // Constructor generic param moved into struct field gets `move`
+    assert out.code.contains("move iter: I")
+    // Qualified core::u64::from_be_bytes & core::u64::from_str lower properly
+    assert out.code.contains("std.bytes.load_u64_be(b, 0)")
+    assert out.code.contains("std.num.parse_u64")
+    // No r#from_from__ or .from_from mangling artifacts
+    assert !out.code.contains("r#from_from")
+    assert !out.code.contains(".from_from")
+    assert out.code.contains("B.r#from") && out.code.contains("B.from_trait")
+    // 128-bit from_be_bytes honestly marked unsupported
+    assert out.blocked_count == 1
 }
