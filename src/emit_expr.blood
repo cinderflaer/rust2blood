@@ -1064,12 +1064,12 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                             } else { "" }
                             let mapped_ty = if cd.ty != NO_ID { map_rust_type(ast, sema, cd.ty) } else { "" }
                             if cd.is_mut || is_interior_mut_ty(raw_ty) || is_interior_mut_ty(mapped_ty) {
-                                ctx.mark_unsupported("unsupported local static '${raw_name}': Blood v0.0.26 has no persistent global storage for mutable or interior-mutable values")
-                                ctx.diag("unsupported local static '${raw_name}': mutable or interior-mutable static has no persistent global storage in Blood v0.0.26")
+                                ctx.mark_unsupported("unsupported local static '${raw_name}': Blood v0.0.30 has no persistent global storage for mutable or interior-mutable values")
+                                ctx.diag("unsupported local static '${raw_name}': mutable or interior-mutable static has no persistent global storage in Blood v0.0.30")
                                 ctx.write_indent()
                                 ctx.out.push_str("// unsupported local static ")
                                 ctx.out.push_str(raw_name)
-                                ctx.out.push_str(" (no persistent global storage in Blood v0.0.26)\n")
+                                ctx.out.push_str(" (no persistent global storage in Blood v0.0.30)\n")
                                 return
                             }
                             let base_h = if !ctx.current_fn_name.is_empty() {

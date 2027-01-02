@@ -2,7 +2,7 @@ namespace rust2blood
 
 // C-ABI bridge generator for Blood packages and host bindings.
 // Full parity with ba.py bridge.py + hosts.py (Rust, Python, Go, C header, Node-API)
-// plus single-buffer native generation in pure Blood v0.0.26.
+// plus single-buffer native generation in pure Blood v0.0.30.
 
 pub struct BridgeError {
     pub message: str

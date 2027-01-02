@@ -70,7 +70,7 @@ priv fn is_const_generic_ast_ty_sema(ast: Ast, ty_id: u32) -> bool {
     false
 }
 
-/// Maps a Rust AST type node to its Blood v0.0.26 type name.
+/// Maps a Rust AST type node to its Blood v0.0.30 type name.
 pub fn map_rust_type(ast: Ast, sema: SemaResult, ty_id: u32) -> str {
     map_rust_type_depth(ast, sema, ty_id, 0)
 }

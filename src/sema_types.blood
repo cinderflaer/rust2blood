@@ -85,7 +85,7 @@ pub fn strip_raw_ident(raw: str) -> str {
     raw.clone()
 }
 
-/// Returns true if `name` is a reserved keyword in Blood v0.0.26.
+/// Returns true if `name` is a reserved keyword in Blood v0.0.30.
 pub fn is_blood_keyword(name: str) -> bool {
     match name {
         "region" => true

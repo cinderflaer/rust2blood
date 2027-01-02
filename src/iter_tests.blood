@@ -21,7 +21,7 @@ priv fn check_iter_reg_run(name: str, rust_src: str) needs { std.sys.Env, std.sy
     let db_dir = std.path.join(dir, "db")
     defer { td.close_quiet() }
     std.sys.Fs.make_dir_all(src_dir)?
-    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e\"\n    toolchain: \"0.0.26\"\n}\n")?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"e2e\"\n    toolchain: \"0.0.30\"\n}\n")?
     std.sys.write_text(std.path.join(src_dir, "lib.blood"), out.code)?
     let chk = std.sys.command("blood")
     chk.args.push("--db")

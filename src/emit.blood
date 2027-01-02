@@ -7951,7 +7951,7 @@ priv fn emit_type_alias_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ta_id
         empty_defaults.push("")
     }
     if tparams.is_empty() {
-        // Blood v0.0.26 has no bare type aliases (`type X = T` requires a `where` refinement);
+        // Blood v0.0.30 has no bare type aliases (`type X = T` requires a `where` refinement);
         // `sema.type_aliases` already expands non-generic aliases transparently at use sites.
         return
     } else {
