@@ -6090,17 +6090,21 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
             _ => ""
         }
         if !parse_fn.is_empty() {
-            ctx.out.push_str("(try { ")
+            ctx.out.push_str("(try { Result.Ok(")
             ctx.out.push_str(parse_fn)
             ctx.out.push_byte('(')
             emit_arg_list(mut ctx, ast, sema, args, "")
-            ctx.out.push_str(")")
+            ctx.out.push_str(")?")
             if head_fs == "u8" || head_fs == "u16" || head_fs == "u32" || head_fs == "i8" || head_fs == "i16" || head_fs == "i32" || head_fs == "f32" {
                 ctx.out.push_str(".to_")
                 ctx.out.push_str(head_fs)
                 ctx.out.push_str("()")
             }
-            ctx.out.push_str(" })")
+            if parse_fn == "std.num.parse_f64" {
+                ctx.out.push_str(") } catch { std.Malformed { .. } => Result.Err(\"malformed\") })")
+            } else {
+                ctx.out.push_str(") } catch { std.Malformed { .. } => Result.Err(\"malformed\"), std.Overflow { .. } => Result.Err(\"overflow\") })")
+            }
             return
         }
     }

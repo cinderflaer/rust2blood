@@ -9458,6 +9458,12 @@ to = "renamed_fn"
         pub fn cmp_floats(a: f64, b: f64) -> Option<std::cmp::Ordering> {
             PartialOrd::partial_cmp(&a, &b)
         }
+        pub fn parse_u(s: &str) -> Result<u64, str> {
+            u64::from_str(s)
+        }
+        pub fn parse_i(s: &str) -> Result<i64, str> {
+            i64::from_str(s)
+        }
         """)?
     }
 }
