@@ -9576,3 +9576,140 @@ probe = ""
     assert b2_out.blocked_count == 1
     assert b2_out.code.contains("macro type invocation")
 }
+
+test "emit wave 5 zone c generic trait lift skip cascade assoc map dyn type_map const_map as_str unwrap_err match parens str fmt and cfg mod" {
+    let src = """
+    pub trait Codec {
+        fn encode<W>(&self, out: &mut W) -> usize;
+        fn tag(&self) -> u8;
+    }
+    pub struct PlainCodec {}
+    impl Codec for PlainCodec {
+        fn encode<W>(&self, _out: &mut W) -> usize { 1 }
+        fn tag(&self) -> u8 { 7 }
+    }
+
+    pub struct SkippedTy { pub a: i32 }
+    impl SkippedTy { pub fn never_emit(&self) -> i32 { 0 } }
+    pub trait SkippedTr { fn nope(&self); }
+    impl SkippedTr for PlainCodec { fn nope(&self) {} }
+    pub struct KeepTy {}
+    impl KeepTy { pub fn drop_me(&self) {} }
+    pub fn drop_me() -> i32 { 9 }
+
+    pub struct Alphabet { pub s: str }
+    impl Alphabet { pub fn as_str(&self) -> &str { &self.s } }
+    pub fn get_alpha(a: &Alphabet) -> &str { a.as_str() }
+
+    pub fn get_err(r: Result<i32, str>) -> str { r.unwrap_err() }
+
+    pub struct Indent { pub n: i32 }
+    impl Indent { pub fn go(self) -> i32 { self.n } }
+    pub fn match_struct_lit() -> i32 {
+        match (Indent { n: 5 }).go() {
+            5 => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn fmt_str(s: &str, f: &mut std::fmt::Formatter<'_>) -> Result<(), str> {
+        s.fmt(f)
+    }
+
+    pub fn make_err() -> i32 {
+        custom_io::Error::new(1, 2)
+    }
+
+    pub fn archive_len(_r: &dyn CustomRead) -> usize { 0 }
+
+    pub fn match_const(mode: u32) -> bool {
+        match mode {
+            libc::S_IFREG => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod neon_only {
+        pub fn only_arm() -> i32 { 1 }
+    }
+
+    pub fn swap_args(x: i32) -> i32 {
+        x.pair_op(1, 2)
+    }
+
+    pub fn my_disp_not_str(_x: &dyn MyDisplay) -> i32 { 0 }
+    """
+    let overlay = """
+[skip]
+items = ["SkippedTy", "SkippedTr", "KeepTy::drop_me"]
+
+[[type_map]]
+rust = "CustomRead"
+blood = "Vec<u8>"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[const_map]]
+rust = "libc::S_IFREG"
+blood = "0o100000u32"
+
+[[method_map]]
+receiver = "custom_io::Error"
+rust = "new"
+blood = "make"
+template = "({0} + {1})"
+mut_self = false
+is_assoc = true
+probe = ""
+
+[[method_map]]
+receiver = "*"
+rust = "pair_op"
+blood = "pair_op"
+template = "({1} + {0})"
+mut_self = false
+is_assoc = false
+probe = ""
+"""
+    let out = transpile_source(src.clone(), TranspileOptions {
+        overlay_rules_toml: overlay,
+        cfg_target_arch: "x86_64",
+    })
+    assert out.parse_errors.is_empty()
+    // 1. Generic trait method lifted out of trait & impl (no trait_call!)
+    assert out.code.contains("lifted out of trait")
+    assert out.code.contains("fn PlainCodec.encode<W>")
+    // 2. [skip] cascade: SkippedTy/SkippedTr + impls skipped; KeepTy::drop_me skipped; free drop_me kept
+    assert !out.code.contains("never_emit")
+    assert !out.code.contains("SkippedTr")
+    assert !out.code.contains("KeepTy.drop_me")
+    assert out.code.contains("pub fn drop_me()")
+    // 3. Alphabet.as_str() NOT erased
+    assert out.code.contains("a.as_str()")
+    // 4. Result.unwrap_err() lowered
+    assert out.code.contains(".Err(") && !out.code.contains(".unwrap_err()")
+    // 5. Struct-lit-headed match scrutinee parenthesized
+    assert out.code.contains("match (Indent {")
+    // 6. str.fmt(f) lowered
+    assert out.code.contains(".push(s); Result.Ok<(), str>(())")
+    // 7. is_assoc = true [[method_map]] + simultaneous {0}/{1}
+    assert out.code.contains("(1 + 2)") && out.code.contains("(2 + 1)")
+    // 8. [[type_map]] inside dyn Trait
+    assert out.code.contains("_r: Vec<u8>")
+    // 9. [[const_map]] before match-arm _ flattening
+    assert out.code.contains("0o100000u32") && !out.code.contains("libc_S_IFREG")
+    // 10. Inline #[cfg(target_arch = "aarch64")] mod skipped on x86_64
+    assert !out.code.contains("only_arm")
+    // 11. Word-boundary Display + check (MyDisplay NOT rewritten to str)
+    assert !out.code.contains("_x: str")
+    // 12. Live Blood 0.0.30 check on overflow-safe signed abs_diff
+    provide { std.sys.Host } {
+        check_emitted_pkg("w5_zc_abs_diff_safe", """
+        pub fn diff_i64(a: i64, b: i64) -> u64 { a.abs_diff(b) }
+        pub fn diff_i32(a: i32, b: i32) -> u32 { a.abs_diff(b) }
+        """)?
+    }
+}

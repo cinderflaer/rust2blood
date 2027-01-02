@@ -6096,6 +6096,61 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
             return
         }
     }
+    // Apply per-project `--rules` overlay `[[method_map]]` with `is_assoc = true` on qualified calls.
+    if !ctx.overlay_rules.method_map.is_empty() {
+        for omi in 0..ctx.overlay_rules.method_map.len() {
+            let me_a = ctx.overlay_rules.method_map[omi]
+            if !me_a.is_assoc { continue }
+            let full_a = if me_a.receiver.is_empty() || me_a.receiver == "*" { me_a.rust.clone() } else { "${me_a.receiver}::${me_a.rust}" }
+            if raw_callee == full_a || raw_callee.ends_with("::${me_a.rust}") && (me_a.receiver.is_empty() || me_a.receiver == "*" || raw_callee == "${me_a.receiver}::${me_a.rust}") {
+                if !me_a.template.is_empty() {
+                    let arg_strs: Vec<str> = []
+                    for ai_a in 0..args.len {
+                        let aidx_a = (args.start + ai_a).to_u64()
+                        if aidx_a < ast.id_pool.len() {
+                            let ab_a = std.bytes.Bytes.with_capacity(32)
+                            let sa_a = std.mem.replace(mut ctx.out, ab_a)
+                            emit_expr(mut ctx, ast, sema, ast.id_pool[aidx_a])
+                            arg_strs.push(std.mem.replace(mut ctx.out, sa_a).to_str() catch { std.Malformed => "" })
+                        }
+                    }
+                    let joined_a = std.text.join(arg_strs, ", ")
+                    let out_a = std.bytes.Bytes.with_capacity(me_a.template.len() + 32)
+                    let k: u64 = 0
+                    while k < me_a.template.len() {
+                        if me_a.template.byte(k) == '{' {
+                            let rest_a: view str = me_a.template[k..me_a.template.len()]
+                            if rest_a.starts_with("{args}") {
+                                out_a.push_str(joined_a)
+                                k += 6
+                                continue
+                            }
+                            let matched_idx = false
+                            for ai_s in 0..arg_strs.len() {
+                                let ph = "{${ai_s}}"
+                                if rest_a.starts_with(ph) {
+                                    out_a.push_str(arg_strs[ai_s])
+                                    k += ph.len()
+                                    matched_idx = true
+                                    break
+                                }
+                            }
+                            if matched_idx { continue }
+                        }
+                        out_a.push_byte(me_a.template.byte(k))
+                        k += 1
+                    }
+                    ctx.out.push_str(out_a.to_str() catch { std.Malformed => me_a.blood })
+                } else {
+                    ctx.out.push_str(me_a.blood)
+                    ctx.out.push_byte('(')
+                    emit_arg_list(mut ctx, ast, sema, args, "")
+                    ctx.out.push_byte(')')
+                }
+                return
+            }
+        }
+    }
     // Declarative unsupported-symbol policy from `rust_spec` (`specs/rust-to-blood.toml` + `--rules` overlay).
     if lookup_unsupported(ctx.rust_spec, raw_callee) is .Some(us_reason) {
         ctx.mark_unsupported(us_reason)
@@ -7330,18 +7385,39 @@ priv fn emit_method_template(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, recei
     let saved_r = std.mem.replace(mut ctx.out, rbuf)
     emit_expr(mut ctx, ast, sema, receiver)
     let rstr = std.mem.replace(mut ctx.out, saved_r).to_str() catch { std.Malformed => "" }
-    let out = tmpl.replace("{recv}", rstr).replace("$$self", rstr)
+    let arg_strs: Vec<str> = []
     for ai in 0..args.len {
         let aidx = (args.start + ai).to_u64()
         if aidx < ast.id_pool.len() {
             let abuf = std.bytes.Bytes.with_capacity(32)
             let saved_a = std.mem.replace(mut ctx.out, abuf)
             emit_expr(mut ctx, ast, sema, ast.id_pool[aidx])
-            let astr = std.mem.replace(mut ctx.out, saved_a).to_str() catch { std.Malformed => "" }
-            out = out.replace("{${ai}}", astr).replace("$$${ai}", astr)
+            arg_strs.push(std.mem.replace(mut ctx.out, saved_a).to_str() catch { std.Malformed => "" })
         }
     }
-    ctx.out.push_str(out)
+    let joined_args = std.text.join(arg_strs, ", ")
+    let out = std.bytes.Bytes.with_capacity(tmpl.len() + rstr.len() + 32)
+    let i: u64 = 0
+    while i < tmpl.len() {
+        let b = tmpl.byte(i)
+        if b == '{' || b == '$' {
+            let rest_v: view str = tmpl[i..tmpl.len()]
+            if rest_v.starts_with("{recv}") { out.push_str(rstr); i += 6; continue }
+            if rest_v.starts_with("$$self") { out.push_str(rstr); i += 5; continue }
+            if rest_v.starts_with("{args}") { out.push_str(joined_args); i += 6; continue }
+            let did_arg = false
+            for ai_p in 0..arg_strs.len() {
+                let p1 = "{${ai_p}}"
+                let p2 = "$$${ai_p}"
+                if rest_v.starts_with(p1) { out.push_str(arg_strs[ai_p]); i += p1.len(); did_arg = true; break }
+                if rest_v.starts_with(p2) { out.push_str(arg_strs[ai_p]); i += p2.len(); did_arg = true; break }
+            }
+            if did_arg { continue }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    ctx.out.push_str(out.to_str() catch { std.Malformed => tmpl })
 }
 
 priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, receiver: u32, method_sp: Span, turbofish: IdRange, args: IdRange) {
@@ -7494,10 +7570,42 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         "as_str" | "as_slice" | "as_mut_slice" | "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "deref" | "copied" | "cloned" | "into_boxed_slice" => {
             if args.len == 0 {
                 emit_expr(mut ctx, ast, sema, receiver)
-                if mraw == "as_slice" && infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver).contains("Iter<") {
+                if mraw == "as_str" {
+                    let as_rty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver))
+                    if !as_rty.is_empty() && as_rty != "str" && as_rty != "String" && (sema.structs.contains_str(as_rty) || sema.enums.contains_str(as_rty)) {
+                        ctx.out.push_str(".as_str()")
+                    }
+                } else if mraw == "as_slice" && infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver).contains("Iter<") {
                     ctx.out.push_str(".as_slice()")
                 }
                 return
+            }
+        }
+        "unwrap_err" => {
+            if args.len == 0 {
+                let ue_t = ctx.fresh_tmp("ue")
+                ctx.out.push_str("(match ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(" { .Err(")
+                ctx.out.push_str(ue_t)
+                ctx.out.push_str(") => ")
+                ctx.out.push_str(ue_t)
+                ctx.out.push_str(", .Ok(_) => assert(false) })")
+                return
+            }
+        }
+        "fmt" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let fmt_rty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver))
+                let is_str_rc = fmt_rty == "str" || fmt_rty == "String" || (receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .StrLit { .. })
+                if is_str_rc {
+                    ctx.out.push_str("{ ")
+                    emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                    ctx.out.push_str(".push(")
+                    emit_expr(mut ctx, ast, sema, receiver)
+                    ctx.out.push_str("); Result.Ok<(), str>(()) }")
+                    return
+                }
             }
         }
         "unwrap_or_default" => {
@@ -10792,11 +10900,12 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         "abs_diff" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let ad_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
+                let ad_signed = ad_ty == "i8" || ad_ty == "i16" || ad_ty == "i32" || ad_ty == "i64"
                 let ad_cast = match ad_ty {
                     "i8" => ".to_u8()"
                     "i16" => ".to_u16()"
                     "i32" => ".to_u32()"
-                    "i64" => ".to_u64()"
+                    "i64" => ""
                     _ => ""
                 }
                 let ad_a = ctx.fresh_tmp("ada")
@@ -10809,20 +10918,38 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 ctx.out.push_str(ad_b)
                 ctx.out.push_str(" = ")
                 emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-                ctx.out.push_str("; if ")
-                ctx.out.push_str(ad_a)
-                ctx.out.push_str(" >= ")
-                ctx.out.push_str(ad_b)
-                ctx.out.push_str(" { ")
-                ctx.out.push_str(ad_a)
-                ctx.out.push_str(" - ")
-                ctx.out.push_str(ad_b)
-                ctx.out.push_str(" } else { ")
-                ctx.out.push_str(ad_b)
-                ctx.out.push_str(" - ")
-                ctx.out.push_str(ad_a)
-                ctx.out.push_str(" } })")
-                ctx.out.push_str(ad_cast)
+                if ad_signed {
+                    // Unsigned two's-complement difference avoids signed overflow (e.g. `i64::MIN.abs_diff(i64::MAX)`).
+                    ctx.out.push_str("; (if ")
+                    ctx.out.push_str(ad_a)
+                    ctx.out.push_str(" >= ")
+                    ctx.out.push_str(ad_b)
+                    ctx.out.push_str(" { std.u64.wrapping_sub(")
+                    ctx.out.push_str(ad_a)
+                    ctx.out.push_str(".to_u64(), ")
+                    ctx.out.push_str(ad_b)
+                    ctx.out.push_str(".to_u64()) } else { std.u64.wrapping_sub(")
+                    ctx.out.push_str(ad_b)
+                    ctx.out.push_str(".to_u64(), ")
+                    ctx.out.push_str(ad_a)
+                    ctx.out.push_str(".to_u64()) })")
+                    ctx.out.push_str(ad_cast)
+                    ctx.out.push_str(" })")
+                } else {
+                    ctx.out.push_str("; if ")
+                    ctx.out.push_str(ad_a)
+                    ctx.out.push_str(" >= ")
+                    ctx.out.push_str(ad_b)
+                    ctx.out.push_str(" { ")
+                    ctx.out.push_str(ad_a)
+                    ctx.out.push_str(" - ")
+                    ctx.out.push_str(ad_b)
+                    ctx.out.push_str(" } else { ")
+                    ctx.out.push_str(ad_b)
+                    ctx.out.push_str(" - ")
+                    ctx.out.push_str(ad_a)
+                    ctx.out.push_str(" } })")
+                }
                 return
             }
         }
@@ -13208,7 +13335,18 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
     if move_scrut {
         ctx.out.push_str("move ")
     }
+    let sc_buf = std.bytes.Bytes.with_capacity(32)
+    let saved_sc = std.mem.replace(mut ctx.out, sc_buf)
     emit_expr(mut ctx, ast, sema, scrutinee)
+    let sc_str = std.mem.replace(mut ctx.out, saved_sc).to_str() catch { std.Malformed => "" }
+    let sc_trim = sc_str.trim()
+    if !sc_trim.starts_with("(") && !sc_trim.starts_with("{") && sc_trim.contains(" {") {
+        ctx.out.push_byte('(')
+        ctx.out.push_str(sc_str)
+        ctx.out.push_byte(')')
+    } else {
+        ctx.out.push_str(sc_str)
+    }
     ctx.out.push_str(" {\n")
     ctx.indent += 1
     if arms.len == 0 {
@@ -13593,6 +13731,9 @@ priv fn resolve_inline_mod_path(ctx: EmitCtx, raw: str) -> str {
 priv fn resolve_const_pat(ctx: EmitCtx, sema: SemaResult, raw: str) -> str {
     if raw.is_empty() || raw == "None" || raw == "_" {
         return ""
+    }
+    if lookup_const_map(ctx.rust_spec, raw) is .Some(mapped_cp) {
+        return mapped_cp
     }
     if ctx.wildcard_enum_variants.contains_str(raw) {
         return ""

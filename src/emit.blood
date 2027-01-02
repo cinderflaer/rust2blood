@@ -1329,6 +1329,17 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
         }
         .TraitObj { is_dyn: _, bound } => {
             let bstr = span_str(ast.src, bound)
+            let bclean_ov = strip_lifetimes_in_bound(bstr.trim())
+            if !ctx.overlay_rules.type_map.is_empty() {
+                let bhead_ov = bclean_ov.split("+")[0].trim()
+                for omi in 0..ctx.overlay_rules.type_map.len() {
+                    let otm = ctx.overlay_rules.type_map[omi]
+                    if otm.rust == bclean_ov || otm.rust == "dyn ${bhead_ov}" || otm.rust == bhead_ov {
+                        ctx.out.push_str(otm.blood)
+                        return
+                    }
+                }
+            }
             if is_any_trait_bound(bstr) {
                 ctx.out.push_str("std.ffi.Ptr<u8>")
                 return
@@ -1338,7 +1349,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                 ctx.out.push_str("i64")
                 return
             }
-            if bclean == "Display" || bclean == "fmt::Display" || bclean == "core::fmt::Display" || bclean == "std::fmt::Display" || bstr.starts_with("Display ") || bstr.starts_with("fmt::Display ") || bstr.starts_with("core::fmt::Display ") || bstr.starts_with("std::fmt::Display ") || bstr.contains("Display +") {
+            if bclean == "Display" || bclean == "fmt::Display" || bclean == "core::fmt::Display" || bclean == "std::fmt::Display" || bstr.starts_with("Display ") || bstr.starts_with("fmt::Display ") || bstr.starts_with("core::fmt::Display ") || bstr.starts_with("std::fmt::Display ") || bstr.contains(" Display +") || bstr.contains("+ Display +") || bstr.contains(" fmt::Display +") || bstr.contains(" std::fmt::Display +") || bstr.contains(" core::fmt::Display +") {
                 ctx.out.push_str("str")
                 return
             }
@@ -3352,6 +3363,9 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
     let tr = ast.traits[t_id.to_u64()]
     ctx.push_doc(ast, tr.doc)
     let tname = escape_blood_ident(span_str(ast.src, tr.name))
+    if is_overlay_skipped(ctx.overlay_rules, tname) || is_overlay_skipped(ctx.overlay_rules, span_str(ast.src, tr.name)) {
+        return
+    }
     if ctx.emitted_types.contains(tname) {
         return
     }
@@ -3467,6 +3481,29 @@ priv fn emit_trait_method_sig(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id
     }
     let fn_d = ast.fns[f_id.to_u64()]
     let mname = escape_reserved_method(span_str(ast.src, fn_d.name))
+    if !ctx.blood_spec.allow_generic_trait_methods && fn_d.generics.len > 0 {
+        let has_type_gp = false
+        for gi_gt in 0..fn_d.generics.len {
+            let gidx_gt = (fn_d.generics.start + gi_gt).to_u64()
+            if gidx_gt < ast.id_pool.len() {
+                let gid_gt = ast.id_pool[gidx_gt]
+                if gid_gt.to_u64() < ast.generic_params.len() && !ast.generic_params[gid_gt.to_u64()].is_const {
+                    let gn_gt = span_str(ast.src, ast.generic_params[gid_gt.to_u64()].name)
+                    if !gn_gt.is_empty() && !gn_gt.starts_with("'") {
+                        has_type_gp = true
+                        break
+                    }
+                }
+            }
+        }
+        if has_type_gp {
+            ctx.write_indent()
+            ctx.out.push_str("// generic trait method ")
+            ctx.out.push_str(mname)
+            ctx.out.push_str(" lifted out of trait (allow_generic_trait_methods = false)\n")
+            return
+        }
+    }
     ctx.emitted_fns.insert("${trait_name}.${mname}")
     let saved_self_ident = ctx.self_ident.clone()
     let has_val_param = false
@@ -4164,6 +4201,13 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         }
     }
     let trait_base = strip_self_prefix(strip_generic_args(trait_raw))
+    if (!target_base.is_empty() && is_overlay_skipped(ctx.overlay_rules, target_base)) || (!trait_base.is_empty() && is_overlay_skipped(ctx.overlay_rules, trait_base)) {
+        ctx.current_self_ty = saved_self
+        ctx.is_foreign_impl = saved_foreign
+        ctx.impl_assoc_types = saved_assoc
+        ctx.impl_extra_generics = saved_extra_g
+        return
+    }
     let trait_impl_hdr = trait_base.clone()
     let matched_trait_idx: u64 = 999999
     let matched_macro_generic_trait = false
@@ -4312,6 +4356,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         ctx.in_trait_impl = true
         ctx.indent += 1
         let cfg_skip_fns = compute_cfg_skipped_impl_fns(ast, imp.items, ctx.cfg_ctx)
+        let lifted_impl_fns: Vec<u32> = []
         for i in 0..imp.items.len {
             let idx = (imp.items.start + i).to_u64()
             if idx >= ast.id_pool.len() { continue }
@@ -4319,6 +4364,27 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             if item_id.to_u64() >= ast.items.len() { continue }
             if ast.items[item_id.to_u64()].kind is .Fn(fid) {
                 if cfg_skip_fns.contains(fid) { continue }
+                if !ctx.blood_spec.allow_generic_trait_methods && fid.to_u64() < ast.fns.len() {
+                    let fd_chk = ast.fns[fid.to_u64()]
+                    let has_tgp = false
+                    for gi_c in 0..fd_chk.generics.len {
+                        let gidx_c = (fd_chk.generics.start + gi_c).to_u64()
+                        if gidx_c < ast.id_pool.len() {
+                            let gid_c = ast.id_pool[gidx_c]
+                            if gid_c.to_u64() < ast.generic_params.len() && !ast.generic_params[gid_c.to_u64()].is_const {
+                                let gn_c = span_str(ast.src, ast.generic_params[gid_c.to_u64()].name)
+                                if !gn_c.is_empty() && !gn_c.starts_with("'") {
+                                    has_tgp = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if has_tgp {
+                        lifted_impl_fns.push(fid)
+                        continue
+                    }
+                }
                 let bl_tm = count_lines_in_bytes(ctx.out)
                 let rep = emit_fn_decl(mut ctx, ast, sema, fid, target_ty, trait_raw, imp.generics)
                 if rep.reason != "skipped by overlay rules" && rep.reason != "skipped non-linux cfg" && rep.reason != "skipped should_panic test" && rep.reason != "skipped test" {
@@ -4359,6 +4425,22 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         ctx.in_trait_impl = saved_in_ti
         ctx.write_indent()
         ctx.out.push_str("}\n\n")
+        for li_f in 0..lifted_impl_fns.len() {
+            let lfid = lifted_impl_fns[li_f]
+            let bl_lf = count_lines_in_bytes(ctx.out)
+            let rep_lf = emit_fn_decl(mut ctx, ast, sema, lfid, target_ty, "", imp.generics)
+            if rep_lf.reason != "skipped by overlay rules" {
+                ctx.source_map.push(SourceMapEntry {
+                    blood_line: bl_lf,
+                    rust_line: rep_lf.line,
+                    rust_symbol: "${target_base}.${rep_lf.rust_name}",
+                    kind: "method",
+                    status: if rep_lf.translated { "translated" } else { "blocked" },
+                    blocked_reason: if rep_lf.translated { "" } else { rep_lf.reason.clone() },
+                })
+            }
+            reports.push(rep_lf)
+        }
         let hoisted = std.mem.replace(mut ctx.hoisted_fns, [])
         for hi in 0..hoisted.len() {
             ctx.out.push_str(hoisted[hi])
@@ -6423,7 +6505,7 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
     }
 
     let ov_key = if owner_ty.is_empty() { raw_name.clone() } else { "${strip_generic_args(owner_ty)}::${raw_name}" }
-    if is_overlay_skipped(ctx.overlay_rules, ov_key) || is_overlay_skipped(ctx.overlay_rules, raw_name) {
+    if is_overlay_skipped(ctx.overlay_rules, ov_key) || (owner_ty.is_empty() && is_overlay_skipped(ctx.overlay_rules, raw_name)) {
         record_source_map(mut ctx, ast, fn_d.span.start, ov_key, "fn", "skipped_overlay", "skipped by overlay rules")
         return FnReport {
             rust_name: raw_name.clone()
@@ -7478,8 +7560,20 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
             if mid.to_u64() < ast.mods.len() {
                 let md = ast.mods[mid.to_u64()]
                 if !md.is_external {
-                    if md.derives.is_non_linux_cfg {
+                    if md.derives.is_non_linux_cfg && (ctx.opts.cfg_target_os.is_empty() || ctx.opts.cfg_target_os == "linux") {
                         return
+                    }
+                    let mod_cfg = extract_item_cfg_pred(ast.src, it.span.start, it.span.end)
+                    if !mod_cfg.is_empty() {
+                        let prev_is_test = ctx.cfg_ctx.is_test
+                        if ctx.opts.emit_tests {
+                            ctx.cfg_ctx.is_test = true
+                        }
+                        let mod_enabled = eval_cfg_pred(ctx.cfg_ctx, mod_cfg)
+                        ctx.cfg_ctx.is_test = prev_is_test
+                        if !mod_enabled {
+                            return
+                        }
                     }
                     if md.derives.is_test && !ctx.opts.emit_tests {
                         return
