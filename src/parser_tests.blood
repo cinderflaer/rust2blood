@@ -757,8 +757,8 @@ pub fn k(p: *mut T) -> u32 { unsafe { &mut *p }.f + 1 }
     assert ast.fns.len() == 4
     let check_src = """
 pub struct T { pub f: u32 }
-pub fn f(p: *mut T) { unsafe { &mut *p }.f = 1; }
-pub fn g(p: *mut T) { unsafe { &mut *p }.f += 2; }
+pub fn f(p: &mut T) { unsafe { &mut *p }.f = 1; }
+pub fn g(p: &mut T) { unsafe { &mut *p }.f += 2; }
 """
     let out = transpile_source(check_src, TranspileOptions {
         namespace_name: "e2e"
