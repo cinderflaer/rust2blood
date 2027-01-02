@@ -8814,3 +8814,90 @@ test "emit wave 2b zone c issues 121 122 123 124 126 127 129 130 131 132 133 and
     assert !out.code.contains("omitted unknown stmt macro assert_eq")
     assert !out.code.contains("ptr::from_ref") || out.code.contains("TODO(2blood)")
 }
+
+test "emit wave 2d zone c local use at pat map retain char fn range derive blocked test and stdlib" {
+    let src = """
+    use std::collections::HashMap;
+    use std::borrow::Cow;
+    use std::net::{Ipv4Addr, IpAddr};
+    use std::ops::Range;
+
+    #[derive(Eq, PartialEq, Hash, Ord, PartialOrd)]
+    pub struct SpanWrap {
+        pub r: Range<usize>,
+    }
+
+    pub fn local_use_ok(x: i32) -> i32 {
+        use std::cmp::Ordering;
+        let _ = Ordering::Equal;
+        x + 1
+    }
+
+    pub fn at_pat_if_let(opt: Option<i32>) -> i32 {
+        if let whole @ Some(v) = opt {
+            let _ = whole;
+            v
+        } else {
+            0
+        }
+    }
+
+    pub fn retain_map(m: &mut HashMap<String, (i32, i32)>) {
+        m.retain(|_, (a, _)| *a > 0);
+    }
+
+    pub fn fn_char_sig(f: impl Fn(char) -> bool, c: char) -> bool {
+        f(c)
+    }
+
+    pub fn stdlib_helpers(cond: bool, s: &str, base: u64, x: u64, a: i32, b: i32, xs: &[u8]) -> (Option<i32>, String, String, u64, [u8; 8], bool, Option<u8>) {
+        let _ = (Cow::from(s), core::cmp::PartialEq::eq(&a, &b));
+        (
+            cond.then_some(7),
+            s.trim_end_matches('/').to_owned(),
+            s.trim_start_matches('/').to_owned(),
+            base.pow(3),
+            u64::to_le_bytes(x),
+            core::cmp::PartialEq::eq(&a, &b),
+            <[u8]>::get(xs, 0).copied(),
+        )
+    }
+
+    pub fn rvalue_mut_hoist(mut v: Vec<i32>) -> Option<i32> {
+        v.clone().pop()
+    }
+
+    pub fn net_types(a: Ipv4Addr, b: IpAddr) -> (Ipv4Addr, IpAddr) {
+        (a, b)
+    }
+
+    #[test]
+    fn blocked_test_is_test_block() {
+        let x: i32 = unsafe { core::mem::transmute(1u32) };
+        let _ = x;
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    // Range derive filter removes Eq/Hash/Ord
+    assert !out.code.contains("@derive(Eq") || !out.code.contains("SpanWrap {\n    pub r: std.Range")
+    // Local use does not block function
+    assert !out.code.contains("unsupported local item")
+    // if let whole @ Some(v) keeps whole in scope
+    assert out.code.contains("let whole = opt; if whole is .Some(v)")
+    // Map::retain lowers via .entries() + .remove()
+    assert out.code.contains(".entries()")
+    assert out.code.contains(".remove(")
+    // char -> u32 in Fn signature
+    assert out.code.contains("f: (u32) -> bool")
+    // then_some / trim_*_matches / pow / PartialEq::eq / <[u8]>::get / u64::to_le_bytes
+    assert out.code.contains("Option.Some(7)")
+    assert out.code.contains("to_le_bytes()")
+    assert out.code.contains(".get_cloned(")
+    assert out.code.contains("std.sys.Ipv4Addr")
+    assert out.code.contains("std.sys.IpAddr")
+    // rvalue mut hoist
+    assert out.code.contains("let _rv_")
+    // blocked #[test] emitted as test block
+    assert out.code.contains("test \"blocked_test_is_test_block\"")
+}

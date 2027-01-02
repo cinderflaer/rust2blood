@@ -523,6 +523,69 @@ priv fn try_emit_vec_retain(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, receiv
         return false
     }
     let cb = ast.id_pool[args.start.to_u64()]
+    // Handle `Map::retain(|k, v| pred)` when closure takes 2 parameters.
+    if cb != NO_ID && cb.to_u64() < ast.exprs.len() {
+        if ast.exprs[cb.to_u64()].kind is .Closure { params: mparams, body: mbody, .. } && mparams.len == 2 && mparams.start.to_u64() + 1 < ast.id_pool.len() {
+            let p0 = ast.id_pool[mparams.start.to_u64()]
+            let p1 = ast.id_pool[mparams.start.to_u64() + 1]
+            let drop_v = ctx.fresh_tmp("mrd")
+            let k_v = ctx.fresh_tmp("mrk")
+            let v_v = ctx.fresh_tmp("mrv")
+            let rk_v = ctx.fresh_tmp("mrrk")
+            ctx.out.push_str("{\n")
+            ctx.indent += 1
+            ctx.push_line("let ${drop_v} = []")
+            ctx.write_indent()
+            ctx.out.push_str("for (${k_v}, ${v_v}) in ")
+            emit_expr(mut ctx, ast, sema, receiver)
+            ctx.out.push_str(".entries() {\n")
+            ctx.indent += 1
+            let saved_mr = clone_locals_map(ctx.locals)
+            if p0.to_u64() < ast.params.len() {
+                let cp0 = ast.params[p0.to_u64()]
+                if cp0.pat != NO_ID {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, cp0.pat)
+                    ctx.out.push_str(" = ${k_v}.clone()\n")
+                } else {
+                    let pn0 = span_str(ast.src, cp0.name)
+                    if !pn0.is_empty() && pn0 != "_" {
+                        ctx.push_line("let ${escape_blood_ident(pn0)} = ${k_v}.clone()")
+                    }
+                }
+            }
+            if p1.to_u64() < ast.params.len() {
+                let cp1 = ast.params[p1.to_u64()]
+                if cp1.pat != NO_ID {
+                    ctx.write_indent()
+                    ctx.out.push_str("let ")
+                    emit_pat(mut ctx, ast, sema, cp1.pat)
+                    ctx.out.push_str(" = ${v_v}.clone()\n")
+                } else {
+                    let pn1 = span_str(ast.src, cp1.name)
+                    if !pn1.is_empty() && pn1 != "_" {
+                        ctx.push_line("let ${escape_blood_ident(pn1)} = ${v_v}.clone()")
+                    }
+                }
+            }
+            ctx.write_indent()
+            ctx.out.push_str("if !(")
+            emit_expr(mut ctx, ast, sema, mbody)
+            ctx.out.push_str(") { ${drop_v}.push(${k_v}.clone()) }\n")
+            ctx.locals = saved_mr
+            ctx.indent -= 1
+            ctx.push_line("}")
+            ctx.write_indent()
+            ctx.out.push_str("for ${rk_v} in ${drop_v} { let _ = ")
+            emit_expr(mut ctx, ast, sema, receiver)
+            ctx.out.push_str(".remove(${rk_v}) }\n")
+            ctx.indent -= 1
+            ctx.write_indent()
+            ctx.out.push_byte('}')
+            return true
+        }
+    }
     let w_v = ctx.fresh_tmp("rt_w")
     let i_v = ctx.fresh_tmp("rt_i")
     let el_v = ctx.fresh_tmp("rt_el")

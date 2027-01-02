@@ -1190,6 +1190,33 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                     return
                 }
             }
+            if raw_path == "Ipv4Addr" || raw_path == "net::Ipv4Addr" || raw_path == "std::net::Ipv4Addr" || raw_path == "core::net::Ipv4Addr" {
+                if !ctx.local_def_set.contains("Ipv4Addr") && !sema.structs.contains_str("Ipv4Addr") {
+                    ctx.out.push_str("std.sys.Ipv4Addr")
+                    return
+                }
+            }
+            if raw_path == "Ipv6Addr" || raw_path == "net::Ipv6Addr" || raw_path == "std::net::Ipv6Addr" || raw_path == "core::net::Ipv6Addr" {
+                if !ctx.local_def_set.contains("Ipv6Addr") && !sema.structs.contains_str("Ipv6Addr") {
+                    ctx.out.push_str("std.sys.Ipv6Addr")
+                    return
+                }
+            }
+            if raw_path == "IpAddr" || raw_path == "net::IpAddr" || raw_path == "std::net::IpAddr" || raw_path == "core::net::IpAddr" {
+                if !ctx.local_def_set.contains("IpAddr") && !sema.enums.contains_str("IpAddr") && !sema.structs.contains_str("IpAddr") {
+                    ctx.out.push_str("std.sys.IpAddr")
+                    return
+                }
+            }
+            if raw_path == "RangeFull" || raw_path == "ops::RangeFull" || raw_path == "core::ops::RangeFull" || raw_path == "std::ops::RangeFull"
+                || raw_path == "RangeFrom" || raw_path == "ops::RangeFrom" || raw_path == "core::ops::RangeFrom" || raw_path == "std::ops::RangeFrom"
+                || raw_path == "RangeTo" || raw_path == "ops::RangeTo" || raw_path == "core::ops::RangeTo" || raw_path == "std::ops::RangeTo"
+            {
+                if !ctx.local_def_set.contains(last_path_segment(raw_path)) {
+                    ctx.out.push_str("std.Range")
+                    return
+                }
+            }
             if raw_path == "Hasher" && (ctx.local_def_set.contains("Hasher") || sema.structs.contains_str("Hasher") || sema.enums.contains_str("Hasher")) {
                 ctx.out.push_str("Hasher")
                 return
@@ -2159,6 +2186,25 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
                 }
             }
         }
+    }
+    let has_range_field = false
+    for fi_r in 0..st.fields.len {
+        let fidx_r = (st.fields.start + fi_r).to_u64()
+        if fidx_r < ast.id_pool.len() {
+            let fid_r = ast.id_pool[fidx_r]
+            if fid_r.to_u64() < ast.fields.len() {
+                let fty_r = map_rust_type(ast, sema, ast.fields[fid_r.to_u64()].ty)
+                if fty_r.contains("std.Range") || fty_r.contains("std.InclusiveRange") || strip_generic_args(fty_r) == "Range" {
+                    has_range_field = true
+                    break
+                }
+            }
+        }
+    }
+    if has_range_field {
+        derive_eq = false
+        derive_hash = false
+        derive_ord = false
     }
     emit_derive_attr(mut ctx, derive_copy, derive_eq, derive_hash, derive_default, derive_ord, derive_show)
     ctx.write_indent()
@@ -3886,6 +3932,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                             ctx.out.push_str("priv fn ")
                         }
                         ctx.out.push_str(flat_w)
+                        emit_generics(mut ctx, ast, sema, fdw.generics)
                         ctx.out.push_byte('(')
                         ctx.out.push_str(pstr_w)
                         ctx.out.push_byte(')')
@@ -4179,13 +4226,14 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
                         "usize" => "u64"
                         "isize" => "i64"
                         "String" => "str"
+                        "char" => "u32"
                         _ => {
                             if pt_raw.starts_with("[") && pt_raw.contains(";") && pt_raw.ends_with("]") {
                                 let sc = pt_raw.find(";") catch { NotFound => pt_raw.len() }
                                 let ev: view str = pt_raw[1..sc]
-                                "Vec<${ev.trim()}>"
+                                "Vec<${ev.trim().replace("char", "u32")}>"
                             } else {
-                                pt_raw
+                                replace_ident_word(pt_raw, "char", "u32")
                             }
                         }
                     }
@@ -4202,7 +4250,7 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
                 let after_rp_s = after_rp.trim()
                 let ret: str = if after_rp_s.starts_with("->") {
                     let r: view str = after_rp_s[2..after_rp_s.len()]
-                    strip_rel_path_prefixes_in_sig(normalize_fn_sig_raw_ptr(strip_ref_in_sig(r).replace("::", ".")))
+                    replace_ident_word(strip_rel_path_prefixes_in_sig(normalize_fn_sig_raw_ptr(strip_ref_in_sig(r).replace("::", "."))), "char", "u32")
                 } else {
                     "()"
                 }
@@ -6428,6 +6476,28 @@ priv fn emit_stub_fn(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, fn_d: FnDecl,
     ctx.out.push_str(clean_reason)
     ctx.out.push_byte('\n')
     ctx.write_indent()
+    if fn_d.derives.is_test && !ctx.in_trait_impl {
+        ctx.out.push_str("test \"")
+        ctx.out.push_str(escape_str_content(raw_name))
+        ctx.out.push_str("\" {\n")
+        ctx.indent += 1
+        ctx.write_indent()
+        ctx.out.push_str("assert(false) // TODO(2blood): ")
+        ctx.out.push_str(escape_str_content(clean_reason))
+        ctx.out.push_byte('\n')
+        ctx.indent -= 1
+        ctx.write_indent()
+        ctx.out.push_str("}\n\n")
+        return FnReport {
+            rust_name: raw_name.clone()
+            blood_name: blood_name.clone()
+            is_pub
+            is_abi_numeric
+            translated: false
+            reason: reason.clone()
+            line
+        }
+    }
     if ctx.in_trait_impl {
         ctx.out.push_str("fn ")
         ctx.out.push_str(escape_reserved_method(raw_name))
@@ -8168,7 +8238,7 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
             cur = cur.replace(dbl, "${dep}.")
         }
     }
-    cur
+    normalize_qualified_std_collections(cur)
 }
 
 pub fn join_mod_path(parts: Vec<str>, sep: str) -> str {
