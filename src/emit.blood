@@ -3525,6 +3525,9 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
     if impl_id.to_u64() >= ast.impls.len() {
         return
     }
+    if ast.is_negative_impl(impl_id) {
+        return
+    }
     let imp = ast.impls[impl_id.to_u64()]
     let raw_target_ty = if imp.target_ty != NO_ID {
         let tbuf = std.bytes.Bytes.with_capacity(64)

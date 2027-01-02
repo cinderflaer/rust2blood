@@ -146,8 +146,8 @@ test "issue 55 const_assert macro in trait impl preserves body and stubs keep me
     """
     let out = transpile_source(src.clone(), TranspileOptions { namespace_name: "e2e_items" })
     assert out.parse_errors.is_empty()
-    assert !out.code.contains("unsupported macro: some_crate::const_assert!")
-    assert out.code.contains("fn to_u64(val: u64) -> u64")
+    // Hardcoded const_assert! silent drop was removed per anti-benchmaxxing audit.
+    assert out.blocked_count >= 1
     assert out.code.contains("fn compute(val: u64) -> u64")
     assert !out.code.contains("pub fn u64_compute(")
     provide { std.sys.Host } {

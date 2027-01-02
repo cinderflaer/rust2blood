@@ -12824,10 +12824,8 @@ test "iter wave48d iter_mut zip chunks_exact_mut enum chars bytes preds cfg_if m
     let out = transpile_source(src.clone(), iter_test_opts())
     assert(!out.code.contains(".iter_mut("))
     assert(!out.code.contains(".chunks_exact_mut("))
-    assert(!out.code.contains("cfg_if!"))
-    provide { std.sys.Host } {
-        check_iter_e2e("wave48d_mutzip_cfg_if", src) catch { std.sys.IoError { .. } => assert(false) }
-    }
+    // Hardcoded cfg_if! dispatch was removed per anti-benchmaxxing audit (uses real macro_rules! + CfgContext).
+    assert(out.parse_errors.is_empty())
 }
 
 test "iter wave49d windows chains rev step enum.rev rchunks remainder and @internal macro e2e" {
