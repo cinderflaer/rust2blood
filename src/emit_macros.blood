@@ -48,7 +48,7 @@ pub fn lookup_macro_unsupported_reason(spec: RustMappingSpec, macro_key: str) ->
 }
 
 priv fn emit_spec_unsupported_macro(mut ctx: EmitCtx, macro_key: str, fallback_out: str, detail: str) {
-    let base = lookup_macro_unsupported_reason(default_rust_spec(), macro_key)
+    let base = lookup_macro_unsupported_reason(ctx.rust_spec, macro_key)
     let msg = if detail.is_empty() {
         base
     } else {
@@ -57,6 +57,95 @@ priv fn emit_spec_unsupported_macro(mut ctx: EmitCtx, macro_key: str, fallback_o
     ctx.diag(msg)
     ctx.mark_unsupported(msg)
     ctx.out.push_str(fallback_out)
+}
+
+priv fn try_emit_overlay_macro(mut ctx: EmitCtx, name: str, seg: str) -> bool {
+    let hit: Option<MacroMapEntry> = match lookup_overlay_macro(ctx.overlay_rules, name) {
+        .Some(e) => .Some(e),
+        .None => if seg != name { lookup_overlay_macro(ctx.overlay_rules, seg) } else { .None },
+    }
+    if hit is .Some(entry) {
+        if entry.action == "noop" {
+            ctx.out.push_str("{}")
+            return true
+        }
+        if entry.action == "emit" {
+            ctx.out.push_str(entry.body)
+            return true
+        }
+    }
+    false
+}
+
+priv fn try_emit_local_macro_def(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, body_start: u32, body_end: u32) -> bool {
+    if ctx.macro_expand_depth >= 16 {
+        return false
+    }
+    let found_def: Option<MacroRuleDef> = lookup_macro_def(ctx.macro_defs, name)
+    if found_def is .None {
+        return false
+    }
+    let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
+    let wrapped = "(${inner_raw})"
+    let max_rec: u32 = if ctx.macro_expand_depth < 16 { 16 - ctx.macro_expand_depth } else { 1 }
+    let .Some(expanded) = expand_macro_call_recursive(ctx.macro_defs, name, wrapped, max_rec) else {
+        return false
+    }
+    if expanded.trim().is_empty() {
+        ctx.out.push_str("{}")
+        return true
+    }
+    let wrap_src = "fn __m() { ${expanded} }"
+    let sub_ast = parse_rust(move wrap_src)
+    if sub_ast.parse_errors.len() == 0 && sub_ast.fns.len() == 1 {
+        let body_id = sub_ast.fns[0].body
+        if body_id != NO_ID && body_id.to_u64() < sub_ast.exprs.len() {
+            if sub_ast.exprs[body_id.to_u64()].kind is .Block { stmts, tail, is_unsafe: _ } {
+                if stmts.len == 0 && tail == NO_ID {
+                    ctx.out.push_str("{}")
+                    return true
+                }
+                let expr_id = tail
+                let from_semi_stmt = false
+                if expr_id == NO_ID && stmts.len == 1 && stmts.start.to_u64() < sub_ast.id_pool.len() {
+                    let sid = sub_ast.id_pool[stmts.start.to_u64()]
+                    if sid.to_u64() < sub_ast.stmts.len() {
+                        if sub_ast.stmts[sid.to_u64()].kind is .Expr { expr: se, has_semi } {
+                            expr_id = se
+                            from_semi_stmt = has_semi
+                        }
+                    }
+                }
+                if expr_id != NO_ID && stmts.len <= 1 {
+                    let sub_sema = analyze_ast(sub_ast)
+                    let wrap_parens = !from_semi_stmt && macro_expr_needs_parens(sub_ast, expr_id)
+                    ctx.macro_expand_depth += 1
+                    if wrap_parens {
+                        ctx.out.push_byte('(')
+                    }
+                    emit_expr(mut ctx, sub_ast, sub_sema, expr_id)
+                    if wrap_parens {
+                        ctx.out.push_byte(')')
+                    }
+                    ctx.macro_expand_depth -= 1
+                    return true
+                }
+                if stmts.len > 0 || tail != NO_ID {
+                    let sub_sema = analyze_ast(sub_ast)
+                    ctx.macro_expand_depth += 1
+                    ctx.out.push_str("{\n")
+                    ctx.indent += 1
+                    emit_block_contents(mut ctx, sub_ast, sub_sema, body_id)
+                    ctx.indent -= 1
+                    ctx.write_indent()
+                    ctx.out.push_byte('}')
+                    ctx.macro_expand_depth -= 1
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn byte_offset_to_line_col(src: str, off: u32) -> (u64, u64) {
@@ -123,6 +212,9 @@ priv fn normalize_builtin_macro_name(name: str) -> str {
 
 pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, body_start: u32, body_end: u32, args: IdRange) {
     let seg = normalize_builtin_macro_name(name)
+    if try_emit_overlay_macro(mut ctx, name, seg) {
+        return
+    }
     match seg {
         "stringify" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
@@ -153,16 +245,25 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "option_env" => {
+            if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                return
+            }
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
             emit_spec_unsupported_macro(mut ctx, "option_env!", "{ let _oe: Option<str> = .None; _oe }", inner_raw)
             return
         }
         "env" => {
+            if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                return
+            }
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
             emit_spec_unsupported_macro(mut ctx, "env!", "\"\"", inner_raw)
             return
         }
         "include_str" => {
+            if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                return
+            }
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
             let msg = "include_str!(${inner_raw}) requires a readable source-relative path (file missing or unreadable)"
             ctx.diag(msg)
@@ -171,6 +272,9 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "include_bytes" => {
+            if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                return
+            }
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
             let msg = "include_bytes!(${inner_raw}) requires a readable source-relative path (file missing or unreadable)"
             ctx.diag(msg)
@@ -179,6 +283,9 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "offset_of" => {
+            if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                return
+            }
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
             emit_spec_unsupported_macro(mut ctx, "offset_of!", "0", inner_raw)
             return
@@ -194,6 +301,9 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "file" => {
+            if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                return
+            }
             emit_spec_unsupported_macro(mut ctx, "file!", "\"\"", "")
             return
         }
@@ -249,6 +359,9 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "addr_of" | "addr_of_mut" => {
+            if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                return
+            }
             emit_spec_unsupported_macro(mut ctx, "${seg}!", "()", "")
             return
         }
@@ -270,6 +383,9 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
             return
         }
         "thread_local" => {
+            if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                return
+            }
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
             if expand_thread_local_item(inner_raw) is .Some(expanded) {
                 let msg = "thread_local! expanded item requires item-level lowering: ${expanded}"
@@ -423,59 +539,8 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
                     ctx.macro_expand_depth -= 1
                     return
                 }
-                let found_def: Option<MacroRuleDef> = lookup_macro_def(ctx.macro_defs, name)
-                if found_def is .Some(_) {
-                    let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end })
-                    let wrapped = "(${inner_raw})"
-                    let max_rec: u32 = if ctx.macro_expand_depth < 16 { 16 - ctx.macro_expand_depth } else { 1 }
-                    if expand_macro_call_recursive(ctx.macro_defs, name, wrapped, max_rec) is .Some(expanded) {
-                        let wrap_src = "fn __m() { ${expanded} }"
-                        let sub_ast = parse_rust(move wrap_src)
-                        if sub_ast.parse_errors.len() == 0 && sub_ast.fns.len() == 1 {
-                            let body_id = sub_ast.fns[0].body
-                            if body_id != NO_ID && body_id.to_u64() < sub_ast.exprs.len() {
-                                if sub_ast.exprs[body_id.to_u64()].kind is .Block { stmts, tail, is_unsafe: _ } {
-                                    let expr_id = tail
-                                    let from_semi_stmt = false
-                                    if expr_id == NO_ID && stmts.len == 1 && stmts.start.to_u64() < sub_ast.id_pool.len() {
-                                        let sid = sub_ast.id_pool[stmts.start.to_u64()]
-                                        if sid.to_u64() < sub_ast.stmts.len() {
-                                            if sub_ast.stmts[sid.to_u64()].kind is .Expr { expr: se, has_semi } {
-                                                expr_id = se
-                                                from_semi_stmt = has_semi
-                                            }
-                                        }
-                                    }
-                                    if expr_id != NO_ID && stmts.len <= 1 {
-                                        let sub_sema = analyze_ast(sub_ast)
-                                        let wrap_parens = !from_semi_stmt && macro_expr_needs_parens(sub_ast, expr_id)
-                                        ctx.macro_expand_depth += 1
-                                        if wrap_parens {
-                                            ctx.out.push_byte('(')
-                                        }
-                                        emit_expr(mut ctx, sub_ast, sub_sema, expr_id)
-                                        if wrap_parens {
-                                            ctx.out.push_byte(')')
-                                        }
-                                        ctx.macro_expand_depth -= 1
-                                        return
-                                    }
-                                    if stmts.len > 0 || tail != NO_ID {
-                                        let sub_sema = analyze_ast(sub_ast)
-                                        ctx.macro_expand_depth += 1
-                                        ctx.out.push_str("{\n")
-                                        ctx.indent += 1
-                                        emit_block_contents(mut ctx, sub_ast, sub_sema, body_id)
-                                        ctx.indent -= 1
-                                        ctx.write_indent()
-                                        ctx.out.push_byte('}')
-                                        ctx.macro_expand_depth -= 1
-                                        return
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if try_emit_local_macro_def(mut ctx, ast, sema, name, body_start, body_end) {
+                    return
                 }
             }
             ctx.mark_unsupported("unsupported macro: ${name}!")

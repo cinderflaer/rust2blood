@@ -1306,9 +1306,8 @@ pub fn expand_macro_call(def: MacroRuleDef, args_src: str) -> Option<str> {
                 return .None
             }
             let expanded = me_join_tokens(me_inline_single_use_lits(me_desugar_tuple_lets(out_toks)))
-            if !expanded.trim().is_empty() {
-                return .Some(expanded)
-            }
+            // Empty expansion (e.g. `macro_rules! noop { ($($tt:tt)*) => {}; }`) is valid Rust.
+            return .Some(expanded)
         }
     }
     .None

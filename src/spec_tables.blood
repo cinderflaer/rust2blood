@@ -63,6 +63,12 @@ pub struct UnsupportedEntry {
     pub reason: str
 }
 
+pub struct MacroMapEntry {
+    pub rust: str
+    pub action: str
+    pub body: str
+}
+
 pub struct RenameRule {
     pub from: str
     pub to: str
@@ -78,6 +84,7 @@ pub struct PortOverlayRules {
     pub trait_map: Vec<TraitMapEntry>
     pub method_map: Vec<MethodMapEntry>
     pub const_map: Vec<ConstMapEntry>
+    pub macro_map: Vec<MacroMapEntry>
     pub unsupported: Vec<UnsupportedEntry>
     pub renames: Vec<RenameRule>
     pub skip_items: Vec<str>
@@ -90,6 +97,7 @@ pub fn empty_overlay_rules() -> PortOverlayRules {
         trait_map: [],
         method_map: [],
         const_map: [],
+        macro_map: [],
         unsupported: [],
         renames: [],
         skip_items: [],
@@ -313,7 +321,11 @@ pub fn default_rust_spec() -> RustMappingSpec {
             tmg("VecDeque", "std.VecDeque", 1, false, false, "let _x: std.VecDeque<u64> = std.VecDeque.new<u64>()"),
             tmg("NonNull", "std.ffi.MutPtr", 1, false, true, "let _x: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null()"),
             tmg("Range", "std.Range", 0, true, true, "let _x: std.Range = 0..1"),
+            tmg("std::ops::Range", "std.Range", 0, true, true, "let _x: std.Range = 0..1"),
             tmg("RangeInclusive", "std.InclusiveRange", 0, true, true, "let _x: std.InclusiveRange = 0..=1"),
+            tmg("std::ops::RangeInclusive", "std.InclusiveRange", 0, true, true, "let _x: std.InclusiveRange = 0..=1"),
+            tmg("Bound", "std.Bound", 1, false, true, "let _x: std.Bound<u64> = .Unbounded"),
+            tmg("std::ops::Bound", "std.Bound", 1, false, true, "let _x: std.Bound<u64> = .Included(0)"),
             tm0("Ordering", "Ordering", true, "let _x: Ordering = Ordering.Equal"),
             tm0("std::io::Error", "std.sys.IoError", false, "let _x: Option<std.sys.IoError> = .None"),
             tm0("std::io::ErrorKind", "std.sys.IoKind", true, "let _x: std.sys.IoKind = std.sys.IoKind.NotFound"),
@@ -377,6 +389,22 @@ pub fn default_rust_spec() -> RustMappingSpec {
             MethodMapEntry { receiver: "PartialEq", rust: "eq", blood: "==", template: "({0}) == ({1})", mut_self: false, is_assoc: true, probe: "" },
             MethodMapEntry { receiver: "PartialEq", rust: "ne", blood: "!=", template: "({0}) != ({1})", mut_self: false, is_assoc: true, probe: "" },
             MethodMapEntry { receiver: "PartialOrd", rust: "partial_cmp", blood: "cmp", template: "Option.Some(({0}).cmp({1}))", mut_self: false, is_assoc: true, probe: "" },
+            MethodMapEntry { receiver: "std::env", rust: "args_os", blood: "std.os.args", template: "std.os.args()", mut_self: false, is_assoc: true, probe: "" },
+            MethodMapEntry { receiver: "i8", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}).to_i64(); let _b = ({0}).to_i64(); if _a >= _b { (_a - _b).to_u8() } else { (_b - _a).to_u8() } }", mut_self: false, is_assoc: false, probe: "let _p: u8 = { let _a = (3i8).to_i64(); let _b = (-2i8).to_i64(); if _a >= _b { (_a - _b).to_u8() } else { (_b - _a).to_u8() } }" },
+            MethodMapEntry { receiver: "i16", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}).to_i64(); let _b = ({0}).to_i64(); if _a >= _b { (_a - _b).to_u16() } else { (_b - _a).to_u16() } }", mut_self: false, is_assoc: false, probe: "let _p: u16 = { let _a = (3i16).to_i64(); let _b = (-2i16).to_i64(); if _a >= _b { (_a - _b).to_u16() } else { (_b - _a).to_u16() } }" },
+            MethodMapEntry { receiver: "i32", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}).to_i64(); let _b = ({0}).to_i64(); if _a >= _b { (_a - _b).to_u32() } else { (_b - _a).to_u32() } }", mut_self: false, is_assoc: false, probe: "let _p: u32 = { let _a = (3i32).to_i64(); let _b = (-2i32).to_i64(); if _a >= _b { (_a - _b).to_u32() } else { (_b - _a).to_u32() } }" },
+            MethodMapEntry { receiver: "i64", rust: "abs_diff", blood: "abs_diff", template: "{ let _sa = ({recv}); let _sb = ({0}); if _sa >= _sb { _sa.to_u64() - _sb.to_u64() } else { _sb.to_u64() - _sa.to_u64() } }", mut_self: false, is_assoc: false, probe: "let _p: u64 = { let _sa = (-1i64); let _sb = (5i64); if _sa >= _sb { _sa.to_u64() - _sb.to_u64() } else { _sb.to_u64() - _sa.to_u64() } }" },
+            MethodMapEntry { receiver: "isize", rust: "abs_diff", blood: "abs_diff", template: "{ let _sa = ({recv}); let _sb = ({0}); if _sa >= _sb { _sa.to_u64() - _sb.to_u64() } else { _sb.to_u64() - _sa.to_u64() } }", mut_self: false, is_assoc: false, probe: "" },
+            MethodMapEntry { receiver: "u8", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }", mut_self: false, is_assoc: false, probe: "let _p: u8 = { let _a = 3u8; let _b = 7u8; if _a >= _b { _a - _b } else { _b - _a } }" },
+            MethodMapEntry { receiver: "u16", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }", mut_self: false, is_assoc: false, probe: "let _p: u16 = { let _a = 3u16; let _b = 7u16; if _a >= _b { _a - _b } else { _b - _a } }" },
+            MethodMapEntry { receiver: "u32", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }", mut_self: false, is_assoc: false, probe: "let _p: u32 = { let _a = 3u32; let _b = 7u32; if _a >= _b { _a - _b } else { _b - _a } }" },
+            MethodMapEntry { receiver: "u64", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }", mut_self: false, is_assoc: false, probe: "let _p: u64 = { let _a = 3u64; let _b = 7u64; if _a >= _b { _a - _b } else { _b - _a } }" },
+            MethodMapEntry { receiver: "usize", rust: "abs_diff", blood: "abs_diff", template: "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }", mut_self: false, is_assoc: false, probe: "" },
+            MethodMapEntry { receiver: "i8", rust: "rem_euclid", blood: "rem_euclid", template: "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }", mut_self: false, is_assoc: false, probe: "let _p: i8 = { let _a = -1i8; let _b = 5i8; let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }" },
+            MethodMapEntry { receiver: "i16", rust: "rem_euclid", blood: "rem_euclid", template: "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }", mut_self: false, is_assoc: false, probe: "let _p: i16 = { let _a = -1i16; let _b = 5i16; let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }" },
+            MethodMapEntry { receiver: "i32", rust: "rem_euclid", blood: "rem_euclid", template: "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }", mut_self: false, is_assoc: false, probe: "let _p: i32 = { let _a = -1i32; let _b = 5i32; let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }" },
+            MethodMapEntry { receiver: "i64", rust: "rem_euclid", blood: "rem_euclid", template: "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }", mut_self: false, is_assoc: false, probe: "let _p: i64 = { let _a = -1i64; let _b = 5i64; let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }" },
+            MethodMapEntry { receiver: "isize", rust: "rem_euclid", blood: "rem_euclid", template: "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }", mut_self: false, is_assoc: false, probe: "" },
         ],
         const_map: [
             ConstMapEntry { rust: "u8::MIN", blood: "std.u8.MIN" },
@@ -407,6 +435,8 @@ pub fn default_rust_spec() -> RustMappingSpec {
             ConstMapEntry { rust: "f64::NAN", blood: "std.f64.NAN" },
             ConstMapEntry { rust: "char::MAX", blood: "0x10ffffu32" },
             ConstMapEntry { rust: "char::REPLACEMENT_CHARACTER", blood: "0xfffdu32" },
+            ConstMapEntry { rust: "std::time::UNIX_EPOCH", blood: "std.time.Timestamp { ns: 0i64 }" },
+            ConstMapEntry { rust: "UNIX_EPOCH", blood: "std.time.Timestamp { ns: 0i64 }" },
         ],
         unsupported: [
             UnsupportedEntry { rust: "mem::transmute", reason: "core::mem::transmute requires explicit safe conversion" },
@@ -427,6 +457,10 @@ pub fn default_rust_spec() -> RustMappingSpec {
             UnsupportedEntry { rust: "env!", reason: "env! requires build-time env metadata" },
             UnsupportedEntry { rust: "option_env!", reason: "option_env! requires build-time env metadata" },
             UnsupportedEntry { rust: "file!", reason: "file! requires active source file path in EmitCtx" },
+            UnsupportedEntry { rust: "std::ops::RangeToInclusive", reason: "Blood v0.0.30 has std.Range and std.InclusiveRange, not RangeToInclusive (lower as 0..=end when lower bound is known)" },
+            UnsupportedEntry { rust: "RangeToInclusive", reason: "Blood v0.0.30 has std.Range and std.InclusiveRange, not RangeToInclusive (lower as 0..=end when lower bound is known)" },
+            UnsupportedEntry { rust: "std::io::BufReader", reason: "Blood v0.0.30 has no std.io.BufReader wrapper (read via std.sys.Fs or buffered Vec<u8>)" },
+            UnsupportedEntry { rust: "BufReader", reason: "Blood v0.0.30 has no std.io.BufReader wrapper (read via std.sys.Fs or buffered Vec<u8>)" },
         ],
     }
 }
@@ -1078,6 +1112,101 @@ pub fn lookup_overlay_rename(rules: PortOverlayRules, symbol: str) -> Option<str
     .None
 }
 
+priv fn st_strip_trailing_bang(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("!") && t.len() > 1 {
+        let v: view str = t[0..(t.len() - 1)]
+        return v.trim()
+    }
+    t.clone()
+}
+
+pub fn lookup_overlay_macro(rules: PortOverlayRules, name: str) -> Option<MacroMapEntry> {
+    let raw = name.trim()
+    if raw.is_empty() {
+        return .None
+    }
+    let bare = st_strip_trailing_bang(raw)
+    let stripped = strip_self_prefix(bare.clone())
+    let leaf = last_path_segment(stripped.clone())
+    for i in 0..rules.macro_map.len() {
+        let e = rules.macro_map[i]
+        let key_bare = st_strip_trailing_bang(e.rust)
+        if e.rust == raw || key_bare == bare || key_bare == stripped {
+            return .Some(MacroMapEntry {
+                rust: e.rust.clone(),
+                action: e.action.clone(),
+                body: e.body.clone(),
+            })
+        }
+    }
+    for i in 0..rules.macro_map.len() {
+        let e = rules.macro_map[i]
+        let key_bare = st_strip_trailing_bang(e.rust)
+        if key_bare == leaf {
+            return .Some(MacroMapEntry {
+                rust: e.rust.clone(),
+                action: e.action.clone(),
+                body: e.body.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn dump_overlay_rules_template_toml() -> str {
+    r#"# Declarative 2blood overlay rules (`--rules port-rules.toml`)
+# Apply per-project overrides without editing generated .blood files.
+# Uncomment and edit only the sections you need.
+
+# [skip]
+# items = ["legacy_helper", "unused_shim"]
+
+# [[rename]]
+# from = "old_name"
+# to = "new_name"
+
+# [[type_map]]
+# rust = "MyBuffer"
+# blood = "std.bytes.Bytes"
+# arity = 0
+# drop_trailing_generics = false
+# is_copy = false
+# probe_expr = ""
+
+# [[trait_map]]
+# rust = "MyMarker"
+# blood = ""
+# mode = "erase_marker"   # "map" | "show" | "erase_marker"
+
+# [[method_map]]
+# receiver = "MyType"
+# rust = "to_text"
+# blood = "to_str"
+# template = "{recv}.to_str()"
+# mut_self = false
+# is_assoc = false
+# probe = ""
+
+# [[const_map]]
+# rust = "MY_LIMIT"
+# blood = "1024u64"
+
+# [[macro_map]]
+# rust = "debug!"
+# action = "noop"         # "noop" -> {} | "emit" -> body
+# body = ""
+
+# [[unsupported]]
+# rust = "my_unsafe_op"
+# reason = "requires manual safe replacement"
+
+# [[ffi_link]]
+# name = "z"
+# kind = "dylib"          # "dylib" | "static" | "framework"
+"#
+}
+
 pub fn merge_overlay_rules(base: RustMappingSpec, overlay: PortOverlayRules) -> RustMappingSpec {
     let out = clone_rust_spec(base)
     for i in 0..overlay.type_map.len() {
@@ -1214,6 +1343,8 @@ pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
     let has_m = false
     let cur_c = ConstMapEntry { rust: "", blood: "" }
     let has_c = false
+    let cur_mac = MacroMapEntry { rust: "", action: "noop", body: "" }
+    let has_mac = false
     let cur_u = UnsupportedEntry { rust: "", reason: "" }
     let has_u = false
     let cur_r = RenameRule { from: "", to: "" }
@@ -1231,6 +1362,7 @@ pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
             if has_tr && !cur_tr.rust.is_empty() { rules.trait_map.push(cur_tr); cur_tr = TraitMapEntry { rust: "", blood: "", mode: "map" }; has_tr = false }
             if has_m && !cur_m.rust.is_empty() { rules.method_map.push(cur_m); cur_m = MethodMapEntry { receiver: "", rust: "", blood: "", template: "", mut_self: false, is_assoc: false, probe: "" }; has_m = false }
             if has_c && !cur_c.rust.is_empty() { rules.const_map.push(cur_c); cur_c = ConstMapEntry { rust: "", blood: "" }; has_c = false }
+            if has_mac && !cur_mac.rust.is_empty() { rules.macro_map.push(cur_mac); cur_mac = MacroMapEntry { rust: "", action: "noop", body: "" }; has_mac = false }
             if has_u && !cur_u.rust.is_empty() { rules.unsupported.push(cur_u); cur_u = UnsupportedEntry { rust: "", reason: "" }; has_u = false }
             if has_r && !cur_r.from.is_empty() { rules.renames.push(cur_r); cur_r = RenameRule { from: "", to: "" }; has_r = false }
             if has_f && !cur_f.name.is_empty() { rules.ffi_links.push(cur_f); cur_f = FfiLinkRule { name: "", kind: "dylib" }; has_f = false }
@@ -1241,6 +1373,7 @@ pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
                 "trait_map" => { has_tr = true }
                 "method_map" => { has_m = true }
                 "const_map" => { has_c = true }
+                "macro_map" => { has_mac = true }
                 "unsupported" => { has_u = true }
                 "rename" => { has_r = true }
                 "ffi_link" => { has_f = true }
@@ -1253,6 +1386,7 @@ pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
             if has_tr && !cur_tr.rust.is_empty() { rules.trait_map.push(cur_tr); cur_tr = TraitMapEntry { rust: "", blood: "", mode: "map" }; has_tr = false }
             if has_m && !cur_m.rust.is_empty() { rules.method_map.push(cur_m); cur_m = MethodMapEntry { receiver: "", rust: "", blood: "", template: "", mut_self: false, is_assoc: false, probe: "" }; has_m = false }
             if has_c && !cur_c.rust.is_empty() { rules.const_map.push(cur_c); cur_c = ConstMapEntry { rust: "", blood: "" }; has_c = false }
+            if has_mac && !cur_mac.rust.is_empty() { rules.macro_map.push(cur_mac); cur_mac = MacroMapEntry { rust: "", action: "noop", body: "" }; has_mac = false }
             if has_u && !cur_u.rust.is_empty() { rules.unsupported.push(cur_u); cur_u = UnsupportedEntry { rust: "", reason: "" }; has_u = false }
             if has_r && !cur_r.from.is_empty() { rules.renames.push(cur_r); cur_r = RenameRule { from: "", to: "" }; has_r = false }
             if has_f && !cur_f.name.is_empty() { rules.ffi_links.push(cur_f); cur_f = FfiLinkRule { name: "", kind: "dylib" }; has_f = false }
@@ -1311,6 +1445,18 @@ pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
                 "blood" => { cur_c.blood = st_unescape_toml_str(v)? }
                 _ => return .Err("unknown [[const_map]] key '${k}'")
             }
+            "macro_map" => match k {
+                "rust" => { cur_mac.rust = st_unescape_toml_str(v)? }
+                "action" => {
+                    let act = st_unescape_toml_str(v)?
+                    if act != "noop" && act != "emit" {
+                        return .Err("invalid [[macro_map]] action '${act}': expected \"noop\" or \"emit\"")
+                    }
+                    cur_mac.action = act
+                }
+                "body" => { cur_mac.body = st_unescape_toml_str(v)? }
+                _ => return .Err("unknown [[macro_map]] key '${k}'")
+            }
             "unsupported" => match k {
                 "rust" => { cur_u.rust = st_unescape_toml_str(v)? }
                 "reason" => { cur_u.reason = st_unescape_toml_str(v)? }
@@ -1333,6 +1479,7 @@ pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
     if has_tr && !cur_tr.rust.is_empty() { rules.trait_map.push(cur_tr) }
     if has_m && !cur_m.rust.is_empty() { rules.method_map.push(cur_m) }
     if has_c && !cur_c.rust.is_empty() { rules.const_map.push(cur_c) }
+    if has_mac && !cur_mac.rust.is_empty() { rules.macro_map.push(cur_mac) }
     if has_u && !cur_u.rust.is_empty() { rules.unsupported.push(cur_u) }
     if has_r && !cur_r.from.is_empty() { rules.renames.push(cur_r) }
     if has_f && !cur_f.name.is_empty() { rules.ffi_links.push(cur_f) }

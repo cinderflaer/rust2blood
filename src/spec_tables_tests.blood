@@ -92,3 +92,42 @@ test "spec_tables overlay rules parse and merge cleanly" {
     let .Some(mb) = lookup_type_map(merged, "MyBuf") else { assert false; return }
     assert mb.blood == "std.bytes.Bytes"
 }
+
+test "spec_tables macro_map rules, template dump, and Wave 4 std entries" {
+    let tmpl = dump_overlay_rules_template_toml()
+    assert tmpl.contains("[[type_map]]")
+    assert tmpl.contains("[[method_map]]")
+    assert tmpl.contains("[[const_map]]")
+    assert tmpl.contains("[[macro_map]]")
+    assert tmpl.contains("[[rename]]")
+    assert tmpl.contains("[skip]")
+    assert tmpl.contains("[[ffi_link]]")
+    let .Ok(empty_ov) = load_overlay_rules_toml(tmpl) else { assert false; return }
+    assert empty_ov.macro_map.is_empty()
+
+    let ov_toml = "[[macro_map]]\nrust = \"debug!\"\naction = \"noop\"\nbody = \"\"\n\n[[macro_map]]\nrust = \"crate::tag!\"\naction = \"emit\"\nbody = \"42u64\"\n"
+    let .Ok(ov) = load_overlay_rules_toml(ov_toml) else { assert false; return }
+    let .Some(m1) = lookup_overlay_macro(ov, "debug") else { assert false; return }
+    assert m1.action == "noop"
+    let .Some(m2) = lookup_overlay_macro(ov, "my_mod::debug!") else { assert false; return }
+    assert m2.action == "noop"
+    let .Some(m3) = lookup_overlay_macro(ov, "crate::tag") else { assert false; return }
+    assert m3.action == "emit" && m3.body == "42u64"
+    assert lookup_overlay_macro(ov, "unknown_mac").is_none()
+
+    let bad = "[[macro_map]]\nrust = \"x!\"\naction = \"bogus\"\nbody = \"\"\n"
+    assert load_overlay_rules_toml(bad).is_err()
+
+    let rs = default_rust_spec()
+    let .Some(args_m) = lookup_method_map(rs, "std::env", "args_os") else { assert false; return }
+    assert args_m.template == "std.os.args()"
+    assert lookup_method_map(rs, "i32", "abs_diff").is_some()
+    assert lookup_method_map(rs, "u64", "abs_diff").is_some()
+    assert lookup_method_map(rs, "i32", "rem_euclid").is_some()
+    assert lookup_type_map(rs, "std::ops::Bound").is_some()
+    assert lookup_type_map(rs, "std::ops::Range").is_some()
+    let .Some(ep) = lookup_const_map(rs, "std::time::UNIX_EPOCH") else { assert false; return }
+    assert ep.contains("std.time.Timestamp")
+    assert lookup_unsupported(rs, "std::ops::RangeToInclusive").is_some()
+    assert lookup_unsupported(rs, "std::io::BufReader").is_some()
+}

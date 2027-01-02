@@ -228,3 +228,67 @@ test "rich format specifiers and spec_tables unsupported macro policies" {
     assert lookup_macro_unsupported_reason(spec, "addr_of!").contains("raw-pointer")
     assert lookup_macro_unsupported_reason(spec, "env!").contains("build-time env")
 }
+
+test "crate-local no-op macro_rules and overlay macro_map emit cleanly without blocking" {
+    let src = r#"macro_rules! diag {
+    ($($arg:tt)*) => {};
+}
+pub fn build_val(x: u64) -> u64 {
+    diag!("building {}", x);
+    diag!();
+    x + 1
+}
+"#
+    let out = transpile_source(src, default_opts())
+    assert out.blocked_count == 0
+    assert !out.code.contains("unsupported macro: diag!")
+
+    // Local macro_rules! shadowing an unsupported built-in name takes precedence
+    let sh = r#"macro_rules! env {
+    ($k:expr) => { "local" };
+}
+pub fn get_k() -> &'static str {
+    env!("FOO")
+}
+"#
+    let sh_out = transpile_source(sh, default_opts())
+    assert sh_out.blocked_count == 0
+    assert sh_out.code.contains("\"local\"")
+
+    // Overlay [[macro_map]] rules override unknown macros with noop or emit
+    let opts = default_opts()
+    opts.overlay_rules_toml = "[[macro_map]]\nrust = \"trace_ev!\"\naction = \"noop\"\nbody = \"\"\n\n[[macro_map]]\nrust = \"magic_val!\"\naction = \"emit\"\nbody = \"7u64\"\n"
+    let ov_src = "pub fn use_ov() -> u64 {\n    trace_ev!(\"hi\");\n    magic_val!()\n}\n"
+    let ov_out = transpile_source(ov_src, opts)
+    assert ov_out.blocked_count == 0
+    assert ov_out.code.contains("7u64")
+    assert !ov_out.code.contains("unsupported macro")
+
+    // Empty macro expansion unit check on expand_macro_call directly
+    let msrc = r#"macro_rules! noop { ( $( $tt:tt )* ) => {}; }"#
+    if parse_macro_rules_def(msrc, Span { start: 0, end: msrc.len().to_u32() }, "m", false) is .Some(def) {
+        assert expand_macro_call(def, "()").is_some()
+        assert expand_macro_call(def, "(a, b, 123)").is_some()
+    } else {
+        assert false
+    }
+}
+
+test "fn-local macro_rules expands cleanly inside function body" {
+    let src = r#"pub fn parse_step(mut s: &str) -> Result<i32, i32> {
+    macro_rules! try_take {
+        ($e:expr) => {{
+            match $e {
+                Ok((rest, v)) => { s = rest; v }
+                Err(e) => return Err(e),
+            }
+        }};
+    }
+    let v: i32 = try_take!(Ok((s, 9)));
+    Ok(v)
+}
+"#
+    let out = transpile_source(src, default_opts())
+    assert out.blocked_count == 0
+    assert !out.code.contains("unsupported local item")
+}

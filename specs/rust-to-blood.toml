@@ -380,12 +380,44 @@ is_copy = true
 probe_expr = "let _x: std.Range = 0..1"
 
 [[type_map]]
+rust = "std::ops::Range"
+blood = "std.Range"
+arity = 0
+drop_trailing_generics = true
+is_copy = true
+probe_expr = "let _x: std.Range = 0..1"
+
+[[type_map]]
 rust = "RangeInclusive"
 blood = "std.InclusiveRange"
 arity = 0
 drop_trailing_generics = true
 is_copy = true
 probe_expr = "let _x: std.InclusiveRange = 0..=1"
+
+[[type_map]]
+rust = "std::ops::RangeInclusive"
+blood = "std.InclusiveRange"
+arity = 0
+drop_trailing_generics = true
+is_copy = true
+probe_expr = "let _x: std.InclusiveRange = 0..=1"
+
+[[type_map]]
+rust = "Bound"
+blood = "std.Bound"
+arity = 1
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: std.Bound<u64> = .Unbounded"
+
+[[type_map]]
+rust = "std::ops::Bound"
+blood = "std.Bound"
+arity = 1
+drop_trailing_generics = false
+is_copy = true
+probe_expr = "let _x: std.Bound<u64> = .Included(0)"
 
 [[type_map]]
 rust = "Ordering"
@@ -836,6 +868,150 @@ mut_self = false
 is_assoc = true
 probe = ""
 
+[[method_map]]
+receiver = "std::env"
+rust = "args_os"
+blood = "std.os.args"
+template = "std.os.args()"
+mut_self = false
+is_assoc = true
+probe = ""
+
+[[method_map]]
+receiver = "i8"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _a = ({recv}).to_i64(); let _b = ({0}).to_i64(); if _a >= _b { (_a - _b).to_u8() } else { (_b - _a).to_u8() } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: u8 = { let _a = (3i8).to_i64(); let _b = (-2i8).to_i64(); if _a >= _b { (_a - _b).to_u8() } else { (_b - _a).to_u8() } }"
+
+[[method_map]]
+receiver = "i16"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _a = ({recv}).to_i64(); let _b = ({0}).to_i64(); if _a >= _b { (_a - _b).to_u16() } else { (_b - _a).to_u16() } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: u16 = { let _a = (3i16).to_i64(); let _b = (-2i16).to_i64(); if _a >= _b { (_a - _b).to_u16() } else { (_b - _a).to_u16() } }"
+
+[[method_map]]
+receiver = "i32"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _a = ({recv}).to_i64(); let _b = ({0}).to_i64(); if _a >= _b { (_a - _b).to_u32() } else { (_b - _a).to_u32() } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: u32 = { let _a = (3i32).to_i64(); let _b = (-2i32).to_i64(); if _a >= _b { (_a - _b).to_u32() } else { (_b - _a).to_u32() } }"
+
+[[method_map]]
+receiver = "i64"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _sa = ({recv}); let _sb = ({0}); if _sa >= _sb { _sa.to_u64() - _sb.to_u64() } else { _sb.to_u64() - _sa.to_u64() } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: u64 = { let _sa = (-1i64); let _sb = (5i64); if _sa >= _sb { _sa.to_u64() - _sb.to_u64() } else { _sb.to_u64() - _sa.to_u64() } }"
+
+[[method_map]]
+receiver = "isize"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _sa = ({recv}); let _sb = ({0}); if _sa >= _sb { _sa.to_u64() - _sb.to_u64() } else { _sb.to_u64() - _sa.to_u64() } }"
+mut_self = false
+is_assoc = false
+probe = ""
+
+[[method_map]]
+receiver = "u8"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: u8 = { let _a = 3u8; let _b = 7u8; if _a >= _b { _a - _b } else { _b - _a } }"
+
+[[method_map]]
+receiver = "u16"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: u16 = { let _a = 3u16; let _b = 7u16; if _a >= _b { _a - _b } else { _b - _a } }"
+
+[[method_map]]
+receiver = "u32"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: u32 = { let _a = 3u32; let _b = 7u32; if _a >= _b { _a - _b } else { _b - _a } }"
+
+[[method_map]]
+receiver = "u64"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: u64 = { let _a = 3u64; let _b = 7u64; if _a >= _b { _a - _b } else { _b - _a } }"
+
+[[method_map]]
+receiver = "usize"
+rust = "abs_diff"
+blood = "abs_diff"
+template = "{ let _a = ({recv}); let _b = ({0}); if _a >= _b { _a - _b } else { _b - _a } }"
+mut_self = false
+is_assoc = false
+probe = ""
+
+[[method_map]]
+receiver = "i8"
+rust = "rem_euclid"
+blood = "rem_euclid"
+template = "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: i8 = { let _a = -1i8; let _b = 5i8; let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+
+[[method_map]]
+receiver = "i16"
+rust = "rem_euclid"
+blood = "rem_euclid"
+template = "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: i16 = { let _a = -1i16; let _b = 5i16; let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+
+[[method_map]]
+receiver = "i32"
+rust = "rem_euclid"
+blood = "rem_euclid"
+template = "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: i32 = { let _a = -1i32; let _b = 5i32; let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+
+[[method_map]]
+receiver = "i64"
+rust = "rem_euclid"
+blood = "rem_euclid"
+template = "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+mut_self = false
+is_assoc = false
+probe = "let _p: i64 = { let _a = -1i64; let _b = 5i64; let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+
+[[method_map]]
+receiver = "isize"
+rust = "rem_euclid"
+blood = "rem_euclid"
+template = "{ let _a = ({recv}); let _b = ({0}); let _r = _a % _b; if _r < 0 { _r + (if _b < 0 { -_b } else { _b }) } else { _r } }"
+mut_self = false
+is_assoc = false
+probe = ""
+
 # ---------------------------------------------------------------------------
 # Standard constant mappings
 # ---------------------------------------------------------------------------
@@ -952,6 +1128,14 @@ blood = "0x10ffffu32"
 rust = "char::REPLACEMENT_CHARACTER"
 blood = "0xfffdu32"
 
+[[const_map]]
+rust = "std::time::UNIX_EPOCH"
+blood = "std.time.Timestamp { ns: 0i64 }"
+
+[[const_map]]
+rust = "UNIX_EPOCH"
+blood = "std.time.Timestamp { ns: 0i64 }"
+
 # ---------------------------------------------------------------------------
 # Declarative honest `mark_unsupported` registry
 # ---------------------------------------------------------------------------
@@ -1027,3 +1211,19 @@ reason = "option_env! requires build-time env metadata"
 [[unsupported]]
 rust = "file!"
 reason = "file! requires active source file path in EmitCtx"
+
+[[unsupported]]
+rust = "std::ops::RangeToInclusive"
+reason = "Blood v0.0.30 has std.Range and std.InclusiveRange, not RangeToInclusive (lower as 0..=end when lower bound is known)"
+
+[[unsupported]]
+rust = "RangeToInclusive"
+reason = "Blood v0.0.30 has std.Range and std.InclusiveRange, not RangeToInclusive (lower as 0..=end when lower bound is known)"
+
+[[unsupported]]
+rust = "std::io::BufReader"
+reason = "Blood v0.0.30 has no std.io.BufReader wrapper (read via std.sys.Fs or buffered Vec<u8>)"
+
+[[unsupported]]
+rust = "BufReader"
+reason = "Blood v0.0.30 has no std.io.BufReader wrapper (read via std.sys.Fs or buffered Vec<u8>)"
