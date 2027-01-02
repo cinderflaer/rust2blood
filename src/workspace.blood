@@ -28,6 +28,10 @@ pub struct WorkspaceOptions {
     pub cfg_flags: Vec<str> = []
     pub blood_bin: str = "blood"
     pub crates_filter: str = ""
+    pub blood_spec_path: str = ""
+    pub rust_spec_path: str = ""
+    pub rules_path: str = ""
+    pub integration_tests: bool = false
 }
 
 pub struct WorkspaceFileReport {
@@ -5468,16 +5472,27 @@ pub fn ws_discover_workspace_members(root_dir: str) -> Vec<str> needs { std.sys.
     members
 }
 
-pub fn ws_emit_package_blood_with_version(name: str, version: str, deps: Vec<str>, include_toolchain: bool) -> str {
+pub fn ws_emit_package_blood_for_spec(
+    name: str,
+    version: str,
+    deps: Vec<str>,
+    include_toolchain: bool,
+    blood_spec: BloodTargetSpec,
+    ffi_symbols: Vec<str>,
+    ffi_links: Vec<BridgeLinkSpec>,
+) -> str {
     let ver = if version.trim().is_empty() { "0.1.0" } else { version.trim() }
-    let out = std.bytes.Bytes.with_capacity(128)
+    let tc_ver = active_blood_version(blood_spec)
+    let out = std.bytes.Bytes.with_capacity(192)
     out.push_str("Package {\n    name: \"")
     out.push_str(name)
     out.push_str("\"\n    version: \"")
     out.push_str(ver)
     out.push_str("\"\n")
     if include_toolchain {
-        out.push_str("    toolchain: \"0.0.30\"\n")
+        out.push_str("    toolchain: \"")
+        out.push_str(tc_ver)
+        out.push_str("\"\n")
     }
     if !deps.is_empty() {
         out.push_str("    deps: [\n")
@@ -5490,15 +5505,31 @@ pub fn ws_emit_package_blood_with_version(name: str, version: str, deps: Vec<str
         }
         out.push_str("    ]\n")
     }
+    if !ffi_symbols.is_empty() || !ffi_links.is_empty() {
+        out.push_str("    ffi: Ffi {\n        symbols: ")
+        push_blood_str_list(mut out, ffi_symbols)
+        out.push_byte('\n')
+        if !ffi_links.is_empty() && blood_spec.ffi_links_style == "links" {
+            out.push_str("        ")
+            out.push_str(format_ffi_links_block(ffi_links))
+            out.push_byte('\n')
+        }
+        out.push_str("    }\n")
+    }
     out.push_str("}\n")
     ws_bytes_str(move out)
+}
+
+pub fn ws_emit_package_blood_with_version(name: str, version: str, deps: Vec<str>, include_toolchain: bool) -> str {
+    ws_emit_package_blood_for_spec(name, version, deps, include_toolchain, default_blood_spec(), [], [])
 }
 
 priv fn ws_emit_package_blood(name: str, deps: Vec<str>, include_toolchain: bool) -> str {
     ws_emit_package_blood_with_version(name, "0.1.0", deps, include_toolchain)
 }
 
-priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
+pub fn ws_emit_workspace_blood_for_spec(members: Vec<str>, blood_spec: BloodTargetSpec) -> str {
+    let tc_ver = active_blood_version(blood_spec)
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("Workspace {\n    members: [\n")
     for i in 0..members.len() {
@@ -5506,8 +5537,14 @@ priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
         out.push_str(members[i])
         out.push_str("\"\n")
     }
-    out.push_str("    ]\n    toolchain: \"0.0.30\"\n}\n")
+    out.push_str("    ]\n    toolchain: \"")
+    out.push_str(tc_ver)
+    out.push_str("\"\n}\n")
     ws_bytes_str(move out)
+}
+
+priv fn ws_emit_workspace_blood(members: Vec<str>) -> str {
+    ws_emit_workspace_blood_for_spec(members, default_blood_spec())
 }
 
 priv fn ws_run_blood_check(out_dir: str, blood_bin: str) -> (bool, str) needs { std.sys.Process } {
@@ -5559,10 +5596,13 @@ priv fn ws_run_blood_test(out_dir: str, blood_bin: str) -> (bool, str) needs { s
 }
 
 pub fn ws_emit_verify_package_blood_with_links(name: str, deps: Vec<str>, symbols: Vec<str>, links: Vec<BridgeLinkSpec>) -> str {
+    let tc_ver = active_blood_version(default_blood_spec())
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("Package {\n    name: \"")
     out.push_str(name)
-    out.push_str("\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n")
+    out.push_str("\"\n    version: \"0.1.0\"\n    toolchain: \"")
+    out.push_str(tc_ver)
+    out.push_str("\"\n")
     if !deps.is_empty() {
         out.push_str("    deps: [\n")
         for i in 0..deps.len() {
@@ -6725,7 +6765,19 @@ priv fn run_single_crate_into(
     let out_src = std.path.join(out_dir, "src")
     std.sys.Fs.make_dir_all(out_src)?
 
-    let pkg_blood = ws_emit_package_blood_with_version(pkg_name, sc_pkg_version, dep_crates.clone(), true)
+    let (sc_bspec, _sc_rspec, sc_overlay, _sc_serr) = ws_load_active_specs(opts.blood_spec_path, opts.rust_spec_path, opts.rules_path)
+    let sc_ffi_src = std.bytes.Bytes.with_capacity(256)
+    for fi_ff in 0..rel_files.len() {
+        let ftxt_ff = std.sys.Fs.read_text(std.path.join(src_root, rel_files[fi_ff])) catch { _ => "" }
+        if ftxt_ff.contains("extern") || ftxt_ff.contains("#[link") {
+            sc_ffi_src.push_str(ftxt_ff)
+            sc_ffi_src.push_byte('\n')
+        }
+    }
+    let sc_ffi_all = ws_bytes_str(move sc_ffi_src)
+    let sc_ffi_syms = ws_scan_extern_c_symbols(sc_ffi_all)
+    let sc_ffi_links = ws_collect_ffi_links(sc_ffi_all, sc_overlay.ffi_links)
+    let pkg_blood = ws_emit_package_blood_for_spec(pkg_name, sc_pkg_version, dep_crates.clone(), true, sc_bspec, sc_ffi_syms, sc_ffi_links)
     std.sys.write_text(std.path.join(out_dir, "package.blood"), pkg_blood)?
 
     let total_translated: u64 = 0
@@ -9080,7 +9132,28 @@ pub fn run_workspace(
                 }
             }
             let mver = if wi < member_versions.len() { member_versions[wi].clone() } else { "0.1.0" }
-            ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood_with_version(mpkg, mver, dep_crates_for_pkg, false))?
+            let (m_bspec, _m_rspec, m_overlay, _m_serr) = ws_load_active_specs(opts.blood_spec_path, opts.rust_spec_path, opts.rules_path)
+            let m_ffi_buf = std.bytes.Bytes.with_capacity(128)
+            let m_src_dir = std.path.join(member_abs_paths[wi], "src")
+            if std.sys.Fs.exists(m_src_dir)? {
+                let m_ents = std.sys.Fs.list(m_src_dir) catch { _ => [] }
+                for me_i in 0..m_ents.len() {
+                    if m_ents[me_i].name.ends_with(".rs") {
+                        let mft = std.sys.Fs.read_text(std.path.join(m_src_dir, m_ents[me_i].name)) catch { _ => "" }
+                        if mft.contains("extern") || mft.contains("#[link") {
+                            m_ffi_buf.push_str(mft)
+                            m_ffi_buf.push_byte('\n')
+                        }
+                    }
+                }
+            }
+            let m_ffi_txt = ws_bytes_str(move m_ffi_buf)
+            let m_ffi_syms = ws_scan_extern_c_symbols(m_ffi_txt)
+            let m_ffi_links = ws_collect_ffi_links(m_ffi_txt, m_overlay.ffi_links)
+            ws_write_text_fast(std.path.join(mout, "package.blood"), ws_emit_package_blood_for_spec(mpkg, mver, dep_crates_for_pkg, false, m_bspec, m_ffi_syms, m_ffi_links))?
+            if opts.integration_tests {
+                ws_emit_integration_tests(member_abs_paths[wi], mout, mpkg, opts)?
+            }
         }
         let ws_missing_deps: Vec<str> = []
         let ws_miss_seen = Set.new<str>()
@@ -9098,7 +9171,8 @@ pub fn run_workspace(
             }
         }
         ws_sort_strs(mut ws_missing_deps)
-        ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood(member_pkgs))?
+        let (ws_bspec, _ws_rspec, _ws_ov, _ws_serr) = ws_load_active_specs(opts.blood_spec_path, opts.rust_spec_path, opts.rules_path)
+        ws_write_text_fast(std.path.join(out_dir, "workspace.blood"), ws_emit_workspace_blood_for_spec(member_pkgs, ws_bspec))?
         let check_ok = false
         let check_ran = false
         let check_output = ""
@@ -9161,6 +9235,8 @@ pub fn run_workspace(
             missing_deps: ws_missing_deps,
             cfg_skipped_files: ws_cfg_skipped,
         }
+        let ws_sm = ws_build_report_sourcemap(input_path, out_dir, report.files)
+        ws_write_text_fast(std.path.join(out_dir, "sourcemap.json"), format_sourcemap_json(ws_sm))?
         ws_write_text_fast(std.path.join(out_dir, "translation.json"), format_workspace_report_json(report))?
         return report
     }
@@ -9201,6 +9277,11 @@ pub fn run_workspace(
     let empty_ld: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
     let (total_files, total_translated, total_blocked, total_skipped_dev, sc_cfg_skipped) = run_single_crate_into(input_path, out_dir, sc_ns.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
+    if opts.integration_tests {
+        let sc_base_dir = if input_path.ends_with("Cargo.toml") { std.path.parent(input_path) catch { _ => "." } } else { input_path.clone() }
+        let it_cnt = ws_emit_integration_tests(sc_base_dir, out_dir, sc_ns, opts)?
+        total_files += it_cnt
+    }
 
     let check_ok: bool = false
     let check_ran: bool = false
@@ -9252,7 +9333,998 @@ pub fn run_workspace(
         missing_deps: sc_missing_report,
         cfg_skipped_files: sc_cfg_skipped,
     }
+    let sc_sm = ws_build_report_sourcemap(input_path, out_dir, report.files)
+    ws_write_text_fast(std.path.join(out_dir, "sourcemap.json"), format_sourcemap_json(sc_sm))?
     let json = format_workspace_report_json(report)
     ws_write_text_fast(std.path.join(out_dir, "translation.json"), move json)?
     report
+}
+
+// ===========================================================================
+// Wave 3D: Agent-First Spec Loading, FFI Links, Source Maps, Plan, Diagnose
+// ===========================================================================
+
+pub fn ws_load_active_specs(
+    blood_spec_path: str,
+    rust_spec_path: str,
+    rules_path: str,
+) -> (BloodTargetSpec, RustMappingSpec, PortOverlayRules, str) needs { std.sys.Fs } {
+    let bspec = default_blood_spec()
+    if !blood_spec_path.trim().is_empty() {
+        let raw = std.sys.Fs.read_text(blood_spec_path) catch {
+            std.sys.IoError { .. } => return (bspec, default_rust_spec(), empty_overlay_rules(), "failed to read --blood-spec '${blood_spec_path}'")
+            std.Malformed { .. } => return (bspec, default_rust_spec(), empty_overlay_rules(), "--blood-spec '${blood_spec_path}' is not valid UTF-8")
+        }
+        match load_blood_spec_toml(raw) {
+            .Ok(s) => bspec = s,
+            .Err(e) => return (bspec, default_rust_spec(), empty_overlay_rules(), "invalid --blood-spec: ${e}"),
+        }
+    }
+    let rspec = default_rust_spec()
+    if !rust_spec_path.trim().is_empty() {
+        let raw = std.sys.Fs.read_text(rust_spec_path) catch {
+            std.sys.IoError { .. } => return (bspec, rspec, empty_overlay_rules(), "failed to read --rust-spec '${rust_spec_path}'")
+            std.Malformed { .. } => return (bspec, rspec, empty_overlay_rules(), "--rust-spec '${rust_spec_path}' is not valid UTF-8")
+        }
+        match load_rust_spec_toml(raw) {
+            .Ok(s) => rspec = s,
+            .Err(e) => return (bspec, rspec, empty_overlay_rules(), "invalid --rust-spec: ${e}"),
+        }
+    }
+    let overlay = empty_overlay_rules()
+    if !rules_path.trim().is_empty() {
+        let raw = std.sys.Fs.read_text(rules_path) catch {
+            std.sys.IoError { .. } => return (bspec, rspec, overlay, "failed to read --rules '${rules_path}'")
+            std.Malformed { .. } => return (bspec, rspec, overlay, "--rules '${rules_path}' is not valid UTF-8")
+        }
+        match load_overlay_rules_toml(raw) {
+            .Ok(o) => overlay = o,
+            .Err(e) => return (bspec, rspec, overlay, "invalid --rules: ${e}"),
+        }
+    }
+    (bspec, rspec, overlay, "")
+}
+
+pub fn ws_scan_extern_c_symbols(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !src.contains("extern") {
+        return out
+    }
+    let seen = Set.new<str>()
+    let lines = src.lines()
+    let in_extern = false
+    let depth: i64 = 0
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !in_extern {
+            if (t.contains("extern \"C\"") || t.contains("extern \"system\"")) && t.contains("{") {
+                in_extern = true
+                depth = ws_brace_delta(t)
+                if depth <= 0 { in_extern = false }
+            }
+            continue
+        }
+        let fn_pos = t.find("fn ") catch { NotFound { .. } => t.len() }
+        if fn_pos < t.len() {
+            let after_v: view str = t[(fn_pos + 3)..t.len()]
+            let after = after_v.trim()
+            let j: u64 = 0
+            while j < after.len() && ws_is_ident_char_byte(after.byte(j)) {
+                j += 1
+            }
+            if j > 0 {
+                let nm_v: view str = after[0..j]
+                let nm = nm_v.to_owned()
+                if !seen.contains(nm) {
+                    let _ = seen.insert(nm.clone())
+                    out.push(nm)
+                }
+            }
+        }
+        depth += ws_brace_delta(t)
+        if depth <= 0 {
+            in_extern = false
+            depth = 0
+        }
+    }
+    ws_sort_strs(mut out)
+    out
+}
+
+priv fn ws_extract_attr_kv(attr: str, key: str) -> str {
+    let kp = attr.find(key) catch { NotFound { .. } => return "" }
+    let sub_v: view str = attr[kp..attr.len()]
+    ws_extract_quoted_rhs(sub_v.to_owned(), key)
+}
+
+pub fn ws_collect_ffi_links(src: str, overlay_links: Vec<FfiLinkRule>) -> Vec<BridgeLinkSpec> {
+    let out: Vec<BridgeLinkSpec> = []
+    let seen = Set.new<str>()
+    if src.contains("#[link(") {
+        let lines = src.lines()
+        for i in 0..lines.len() {
+            let t = lines[i].trim()
+            if !t.starts_with("#[link(") { continue }
+            let nm = ws_extract_attr_kv(t, "name")
+            if !nm.is_empty() && !seen.contains(nm) {
+                let _ = seen.insert(nm.clone())
+                let kind = ws_extract_attr_kv(t, "kind")
+                let libs: Vec<str> = if kind == "framework" { [] } else { [nm.clone()] }
+                let flags: Vec<str> = if kind == "framework" { ["-framework", nm.clone()] } else { [] }
+                out.push(BridgeLinkSpec {
+                    target: nm,
+                    c_sources: [],
+                    c_flags: flags,
+                    libs: libs,
+                })
+            }
+        }
+    }
+    for oi in 0..overlay_links.len() {
+        let lr = overlay_links[oi]
+        let nm = lr.name.trim()
+        if !nm.is_empty() && !seen.contains(nm) {
+            let _ = seen.insert(nm.clone())
+            let libs: Vec<str> = if lr.kind == "framework" { [] } else { [nm.clone()] }
+            let flags: Vec<str> = if lr.kind == "framework" { ["-framework", nm.clone()] } else { [] }
+            out.push(BridgeLinkSpec {
+                target: nm,
+                c_sources: [],
+                c_flags: flags,
+                libs: libs,
+            })
+        }
+    }
+    out
+}
+
+pub fn ws_discover_integration_tests(crate_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let tdir = std.path.join(crate_dir, "tests")
+    if !(std.sys.Fs.exists(tdir) catch { _ => false }) {
+        return out
+    }
+    let ents = std.sys.Fs.list(tdir) catch { _ => return out }
+    for i in 0..ents.len() {
+        let nm = ents[i].name
+        if nm.ends_with(".rs") && !nm.starts_with(".") {
+            out.push(nm.clone())
+        }
+    }
+    ws_sort_strs(mut out)
+    out
+}
+
+priv fn ws_emit_integration_tests(crate_dir: str, out_dir: str, ns: str, opts: WorkspaceOptions) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let tfiles = ws_discover_integration_tests(crate_dir)
+    if tfiles.is_empty() {
+        return 0
+    }
+    let out_src = std.path.join(out_dir, "src")
+    std.sys.Fs.make_dir_all(out_src)?
+    let emitted: u64 = 0
+    for i in 0..tfiles.len() {
+        let rel = tfiles[i]
+        let abs = std.path.join(std.path.join(crate_dir, "tests"), rel)
+        let raw = std.sys.Fs.read_text(abs) catch { _ => continue }
+        let stem = ws_sanitize_unit_name(ws_strip_rs_ext(rel))
+        let t_opts = TranspileOptions {
+            namespace_name: ns.clone(),
+            emit_tests: true,
+            emit_docs: opts.emit_docs,
+            strict: false,
+        }
+        let res = transpile_source(raw, t_opts)
+        let out_p = std.path.join(out_src, "integration_${stem}.blood")
+        ws_write_text_fast(out_p, res.code)?
+        emitted += 1
+    }
+    emitted
+}
+
+// ---------------------------------------------------------------------------
+// Rust <-> Blood Source Map (schema v2)
+// ---------------------------------------------------------------------------
+
+pub struct SourceMapEntry {
+    pub rust_file: str
+    pub rust_line: u64
+    pub blood_file: str
+    pub blood_line: u64
+    pub symbol: str
+    pub kind: str
+}
+
+priv fn ws_extract_decl_symbol(line: str, is_blood: bool) -> (str, str) {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("//") || t.starts_with("#") || t.starts_with("@") {
+        return ("", "")
+    }
+    // Strip leading visibility / modifiers.
+    let rest = t
+    while rest.starts_with("pub ") || rest.starts_with("priv ") || rest.starts_with("async ") || rest.starts_with("unsafe ") || rest.starts_with("const ") {
+        let sp = rest.find(" ") catch { NotFound { .. } => break }
+        let rv: view str = rest[(sp + 1)..rest.len()]
+        rest = rv.trim()
+    }
+    let kind = ""
+    let after = ""
+    if rest.starts_with("fn ") { kind = "fn"; let av: view str = rest[3..rest.len()]; after = av.trim() }
+    else if rest.starts_with("struct ") { kind = "struct"; let av: view str = rest[7..rest.len()]; after = av.trim() }
+    else if rest.starts_with("enum ") { kind = "enum"; let av: view str = rest[5..rest.len()]; after = av.trim() }
+    else if rest.starts_with("trait ") { kind = "trait"; let av: view str = rest[6..rest.len()]; after = av.trim() }
+    else if rest.starts_with("impl ") { kind = "impl"; let av: view str = rest[5..rest.len()]; after = av.trim() }
+    else if is_blood && rest.starts_with("test \"") { kind = "test"; let av: view str = rest[6..rest.len()]; after = av.to_owned() }
+    else { return ("", "") }
+
+    if kind == "test" {
+        let q = after.find("\"") catch { NotFound { .. } => return ("", "") }
+        let sv: view str = after[0..q]
+        return (sv.to_owned(), "test")
+    }
+    let j: u64 = 0
+    while j < after.len() {
+        let b = after.byte(j)
+        if ws_is_ident_char_byte(b) || (is_blood && b == '.') {
+            j += 1
+        } else {
+            break
+        }
+    }
+    if j == 0 { return ("", "") }
+    let sv: view str = after[0..j]
+    (sv.to_owned(), kind)
+}
+
+pub fn ws_build_file_sourcemap(rust_file: str, rust_src: str, blood_file: str, blood_src: str) -> Vec<SourceMapEntry> {
+    let rust_lines_map = Map.new<str, u64>()
+    let rlines = rust_src.lines()
+    for ri in 0..rlines.len() {
+        let (sym, kind) = ws_extract_decl_symbol(rlines[ri], false)
+        if !sym.is_empty() && kind != "impl" && !rust_lines_map.contains(sym) {
+            rust_lines_map.insert(sym, ri + 1)
+        }
+    }
+    let entries: Vec<SourceMapEntry> = []
+    let blines = blood_src.lines()
+    for bi in 0..blines.len() {
+        let (bsym, bkind) = ws_extract_decl_symbol(blines[bi], true)
+        if bsym.is_empty() { continue }
+        let rline: u64 = 0
+        if rust_lines_map.get_view(bsym) is .Some(rl) {
+            rline = rl
+        } else {
+            // Match companion methods like `Foo.bar` -> `bar`.
+            let dp = bsym.find(".") catch { NotFound { .. } => bsym.len() }
+            if dp + 1 < bsym.len() {
+                let tail_v: view str = bsym[(dp + 1)..bsym.len()]
+                if rust_lines_map.get_view(tail_v.to_owned()) is .Some(rl2) {
+                    rline = rl2
+                }
+            }
+        }
+        if rline > 0 || bkind != "impl" {
+            entries.push(SourceMapEntry {
+                rust_file: rust_file.clone(),
+                rust_line: rline,
+                blood_file: blood_file.clone(),
+                blood_line: bi + 1,
+                symbol: bsym,
+                kind: bkind,
+            })
+        }
+    }
+    entries
+}
+
+priv fn ws_build_report_sourcemap(input_path: str, out_dir: str, files: Vec<WorkspaceFileReport>) -> Vec<SourceMapEntry> needs { std.sys.Fs } {
+    let all: Vec<SourceMapEntry> = []
+    let base_in = if input_path.ends_with("Cargo.toml") {
+        std.path.parent(input_path) catch { _ => "." }
+    } else {
+        input_path.clone()
+    }
+    for i in 0..files.len() {
+        let f = files[i]
+        let rpath = std.path.join(base_in, f.rel_path)
+        if !(std.sys.Fs.exists(rpath) catch { _ => false }) {
+            rpath = std.path.join(std.path.join(base_in, "src"), f.rel_path)
+        }
+        let bpath = if f.blood_file.starts_with("/") { f.blood_file.clone() } else { std.path.join(out_dir, f.blood_file) }
+        let rsrc = std.sys.Fs.read_text(rpath) catch { _ => "" }
+        let bsrc = std.sys.Fs.read_text(bpath) catch { _ => "" }
+        if rsrc.is_empty() || bsrc.is_empty() { continue }
+        let sub = ws_build_file_sourcemap(f.rel_path, rsrc, f.blood_file, bsrc)
+        for si in 0..sub.len() {
+            let e = sub[si]
+            all.push(SourceMapEntry {
+                rust_file: e.rust_file.clone(),
+                rust_line: e.rust_line,
+                blood_file: e.blood_file.clone(),
+                blood_line: e.blood_line,
+                symbol: e.symbol.clone(),
+                kind: e.kind.clone(),
+            })
+        }
+    }
+    all
+}
+
+pub fn format_sourcemap_json(entries: Vec<SourceMapEntry>) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len() * 96 + 64)
+    out.push_str("{\"schema_version\":2,\"entries\":[")
+    for i in 0..entries.len() {
+        if i > 0 { out.push_str(",") }
+        let e = entries[i]
+        out.push_str("{\"rust_file\":")
+        ws_escape_json_into(mut out, e.rust_file)
+        out.push_str(",\"rust_line\":")
+        out.push_u64(e.rust_line)
+        out.push_str(",\"blood_file\":")
+        ws_escape_json_into(mut out, e.blood_file)
+        out.push_str(",\"blood_line\":")
+        out.push_u64(e.blood_line)
+        out.push_str(",\"symbol\":")
+        ws_escape_json_into(mut out, e.symbol)
+        out.push_str(",\"kind\":")
+        ws_escape_json_into(mut out, e.kind)
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    ws_bytes_str(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Agent-First `2blood plan` (read-only DAG + parallel shard waves)
+// ---------------------------------------------------------------------------
+
+pub struct PlanCrateInfo {
+    pub name: str
+    pub path: str
+    pub version: str
+    pub rs_files: u64
+    pub total_bytes: u64
+    pub deps: Vec<str>
+    pub missing_deps: Vec<str>
+    pub features: Vec<str>
+    pub unsafe_count: u64
+    pub async_count: u64
+    pub macro_def_count: u64
+    pub extern_c_count: u64
+    pub test_count: u64
+    pub est_blocked: u64
+}
+
+pub struct PlanReport {
+    pub root: str
+    pub kind: str
+    pub elapsed_ms: f64
+    pub crates: Vec<PlanCrateInfo>
+    pub topo_order: Vec<str>
+    pub waves: Vec<Vec<str>>
+}
+
+priv fn ws_count_substr(src: str, needle: str) -> u64 {
+    if needle.is_empty() || src.len() < needle.len() { return 0 }
+    let cnt: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= src.len() {
+        let hit = src.find_from(needle, pos) catch { NotFound { .. } => break }
+        cnt += 1
+        pos = hit + needle.len()
+    }
+    cnt
+}
+
+priv fn ws_plan_scan_crate(name: str, crate_dir: str, opts: WorkspaceOptions, member_set: Set<str>) -> PlanCrateInfo needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let cargo_p = std.path.join(crate_dir, "Cargo.toml")
+    let ver = "0.1.0"
+    let deps: Vec<str> = []
+    let missing: Vec<str> = []
+    let feats: Vec<str> = []
+    if std.sys.Fs.exists(cargo_p)? {
+        let ctxt = std.sys.Fs.read_text(cargo_p)?
+        let parsed_v = ws_parse_cargo_crate_version(ctxt)
+        if !parsed_v.is_empty() { ver = parsed_v }
+        feats = ws_parse_cargo_declared_features(ctxt)
+        let req = ws_parse_cargo_required_deps(ctxt, ws_effective_enabled_features(ctxt, opts))
+        let seen_d = Set.new<str>()
+        for i in 0..req.len() {
+            let dn = ws_sanitize_unit_name(req[i])
+            if dn.is_empty() || seen_d.contains(dn) { continue }
+            let _ = seen_d.insert(dn.clone())
+            if member_set.contains(dn) { deps.push(dn) } else { missing.push(dn) }
+        }
+        ws_sort_strs(mut deps)
+        ws_sort_strs(mut missing)
+    }
+    let empty_rels: Vec<str> = []
+    let (src_root, rels) = ws_discover_rs_files(crate_dir) catch { _ => (crate_dir.clone(), empty_rels) }
+    let total_bytes: u64 = 0
+    let unsafe_c: u64 = 0
+    let async_c: u64 = 0
+    let mdef_c: u64 = 0
+    let ext_c: u64 = 0
+    let test_c: u64 = 0
+    for i in 0..rels.len() {
+        let s = std.sys.Fs.read_text(std.path.join(src_root, rels[i])) catch { _ => continue }
+        total_bytes += s.len()
+        unsafe_c += ws_count_substr(s, "unsafe ")
+        async_c += ws_count_substr(s, "async fn ")
+        mdef_c += ws_count_substr(s, "macro_rules!")
+        ext_c += ws_count_substr(s, "extern \"C\"")
+        test_c += ws_count_substr(s, "#[test]")
+    }
+    PlanCrateInfo {
+        name: name.clone(),
+        path: crate_dir.clone(),
+        version: ver,
+        rs_files: rels.len(),
+        total_bytes: total_bytes,
+        deps: deps,
+        missing_deps: missing,
+        features: feats,
+        unsafe_count: unsafe_c,
+        async_count: async_c,
+        macro_def_count: mdef_c,
+        extern_c_count: ext_c,
+        test_count: test_c,
+        est_blocked: unsafe_c + ext_c,
+    }
+}
+
+priv fn ws_plan_compute_waves(crates: Vec<PlanCrateInfo>) -> (Vec<str>, Vec<Vec<str>>) {
+    let placed = Set.new<str>()
+    let topo: Vec<str> = []
+    let waves: Vec<Vec<str>> = []
+    while placed.len() < crates.len() {
+        let wave: Vec<str> = []
+        for i in 0..crates.len() {
+            let c = crates[i]
+            if placed.contains(c.name) { continue }
+            let ready = true
+            for di in 0..c.deps.len() {
+                if !placed.contains(c.deps[di]) { ready = false; break }
+            }
+            if ready { wave.push(c.name.clone()) }
+        }
+        if wave.is_empty() {
+            // Break dependency cycles deterministically.
+            for i in 0..crates.len() {
+                if !placed.contains(crates[i].name) {
+                    wave.push(crates[i].name.clone())
+                    break
+                }
+            }
+        }
+        ws_sort_strs(mut wave)
+        for wi in 0..wave.len() {
+            let _ = placed.insert(wave[wi].clone())
+            topo.push(wave[wi].clone())
+        }
+        waves.push(wave)
+    }
+    (topo, waves)
+}
+
+pub fn run_plan(input_path: str, opts: WorkspaceOptions) -> PlanReport needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.perf.now_ns()
+    if input_path.ends_with(".rs") {
+        let s = std.sys.Fs.read_text(input_path)?
+        let uc = ws_count_substr(s, "unsafe ")
+        let ec = ws_count_substr(s, "extern \"C\"")
+        let nm = ws_sanitize_unit_name(ws_strip_rs_ext(input_path))
+        let ci = PlanCrateInfo {
+            name: nm.clone(),
+            path: input_path.clone(),
+            version: "0.0.0",
+            rs_files: 1,
+            total_bytes: s.len(),
+            deps: [],
+            missing_deps: [],
+            features: [],
+            unsafe_count: uc,
+            async_count: ws_count_substr(s, "async fn "),
+            macro_def_count: ws_count_substr(s, "macro_rules!"),
+            extern_c_count: ec,
+            test_count: ws_count_substr(s, "#[test]"),
+            est_blocked: uc + ec,
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        return PlanReport {
+            root: input_path.clone(),
+            kind: "file",
+            elapsed_ms: elapsed_ms,
+            crates: [ci],
+            topo_order: [nm.clone()],
+            waves: [[nm]],
+        }
+    }
+    let root_dir = if input_path.ends_with("Cargo.toml") {
+        std.path.parent(input_path) catch { _ => "." }
+    } else {
+        input_path.clone()
+    }
+    let members = ws_discover_workspace_members(root_dir)?
+    let kind = if !members.is_empty() { "workspace" } else { "crate" }
+    let crates: Vec<PlanCrateInfo> = []
+    if !members.is_empty() {
+        let member_set = Set.new<str>()
+        let mnames: Vec<str> = []
+        let mabs_list: Vec<str> = []
+        for i in 0..members.len() {
+            let mabs = std.path.join(root_dir, members[i])
+            let cp = std.path.join(mabs, "Cargo.toml")
+            let mnm = if std.sys.Fs.exists(cp)? {
+                let txt = std.sys.Fs.read_text(cp)?
+                let pnm = ws_parse_cargo_crate_name(txt)
+                if !pnm.is_empty() { pnm } else { ws_sanitize_unit_name(members[i]) }
+            } else {
+                ws_sanitize_unit_name(members[i])
+            }
+            let _ = member_set.insert(mnm.clone())
+            mnames.push(mnm)
+            mabs_list.push(mabs)
+        }
+        for i in 0..mnames.len() {
+            crates.push(ws_plan_scan_crate(mnames[i], mabs_list[i], opts, member_set)?)
+        }
+    } else {
+        let cp = std.path.join(root_dir, "Cargo.toml")
+        let nm = if std.sys.Fs.exists(cp)? {
+            let txt = std.sys.Fs.read_text(cp)?
+            let pnm = ws_parse_cargo_crate_name(txt)
+            if !pnm.is_empty() { pnm } else { "crate" }
+        } else {
+            "crate"
+        }
+        crates.push(ws_plan_scan_crate(nm, root_dir, opts, Set.new<str>())?)
+    }
+    let (topo, waves) = ws_plan_compute_waves(crates)
+    let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    PlanReport {
+        root: input_path.clone(),
+        kind: kind,
+        elapsed_ms: elapsed_ms,
+        crates: crates,
+        topo_order: topo,
+        waves: waves,
+    }
+}
+
+pub fn format_plan_json(p: PlanReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"schema_version\":2,\"kind\":")
+    ws_escape_json_into(mut out, p.kind)
+    out.push_str(",\"root\":")
+    ws_escape_json_into(mut out, p.root)
+    out.push_str(",\"elapsed_ms\":${p.elapsed_ms},\"topo_order\":[")
+    for i in 0..p.topo_order.len() {
+        if i > 0 { out.push_str(",") }
+        ws_escape_json_into(mut out, p.topo_order[i])
+    }
+    out.push_str("],\"waves\":[")
+    for wi in 0..p.waves.len() {
+        if wi > 0 { out.push_str(",") }
+        out.push_str("[")
+        for j in 0..p.waves[wi].len() {
+            if j > 0 { out.push_str(",") }
+            ws_escape_json_into(mut out, p.waves[wi][j])
+        }
+        out.push_str("]")
+    }
+    out.push_str("],\"crates\":[")
+    for i in 0..p.crates.len() {
+        if i > 0 { out.push_str(",") }
+        let c = p.crates[i]
+        out.push_str("{\"name\":")
+        ws_escape_json_into(mut out, c.name)
+        out.push_str(",\"version\":")
+        ws_escape_json_into(mut out, c.version)
+        out.push_str(",\"rs_files\":")
+        out.push_u64(c.rs_files)
+        out.push_str(",\"total_bytes\":")
+        out.push_u64(c.total_bytes)
+        out.push_str(",\"deps\":[")
+        for di in 0..c.deps.len() { if di > 0 { out.push_str(",") }; ws_escape_json_into(mut out, c.deps[di]) }
+        out.push_str("],\"missing_deps\":[")
+        for mi in 0..c.missing_deps.len() { if mi > 0 { out.push_str(",") }; ws_escape_json_into(mut out, c.missing_deps[mi]) }
+        out.push_str("],\"features\":[")
+        for fi in 0..c.features.len() { if fi > 0 { out.push_str(",") }; ws_escape_json_into(mut out, c.features[fi]) }
+        out.push_str("],\"unsafe\":")
+        out.push_u64(c.unsafe_count)
+        out.push_str(",\"async\":")
+        out.push_u64(c.async_count)
+        out.push_str(",\"macro_defs\":")
+        out.push_u64(c.macro_def_count)
+        out.push_str(",\"extern_c\":")
+        out.push_u64(c.extern_c_count)
+        out.push_str(",\"tests\":")
+        out.push_u64(c.test_count)
+        out.push_str(",\"est_blocked\":")
+        out.push_u64(c.est_blocked)
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    ws_bytes_str(move out)
+}
+
+pub fn format_plan_text(p: PlanReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("plan (${p.kind}): ${p.crates.len()} crate(s), ${p.waves.len()} wave(s), ${p.elapsed_ms} ms\n")
+    for wi in 0..p.waves.len() {
+        let joined = std.text.join(p.waves[wi], ", ")
+        out.push_str("  wave ${wi}: ${joined}\n")
+    }
+    for i in 0..p.crates.len() {
+        let c = p.crates[i]
+        out.push_str("  - ${c.name} (${c.rs_files} files, ${c.total_bytes}B, unsafe=${c.unsafe_count}, async=${c.async_count}, macros=${c.macro_def_count}, extern_c=${c.extern_c_count})\n")
+    }
+    ws_bytes_str(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Agent-First `2blood diagnose` (clustered errors joined with sourcemap.json)
+// ---------------------------------------------------------------------------
+
+pub struct DiagCluster {
+    pub phase: str
+    pub code: str
+    pub symbol: str
+    pub fix_category: str
+    pub count: u64
+    pub sample_message: str
+    pub blood_locs: Vec<str>
+    pub rust_locs: Vec<str>
+}
+
+pub struct DiagReport {
+    pub out_dir: str
+    pub check_ok: bool
+    pub total_diagnostics: u64
+    pub cluster_count: u64
+    pub omitted_clusters: u64
+    pub clusters: Vec<DiagCluster>
+}
+
+priv fn ws_diag_fix_category(code: str, msg: str) -> str {
+    let c = code
+    if c.contains("unbound") || msg.contains("is not bound") { return "missing_symbol" }
+    if c.contains("syntax") || c.contains("parse") || msg.contains("expected ") { return "syntax" }
+    if c.contains("type") || msg.contains("mismatch") || msg.contains("type argument") { return "type_mismatch" }
+    if c.contains("view_escapes") || c.contains("live_view") || c.contains("moved_read_param") || c.contains("borrow") { return "ownership" }
+    if c.contains("duplicate") || c.contains("overlapping_impl") || c.contains("already defined") { return "duplicate" }
+    if c.contains("not_built_yet") || c.contains("unsupported") || c.contains("trait_call") { return "unsupported_construct" }
+    "other"
+}
+
+priv fn ws_diag_extract_symbol(msg: str) -> str {
+    let t = msg.trim()
+    let end_p: u64 = 0
+    while end_p < t.len() {
+        let b = t.byte(end_p)
+        if ws_is_ident_char_byte(b) || b == '.' || b == ':' {
+            end_p += 1
+        } else {
+            break
+        }
+    }
+    if end_p > 0 {
+        let sv: view str = t[0..end_p]
+        return sv.to_owned()
+    }
+    "unknown"
+}
+
+priv fn ws_diag_lookup_rust_loc(sm_entries: Vec<SourceMapEntry>, blood_file: str, blood_line: u64) -> str {
+    let best_line: u64 = 0
+    let best_rust = ""
+    let best_sym = ""
+    for i in 0..sm_entries.len() {
+        let e = sm_entries[i]
+        if e.rust_line == 0 { continue }
+        if e.blood_file == blood_file || blood_file.ends_with(e.blood_file) || e.blood_file.ends_with(blood_file) {
+            if e.blood_line <= blood_line && e.blood_line >= best_line {
+                best_line = e.blood_line
+                best_rust = "${e.rust_file}:${e.rust_line}"
+                best_sym = e.symbol.clone()
+            }
+        }
+    }
+    if best_rust.is_empty() {
+        ""
+    } else if !best_sym.is_empty() {
+        "${best_rust} (${best_sym})"
+    } else {
+        best_rust
+    }
+}
+
+priv fn ws_parse_sourcemap_entries(raw: str) -> Vec<SourceMapEntry> {
+    let out: Vec<SourceMapEntry> = []
+    if raw.trim().is_empty() { return out }
+    let parsed = parse_json_value(raw)
+    let root_kvs: Vec<JsonKV> = match parsed {
+        .Ok(v) => match v { .Obj(m) => m, _ => return out },
+        .Err(_) => return out,
+    }
+    for i in 0..root_kvs.len() {
+        if root_kvs[i].key != "entries" { continue }
+        if root_kvs[i].val is .Arr(items) {
+            for j in 0..items.len() {
+                if items[j] is .Obj(ekvs) {
+                    let rf = ""
+                    let rl: u64 = 0
+                    let bf = ""
+                    let bl: u64 = 0
+                    let sym = ""
+                    let kind = ""
+                    for k in 0..ekvs.len() {
+                        let kv = ekvs[k]
+                        if kv.key == "rust_file" { if kv.val is .Str(s) { rf = s.clone() } }
+                        else if kv.key == "rust_line" { if kv.val is .Num(n) { if n >= 0 { rl = n.to_u64() } } }
+                        else if kv.key == "blood_file" { if kv.val is .Str(s) { bf = s.clone() } }
+                        else if kv.key == "blood_line" { if kv.val is .Num(n) { if n >= 0 { bl = n.to_u64() } } }
+                        else if kv.key == "symbol" { if kv.val is .Str(s) { sym = s.clone() } }
+                        else if kv.key == "kind" { if kv.val is .Str(s) { kind = s.clone() } }
+                    }
+                    if !bf.is_empty() {
+                        out.push(SourceMapEntry {
+                            rust_file: rf,
+                            rust_line: rl,
+                            blood_file: bf,
+                            blood_line: bl,
+                            symbol: sym,
+                            kind: kind,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ws_parse_blood_loc_tail(line: str) -> (str, u64) {
+    let ap = line.find(" at ") catch { NotFound { .. } => return ("", 0) }
+    let tail_v: view str = line[(ap + 4)..line.len()]
+    let tail = tail_v.trim()
+    let sp = tail.find(" ") catch { NotFound { .. } => tail.len() }
+    let loc_v: view str = tail[0..sp]
+    let loc = loc_v.trim()
+    let c1 = loc.find(":") catch { NotFound { .. } => return (loc.clone(), 0) }
+    let fp_v: view str = loc[0..c1]
+    let rest_v: view str = loc[(c1 + 1)..loc.len()]
+    let c2 = rest_v.find(":") catch { NotFound { .. } => rest_v.len() }
+    let ln_v: view str = rest_v[0..c2]
+    let ln = std.num.parse_u64(ln_v.to_owned()) catch { _ => 0 }
+    (fp_v.to_owned(), ln)
+}
+
+pub fn diagnose_check_output(out_dir: str, check_ok: bool, check_output: str, sourcemap_json: str, max_clusters: u64) -> DiagReport {
+    let sm = ws_parse_sourcemap_entries(sourcemap_json)
+    let cluster_map = Map.new<str, u64>()
+    let clusters: Vec<DiagCluster> = []
+    let total_diags: u64 = 0
+    let lines = check_output.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.starts_with("[") { continue }
+        let rb = t.find("]") catch { NotFound { .. } => continue }
+        let ph_v: view str = t[1..rb]
+        let phase = ph_v.trim()
+        let after_v: view str = t[(rb + 1)..t.len()]
+        let after = after_v.trim()
+        let code = ""
+        let msg = ""
+        if after.starts_with("rejected ") {
+            let r_v: view str = after[9..after.len()]
+            let cp = r_v.find(":") catch { NotFound { .. } => continue }
+            let cv: view str = r_v[0..cp]
+            code = cv.trim()
+            let mv: view str = r_v[(cp + 1)..r_v.len()]
+            msg = mv.trim()
+        } else if after.starts_with("unsupported construct:") {
+            let r_v: view str = after[22..after.len()]
+            code = "unsupported"
+            msg = r_v.trim()
+        } else {
+            continue
+        }
+        total_diags += 1
+        let sym = ws_diag_extract_symbol(msg)
+        let fcat = ws_diag_fix_category(code, msg)
+        let (bf, bl) = ws_parse_blood_loc_tail(msg)
+        let bloc = if !bf.is_empty() { "${bf}:${bl}" } else { "" }
+        let rloc = if !bf.is_empty() && bl > 0 { ws_diag_lookup_rust_loc(sm, bf, bl) } else { "" }
+        let key = "${phase}|${code}|${sym}"
+        if cluster_map.get_view(key) is .Some(idx) {
+            clusters[idx].count += 1
+            if !bloc.is_empty() && clusters[idx].blood_locs.len() < 3 && !clusters[idx].blood_locs.contains(bloc) {
+                clusters[idx].blood_locs.push(bloc)
+            }
+            if !rloc.is_empty() && clusters[idx].rust_locs.len() < 3 && !clusters[idx].rust_locs.contains(rloc) {
+                clusters[idx].rust_locs.push(rloc)
+            }
+        } else {
+            let bls: Vec<str> = if !bloc.is_empty() { [bloc] } else { [] }
+            let rls: Vec<str> = if !rloc.is_empty() { [rloc] } else { [] }
+            let new_idx = clusters.len()
+            cluster_map.insert(key, new_idx)
+            clusters.push(DiagCluster {
+                phase: phase,
+                code: code,
+                symbol: sym,
+                fix_category: fcat,
+                count: 1,
+                sample_message: msg,
+                blood_locs: bls,
+                rust_locs: rls,
+            })
+        }
+    }
+    // Sort descending by count, then symbol for determinism via index permutation (zero-copy).
+    let order: Vec<u64> = []
+    for i in 0..clusters.len() { order.push(i) }
+    for i in 0..order.len() {
+        for j in (i + 1)..order.len() {
+            let ai = order[i]
+            let aj = order[j]
+            if clusters[aj].count > clusters[ai].count
+                || (clusters[aj].count == clusters[ai].count && clusters[aj].symbol < clusters[ai].symbol)
+            {
+                order[i] = aj
+                order[j] = ai
+            }
+        }
+    }
+    let total_clusters = clusters.len()
+    let cap = if max_clusters == 0 { total_clusters } else { max_clusters }
+    let kept: Vec<DiagCluster> = []
+    for oi in 0..order.len() {
+        if oi >= cap { break }
+        let c = clusters[order[oi]]
+        let bls: Vec<str> = []
+        for bi in 0..c.blood_locs.len() { bls.push(c.blood_locs[bi].clone()) }
+        let rls: Vec<str> = []
+        for ri in 0..c.rust_locs.len() { rls.push(c.rust_locs[ri].clone()) }
+        kept.push(DiagCluster {
+            phase: c.phase.clone(),
+            code: c.code.clone(),
+            symbol: c.symbol.clone(),
+            fix_category: c.fix_category.clone(),
+            count: c.count,
+            sample_message: c.sample_message.clone(),
+            blood_locs: bls,
+            rust_locs: rls,
+        })
+    }
+    let omitted = if total_clusters > kept.len() { total_clusters - kept.len() } else { 0 }
+    DiagReport {
+        out_dir: out_dir.clone(),
+        check_ok: check_ok,
+        total_diagnostics: total_diags,
+        cluster_count: total_clusters,
+        omitted_clusters: omitted,
+        clusters: kept,
+    }
+}
+
+pub fn run_diagnose(out_dir: str, blood_bin: str, max_clusters: u64) -> DiagReport needs { std.sys.Fs, std.sys.Process } {
+    let (ok, msg) = ws_run_blood_check(out_dir, blood_bin)
+    let sm_path = std.path.join(out_dir, "sourcemap.json")
+    let sm_json = std.sys.Fs.read_text(sm_path) catch { _ => "" }
+    diagnose_check_output(out_dir, ok, msg, sm_json, max_clusters)
+}
+
+pub fn format_diagnose_json(d: DiagReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"schema_version\":2,\"out_dir\":")
+    ws_escape_json_into(mut out, d.out_dir)
+    out.push_str(",\"check_ok\":")
+    out.push_str(if d.check_ok { "true" } else { "false" })
+    out.push_str(",\"total_diagnostics\":")
+    out.push_u64(d.total_diagnostics)
+    out.push_str(",\"cluster_count\":")
+    out.push_u64(d.cluster_count)
+    out.push_str(",\"omitted_clusters\":")
+    out.push_u64(d.omitted_clusters)
+    out.push_str(",\"clusters\":[")
+    for i in 0..d.clusters.len() {
+        if i > 0 { out.push_str(",") }
+        let c = d.clusters[i]
+        out.push_str("{\"phase\":")
+        ws_escape_json_into(mut out, c.phase)
+        out.push_str(",\"code\":")
+        ws_escape_json_into(mut out, c.code)
+        out.push_str(",\"symbol\":")
+        ws_escape_json_into(mut out, c.symbol)
+        out.push_str(",\"fix_category\":")
+        ws_escape_json_into(mut out, c.fix_category)
+        out.push_str(",\"count\":")
+        out.push_u64(c.count)
+        out.push_str(",\"blood_locs\":[")
+        for bi in 0..c.blood_locs.len() { if bi > 0 { out.push_str(",") }; ws_escape_json_into(mut out, c.blood_locs[bi]) }
+        out.push_str("],\"rust_locs\":[")
+        for ri in 0..c.rust_locs.len() { if ri > 0 { out.push_str(",") }; ws_escape_json_into(mut out, c.rust_locs[ri]) }
+        out.push_str("]}")
+    }
+    out.push_str("]}\n")
+    ws_bytes_str(move out)
+}
+
+pub fn format_diagnose_text(d: DiagReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let st = if d.check_ok { "ok" } else { "fail" }
+    out.push_str("diagnose (${st}): ${d.total_diagnostics} diagnostic(s), ${d.cluster_count} cluster(s) (omitted=${d.omitted_clusters})\n")
+    for i in 0..d.clusters.len() {
+        let c = d.clusters[i]
+        let rinfo = if !c.rust_locs.is_empty() { " <- ${c.rust_locs[0]}" } else { "" }
+        out.push_str("  ${c.count}x [${c.phase}:${c.code}] ${c.symbol} (${c.fix_category})${rinfo}\n")
+    }
+    ws_bytes_str(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Agent-First `2blood spec validate`
+// ---------------------------------------------------------------------------
+
+pub fn run_spec_validate(
+    blood_bin: str,
+    blood_spec_path: str,
+    rust_spec_path: str,
+    rules_path: str,
+    as_json: bool,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (bspec, rspec, overlay, serr) = ws_load_active_specs(blood_spec_path, rust_spec_path, rules_path)
+    if !serr.is_empty() {
+        let msg = if as_json { "{\"schema_version\":2,\"ok\":false,\"error\":\"${serr}\"}" } else { "spec validate error: ${serr}" }
+        return (false, msg)
+    }
+    let merged = merge_overlay_rules(rspec, overlay)
+    let bin = if blood_bin.trim().is_empty() { "blood" } else { blood_bin.trim() }
+    let vcmd = std.sys.command(bin)
+    vcmd.args = ["--version"]
+    let detected_ver = try {
+        let vres = std.sys.Process.run(vcmd)?
+        vres.stdout.trim()
+    } catch {
+        _ => ""
+    }
+    let tmp = std.r#test.TempDir.with_prefix("2blood_spec_probe_") catch {
+        _ => return (false, if as_json { "{\"schema_version\":2,\"ok\":false,\"error\":\"tempdir failed\"}" } else { "spec validate error: tempdir failed" })
+    }
+    let pdir = tmp.path()
+    let psrc_dir = std.path.join(pdir, "src")
+    let _ = std.sys.Fs.make_dir_all(psrc_dir) catch { _ => () }
+    let pkg_txt = ws_emit_package_blood_for_spec("spec_probe", "0.1.0", [], true, bspec, [], [])
+    let probe_src = generate_blood_probe_source(bspec, merged)
+    let _ = std.sys.write_text(std.path.join(pdir, "package.blood"), pkg_txt) catch { _ => () }
+    let _ = std.sys.write_text(std.path.join(psrc_dir, "lib.blood"), probe_src) catch { _ => () }
+    let (ok, check_out) = ws_run_blood_check(pdir, bin)
+    let _ = tmp.close() catch { _ => () }
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"schema_version\":2,\"ok\":")
+        out.push_str(if ok { "true" } else { "false" })
+        out.push_str(",\"spec_blood_version\":")
+        ws_escape_json_into(mut out, active_blood_version(bspec))
+        out.push_str(",\"detected_blood_version\":")
+        ws_escape_json_into(mut out, detected_ver)
+        out.push_str(",\"type_map_count\":")
+        out.push_u64(merged.type_map.len())
+        out.push_str(",\"method_map_count\":")
+        out.push_u64(merged.method_map.len())
+        if !ok {
+            out.push_str(",\"error_output\":")
+            ws_escape_json_into(mut out, check_out)
+        }
+        out.push_str("}")
+        return (ok, ws_bytes_str(move out))
+    }
+    if ok {
+        (true, "spec validate ok: blood=${detected_ver} spec=${active_blood_version(bspec)} types=${merged.type_map.len()} methods=${merged.method_map.len()}")
+    } else {
+        (false, "spec validate fail: blood=${detected_ver} spec=${active_blood_version(bspec)}\n${check_out}")
+    }
 }

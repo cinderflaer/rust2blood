@@ -4637,20 +4637,27 @@ pub fn format_ffi_links_block(links: Vec<BridgeLinkSpec>) -> str {
     bridge_bytes_str(move out)
 }
 
-pub fn gen_package_blood_with_links(ns: str, symbols: Vec<str>, links: Vec<BridgeLinkSpec>) -> str {
+pub fn gen_package_blood_for_spec(ns: str, symbols: Vec<str>, links: Vec<BridgeLinkSpec>, blood_spec: BloodTargetSpec) -> str {
+    let ver = active_blood_version(blood_spec)
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("Package {\n    name: \"")
     out.push_str(ns)
-    out.push_str("\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n    ffi: Ffi {\n        symbols: ")
+    out.push_str("\"\n    version: \"0.1.0\"\n    toolchain: \"")
+    out.push_str(ver)
+    out.push_str("\"\n    ffi: Ffi {\n        symbols: ")
     push_blood_str_list(mut out, symbols)
     out.push_byte('\n')
-    if !links.is_empty() {
+    if !links.is_empty() && blood_spec.ffi_links_style == "links" {
         out.push_str("        ")
         out.push_str(format_ffi_links_block(links))
         out.push_byte('\n')
     }
     out.push_str("    }\n}\n")
     bridge_bytes_str(move out)
+}
+
+pub fn gen_package_blood_with_links(ns: str, symbols: Vec<str>, links: Vec<BridgeLinkSpec>) -> str {
+    gen_package_blood_for_spec(ns, symbols, links, default_blood_spec())
 }
 
 priv fn gen_package_blood(ns: str, symbols: Vec<str>) -> str {

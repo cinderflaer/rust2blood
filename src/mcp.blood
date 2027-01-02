@@ -1,0 +1,583 @@
+namespace twoblood
+
+// Native Pure-Blood JSON-RPC 2.0 stdio MCP server for coding agents (`2blood mcp --stdio`).
+// Zero external dependencies; exposes 2blood_plan, 2blood_translate, 2blood_workspace,
+// 2blood_diagnose, 2blood_bridge, 2blood_verify, and 2blood_spec_validate.
+
+pub enum JsonVal {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<JsonVal>)
+    Obj(Vec<JsonKV>)
+}
+
+pub struct JsonKV {
+    pub key: str
+    pub val: JsonVal
+}
+
+priv struct JsonParser {
+    src: str
+    pos: u64
+}
+
+priv fn jp_skip_ws(mut p: JsonParser) {
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jp_hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_i64() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_i64() }
+    -1
+}
+
+priv fn jp_parse_str(mut p: JsonParser) -> Result<str, str> {
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != '"' {
+        return .Err("expected '\"'")
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.with_capacity(32)
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == '"' {
+            p.pos += 1
+            let s = out.to_str() catch { std.Malformed { .. } => return .Err("invalid UTF-8 in string") }
+            return .Ok(s)
+        }
+        if b == '\\' {
+            p.pos += 1
+            if p.pos >= n { return .Err("unterminated escape") }
+            let e = p.src.byte(p.pos)
+            p.pos += 1
+            if e == '"' { out.push_byte('"') }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8) }
+            else if e == 'f' { out.push_byte(12) }
+            else if e == 'n' { out.push_byte('\n') }
+            else if e == 'r' { out.push_byte('\r') }
+            else if e == 't' { out.push_byte('\t') }
+            else if e == 'u' {
+                if p.pos + 4 > n { return .Err("truncated \\u escape") }
+                let cp: i64 = 0
+                for k in 0..4 {
+                    let hv = jp_hex_val(p.src.byte(p.pos + k))
+                    if hv < 0 { return .Err("invalid hex in \\u escape") }
+                    cp = cp * 16 + hv
+                }
+                p.pos += 4
+                if cp < 128 {
+                    out.push_byte(cp.to_u8())
+                } else if cp < 2048 {
+                    out.push_byte((0xC0 | (cp >> 6)).to_u8())
+                    out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+                } else {
+                    out.push_byte((0xE0 | (cp >> 12)).to_u8())
+                    out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                    out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+                }
+            } else {
+                out.push_byte(e)
+            }
+        } else {
+            out.push_byte(b)
+            p.pos += 1
+        }
+    }
+    .Err("unterminated string")
+}
+
+priv fn jp_match_lit(mut p: JsonParser, lit: str) -> bool {
+    let m = lit.len()
+    if p.pos + m > p.src.len() { return false }
+    for k in 0..m {
+        if p.src.byte(p.pos + k) != lit.byte(k) { return false }
+    }
+    p.pos += m
+    true
+}
+
+priv fn jp_parse_num(mut p: JsonParser) -> Result<i64, str> {
+    let start = p.pos
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '-' {
+        p.pos += 1
+    }
+    let digits_start = p.pos
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b >= '0' && b <= '9' { p.pos += 1 } else { break }
+    }
+    if p.pos == digits_start {
+        return .Err("expected number")
+    }
+    let int_end = p.pos
+    // Consume optional fraction/exponent for valid JSON numbers.
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '.' {
+        p.pos += 1
+        while p.pos < p.src.len() && p.src.byte(p.pos) >= '0' && p.src.byte(p.pos) <= '9' {
+            p.pos += 1
+        }
+    }
+    if p.pos < p.src.len() && (p.src.byte(p.pos) == 'e' || p.src.byte(p.pos) == 'E') {
+        p.pos += 1
+        if p.pos < p.src.len() && (p.src.byte(p.pos) == '+' || p.src.byte(p.pos) == '-') {
+            p.pos += 1
+        }
+        while p.pos < p.src.len() && p.src.byte(p.pos) >= '0' && p.src.byte(p.pos) <= '9' {
+            p.pos += 1
+        }
+    }
+    let iv: view str = p.src[start..int_end]
+    let val = std.num.parse_i64(iv.to_owned()) catch {
+        _ => return .Err("number out of i64 range")
+    }
+    .Ok(val)
+}
+
+priv fn jp_parse_val(mut p: JsonParser, depth: u32) -> Result<JsonVal, str> {
+    if depth > 64 { return .Err("JSON nesting too deep") }
+    jp_skip_ws(mut p)
+    if p.pos >= p.src.len() { return .Err("unexpected EOF") }
+    let b = p.src.byte(p.pos)
+    if b == 'n' {
+        if jp_match_lit(mut p, "null") { return .Ok(.Null) }
+        return .Err("invalid literal")
+    }
+    if b == 't' {
+        if jp_match_lit(mut p, "true") { return .Ok(.Bool(true)) }
+        return .Err("invalid literal")
+    }
+    if b == 'f' {
+        if jp_match_lit(mut p, "false") { return .Ok(.Bool(false)) }
+        return .Err("invalid literal")
+    }
+    if b == '"' {
+        let s = jp_parse_str(mut p)?
+        return .Ok(.Str(s))
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let n = jp_parse_num(mut p)?
+        return .Ok(.Num(n))
+    }
+    if b == '[' {
+        p.pos += 1
+        let items: Vec<JsonVal> = []
+        jp_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == ']' {
+            p.pos += 1
+            return .Ok(.Arr(items))
+        }
+        loop {
+            let v = jp_parse_val(mut p, depth + 1)?
+            items.push(v)
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() { return .Err("unterminated array") }
+            let sep = p.src.byte(p.pos)
+            if sep == ',' {
+                p.pos += 1
+            } else if sep == ']' {
+                p.pos += 1
+                return .Ok(.Arr(items))
+            } else {
+                return .Err("expected ',' or ']' in array")
+            }
+        }
+    }
+    if b == '{' {
+        p.pos += 1
+        let kvs: Vec<JsonKV> = []
+        jp_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == '}' {
+            p.pos += 1
+            return .Ok(.Obj(kvs))
+        }
+        loop {
+            jp_skip_ws(mut p)
+            let k = jp_parse_str(mut p)?
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() || p.src.byte(p.pos) != ':' {
+                return .Err("expected ':' after object key")
+            }
+            p.pos += 1
+            let v = jp_parse_val(mut p, depth + 1)?
+            kvs.push(JsonKV { key: k, val: v })
+            jp_skip_ws(mut p)
+            if p.pos >= p.src.len() { return .Err("unterminated object") }
+            let sep = p.src.byte(p.pos)
+            if sep == ',' {
+                p.pos += 1
+            } else if sep == '}' {
+                p.pos += 1
+                return .Ok(.Obj(kvs))
+            } else {
+                return .Err("expected ',' or '}' in object")
+            }
+        }
+    }
+    .Err("unexpected token in JSON")
+}
+
+pub fn parse_json_value(src: str) -> Result<JsonVal, str> {
+    let p = JsonParser { src: src.clone(), pos: 0 }
+    let v = jp_parse_val(mut p, 0)?
+    jp_skip_ws(mut p)
+    if p.pos != p.src.len() {
+        return .Err("trailing characters after JSON value")
+    }
+    .Ok(v)
+}
+
+priv fn json_val_to_raw(v: JsonVal) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => "${n}",
+        .Str(s) => {
+            let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+            ws_escape_json_into(mut out, s)
+            out.to_str() catch { std.Malformed { .. } => "\"\"" }
+        },
+        .Arr(_) => "null",
+        .Obj(_) => "null",
+    }
+}
+
+priv fn json_clone_val(v: JsonVal) -> JsonVal {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Num(n) => .Num(n),
+        .Str(s) => .Str(s.clone()),
+        .Arr(xs) => {
+            let out: Vec<JsonVal> = []
+            for i in 0..xs.len() { out.push(json_clone_val(xs[i])) }
+            .Arr(out)
+        },
+        .Obj(kvs) => {
+            let out: Vec<JsonKV> = []
+            for i in 0..kvs.len() {
+                out.push(JsonKV { key: kvs[i].key.clone(), val: json_clone_val(kvs[i].val) })
+            }
+            .Obj(out)
+        },
+    }
+}
+
+priv fn json_obj_get(kvs: Vec<JsonKV>, key: str) -> Option<JsonVal> {
+    for i in 0..kvs.len() {
+        if kvs[i].key == key {
+            return .Some(json_clone_val(kvs[i].val))
+        }
+    }
+    .None
+}
+
+priv fn json_arg_str(kvs: Vec<JsonKV>, key: str, fallback: str) -> str {
+    if json_obj_get(kvs, key) is .Some(v) {
+        if v is .Str(s) {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+priv fn json_arg_bool(kvs: Vec<JsonKV>, key: str, fallback: bool) -> bool {
+    if json_obj_get(kvs, key) is .Some(v) {
+        if v is .Bool(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+priv fn json_arg_u64(kvs: Vec<JsonKV>, key: str, fallback: u64) -> u64 {
+    if json_obj_get(kvs, key) is .Some(v) {
+        if v is .Num(n) {
+            if n >= 0 {
+                return n.to_u64()
+            }
+        }
+    }
+    fallback
+}
+
+priv fn mcp_wrap_result(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}\n"
+}
+
+priv fn mcp_wrap_error(id_raw: str, code: i64, msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 96)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    ws_escape_json_into(mut out, msg)
+    out.push_str("}}\n")
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn mcp_tool_text_result(id_raw: str, text: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    ws_escape_json_into(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("}")
+    let body = out.to_str() catch { std.Malformed { .. } => "{}" }
+    mcp_wrap_result(id_raw, body)
+}
+
+priv fn mcp_tools_list_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"tools\":[")
+    out.push_str("{\"name\":\"2blood_plan\",\"description\":\"Read-only topological crate/module DAG, parallel shard waves, missing deps, and complexity hotspots.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"features\":{\"type\":\"string\"},\"crates\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+    out.push_str("{\"name\":\"2blood_translate\",\"description\":\"Translate a single Rust source file into Blood.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"out_dir\":{\"type\":\"string\"},\"namespace\":{\"type\":\"string\"},\"package\":{\"type\":\"boolean\"},\"check\":{\"type\":\"boolean\"},\"strict\":{\"type\":\"boolean\"},\"blood_spec\":{\"type\":\"string\"},\"rust_spec\":{\"type\":\"string\"},\"rules\":{\"type\":\"string\"}},\"required\":[\"src\"]}},")
+    out.push_str("{\"name\":\"2blood_workspace\",\"description\":\"Translate a Rust crate or Cargo workspace into a Blood package/workspace with sourcemap.json.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"out_dir\":{\"type\":\"string\"},\"namespace\":{\"type\":\"string\"},\"check\":{\"type\":\"boolean\"},\"test\":{\"type\":\"boolean\"},\"strict\":{\"type\":\"boolean\"},\"features\":{\"type\":\"string\"},\"no_default_features\":{\"type\":\"boolean\"},\"crates\":{\"type\":\"string\"},\"integration_tests\":{\"type\":\"boolean\"},\"blood_bin\":{\"type\":\"string\"},\"blood_spec\":{\"type\":\"string\"},\"rust_spec\":{\"type\":\"string\"},\"rules\":{\"type\":\"string\"}},\"required\":[\"src\",\"out_dir\"]}},")
+    out.push_str("{\"name\":\"2blood_diagnose\",\"description\":\"Run blood check on translated output and return deduplicated error clusters joined with sourcemap.json.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\"},\"blood_bin\":{\"type\":\"string\"},\"max_clusters\":{\"type\":\"integer\"}},\"required\":[\"out_dir\"]}},")
+    out.push_str("{\"name\":\"2blood_bridge\",\"description\":\"Generate C-ABI bridge and multi-host bindings from a Rust/Blood source file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"out_dir\":{\"type\":\"string\"},\"namespace\":{\"type\":\"string\"},\"batch\":{\"type\":\"boolean\"},\"build\":{\"type\":\"boolean\"}},\"required\":[\"src\",\"out_dir\"]}},")
+    out.push_str("{\"name\":\"2blood_verify\",\"description\":\"Translate a Rust file and run differential verification against rustc.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"string\"},\"out_dir\":{\"type\":\"string\"},\"namespace\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"seed\":{\"type\":\"integer\"},\"edges\":{\"type\":\"boolean\"},\"bench\":{\"type\":\"boolean\"}},\"required\":[\"src\",\"out_dir\"]}},")
+    out.push_str("{\"name\":\"2blood_spec_validate\",\"description\":\"Validate active Blood/Rust spec tables against a target blood compiler binary.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"blood_bin\":{\"type\":\"string\"},\"blood_spec\":{\"type\":\"string\"},\"rust_spec\":{\"type\":\"string\"},\"rules\":{\"type\":\"string\"}}}}")
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"tools\":[]}" }
+}
+
+priv fn mcp_exec_tool(id_raw: str, name: str, args: Vec<JsonKV>) -> str needs { std.sys.Host, std.sys.Threads } {
+    if name == "2blood_plan" {
+        let path = json_arg_str(args, "path", "")
+        if path.is_empty() {
+            return mcp_tool_text_result(id_raw, "{\"error\":\"missing required argument 'path'\"}", true)
+        }
+        let ws_opts = WorkspaceOptions {
+            features: json_arg_str(args, "features", ""),
+            crates_filter: json_arg_str(args, "crates", ""),
+        }
+        let plan = run_plan(path, ws_opts) catch {
+            std.sys.IoError { .. } => return mcp_tool_text_result(id_raw, "{\"error\":\"io error reading path\"}", true)
+            std.Malformed { .. } => return mcp_tool_text_result(id_raw, "{\"error\":\"invalid UTF-8 in input\"}", true)
+        }
+        return mcp_tool_text_result(id_raw, format_plan_json(plan), false)
+    }
+    if name == "2blood_diagnose" {
+        let out_dir = json_arg_str(args, "out_dir", "")
+        if out_dir.is_empty() {
+            return mcp_tool_text_result(id_raw, "{\"error\":\"missing required argument 'out_dir'\"}", true)
+        }
+        let blood_bin = json_arg_str(args, "blood_bin", "blood")
+        let max_c = json_arg_u64(args, "max_clusters", 25)
+        let diag = run_diagnose(out_dir, blood_bin, max_c)
+        return mcp_tool_text_result(id_raw, format_diagnose_json(diag), false)
+    }
+    if name == "2blood_spec_validate" {
+        let blood_bin = json_arg_str(args, "blood_bin", "blood")
+        let bpath = json_arg_str(args, "blood_spec", "")
+        let rpath = json_arg_str(args, "rust_spec", "")
+        let rules_p = json_arg_str(args, "rules", "")
+        let (ok, rep) = run_spec_validate(blood_bin, bpath, rpath, rules_p, true)
+        return mcp_tool_text_result(id_raw, rep, !ok)
+    }
+    if name == "2blood_workspace" {
+        let src = json_arg_str(args, "src", "")
+        let out_dir = json_arg_str(args, "out_dir", "")
+        if src.is_empty() || out_dir.is_empty() {
+            return mcp_tool_text_result(id_raw, "{\"error\":\"missing required arguments 'src' and 'out_dir'\"}", true)
+        }
+        let ns = json_arg_str(args, "namespace", "baport")
+        let ws_opts = WorkspaceOptions {
+            namespace_name: ns.clone(),
+            namespace_explicit: ns != "baport",
+            check: json_arg_bool(args, "check", false),
+            run_tests: json_arg_bool(args, "test", false),
+            strict: json_arg_bool(args, "strict", false),
+            features: json_arg_str(args, "features", ""),
+            no_default_features: json_arg_bool(args, "no_default_features", false),
+            crates_filter: json_arg_str(args, "crates", ""),
+            integration_tests: json_arg_bool(args, "integration_tests", false),
+            blood_bin: json_arg_str(args, "blood_bin", "blood"),
+            blood_spec_path: json_arg_str(args, "blood_spec", ""),
+            rust_spec_path: json_arg_str(args, "rust_spec", ""),
+            rules_path: json_arg_str(args, "rules", ""),
+        }
+        let rep = run_workspace(src, out_dir, ws_opts) catch {
+            std.sys.IoError { .. } => return mcp_tool_text_result(id_raw, "{\"error\":\"workspace io error\"}", true)
+            std.Malformed { .. } => return mcp_tool_text_result(id_raw, "{\"error\":\"invalid UTF-8 in workspace\"}", true)
+        }
+        let is_err = (ws_opts.check && !rep.check_ok) || (ws_opts.run_tests && !rep.test_ok)
+        return mcp_tool_text_result(id_raw, format_workspace_report_json(rep), is_err)
+    }
+    if name == "2blood_translate" {
+        let src = json_arg_str(args, "src", "")
+        if src.is_empty() {
+            return mcp_tool_text_result(id_raw, "{\"error\":\"missing required argument 'src'\"}", true)
+        }
+        let cli_args: Vec<str> = ["translate", src, "--json"]
+        let out_dir = json_arg_str(args, "out_dir", "")
+        if !out_dir.is_empty() { cli_args.push(out_dir) }
+        let ns = json_arg_str(args, "namespace", "")
+        if !ns.is_empty() { cli_args.push("--namespace"); cli_args.push(ns) }
+        if json_arg_bool(args, "package", false) { cli_args.push("--package") }
+        if json_arg_bool(args, "check", false) { cli_args.push("--check") }
+        if json_arg_bool(args, "strict", false) { cli_args.push("--strict") }
+        let bsp = json_arg_str(args, "blood_spec", "")
+        if !bsp.is_empty() { cli_args.push("--blood-spec"); cli_args.push(bsp) }
+        let rsp = json_arg_str(args, "rust_spec", "")
+        if !rsp.is_empty() { cli_args.push("--rust-spec"); cli_args.push(rsp) }
+        let rp = json_arg_str(args, "rules", "")
+        if !rp.is_empty() { cli_args.push("--rules"); cli_args.push(rp) }
+        let (rc, text) = run_translate_captured(parse_cli_args(cli_args))
+        return mcp_tool_text_result(id_raw, text, rc != 0)
+    }
+    if name == "2blood_bridge" {
+        let src = json_arg_str(args, "src", "")
+        let out_dir = json_arg_str(args, "out_dir", "")
+        if src.is_empty() || out_dir.is_empty() {
+            return mcp_tool_text_result(id_raw, "{\"error\":\"missing required arguments 'src' and 'out_dir'\"}", true)
+        }
+        let cli_args: Vec<str> = ["bridge", src, out_dir.clone()]
+        let ns = json_arg_str(args, "namespace", "")
+        if !ns.is_empty() { cli_args.push("--namespace"); cli_args.push(ns) }
+        if json_arg_bool(args, "batch", false) { cli_args.push("--batch") }
+        if json_arg_bool(args, "build", false) { cli_args.push("--build") }
+        let rc = run_cli(cli_args)
+        let ok = rc == 0
+        let msg = if ok { "{\"ok\":true,\"out_dir\":\"${out_dir}\"}" } else { "{\"ok\":false,\"exit_code\":${rc}}" }
+        return mcp_tool_text_result(id_raw, msg, !ok)
+    }
+    if name == "2blood_verify" {
+        let src = json_arg_str(args, "src", "")
+        let out_dir = json_arg_str(args, "out_dir", "")
+        if src.is_empty() || out_dir.is_empty() {
+            return mcp_tool_text_result(id_raw, "{\"error\":\"missing required arguments 'src' and 'out_dir'\"}", true)
+        }
+        let cli_args: Vec<str> = ["translate", src, out_dir, "--verify", "--json"]
+        let ns = json_arg_str(args, "namespace", "")
+        if !ns.is_empty() { cli_args.push("--namespace"); cli_args.push(ns) }
+        let cnt = json_arg_u64(args, "count", 32)
+        cli_args.push("--count"); cli_args.push("${cnt}")
+        let seed = json_arg_u64(args, "seed", 42)
+        cli_args.push("--seed"); cli_args.push("${seed}")
+        if json_arg_bool(args, "edges", false) { cli_args.push("--edges") }
+        if json_arg_bool(args, "bench", false) { cli_args.push("--bench") }
+        let (rc, text) = run_translate_captured(parse_cli_args(cli_args))
+        return mcp_tool_text_result(id_raw, text, rc != 0)
+    }
+    mcp_wrap_error(id_raw, -32602, "unknown tool: ${name}")
+}
+
+pub fn mcp_handle_message(raw_json: str) -> str needs { std.sys.Host, std.sys.Threads } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let parsed = parse_json_value(trimmed)
+    let kvs: Vec<JsonKV> = match parsed {
+        .Ok(v) => match v {
+            .Obj(m) => m,
+            _ => return mcp_wrap_error("null", -32600, "invalid request: expected JSON object"),
+        },
+        .Err(msg) => return mcp_wrap_error("null", -32700, "parse error: ${msg}"),
+    }
+    let has_id = false
+    let id_raw = "null"
+    if json_obj_get(kvs, "id") is .Some(idv) {
+        has_id = true
+        id_raw = json_val_to_raw(idv)
+    }
+    let method = json_arg_str(kvs, "method", "")
+    if method.is_empty() {
+        if !has_id { return "" }
+        return mcp_wrap_error(id_raw, -32600, "missing method")
+    }
+    if method.starts_with("notifications/") {
+        return ""
+    }
+    if method == "initialize" {
+        let ver = cli_package_version()
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"2blood\",\"version\":\"${ver}\"}}"
+        return mcp_wrap_result(id_raw, res)
+    }
+    if method == "ping" {
+        return mcp_wrap_result(id_raw, "{}")
+    }
+    if method == "tools/list" {
+        return mcp_wrap_result(id_raw, mcp_tools_list_json())
+    }
+    if method == "tools/call" {
+        let params: Vec<JsonKV> = []
+        if json_obj_get(kvs, "params") is .Some(pv) {
+            if pv is .Obj(pm) {
+                params = pm
+            }
+        }
+        let tool_name = json_arg_str(params, "name", "")
+        if tool_name.is_empty() {
+            return mcp_wrap_error(id_raw, -32602, "missing tool name")
+        }
+        let args: Vec<JsonKV> = []
+        if json_obj_get(params, "arguments") is .Some(av) {
+            if av is .Obj(am) {
+                args = am
+            }
+        }
+        return mcp_exec_tool(id_raw, tool_name, args)
+    }
+    if !has_id {
+        return ""
+    }
+    mcp_wrap_error(id_raw, -32601, "method not found: ${method}")
+}
+
+pub fn run_mcp_stdio() -> u8 needs { std.sys.Host, std.sys.Threads } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let pending = ""
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => return 1
+        }
+        if n == 0 {
+            if !pending.trim().is_empty() {
+                let reply = mcp_handle_message(pending)
+                if !reply.is_empty() {
+                    std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of()) catch {
+                        std.sys.IoError { .. } => return 1
+                    }
+                }
+            }
+            return 0
+        }
+        let chunk = buf.to_str() catch {
+            std.Malformed { .. } => {
+                let err_reply = mcp_wrap_error("null", -32700, "invalid UTF-8 on stdin")
+                std.sys.Stdio.write_out(std.bytes.of_str(err_reply).view_of()) catch { _ => return 1 }
+                continue
+            }
+        }
+        pending.push(chunk)
+        loop {
+            let nl = pending.find("\n") catch { NotFound { .. } => break }
+            let line_v: view str = pending[0..nl]
+            let line = line_v.to_owned()
+            let rest_v: view str = pending[(nl + 1)..pending.len()]
+            pending = rest_v.to_owned()
+            let reply = mcp_handle_message(line)
+            if !reply.is_empty() {
+                std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of()) catch {
+                    std.sys.IoError { .. } => return 1
+                }
+            }
+        }
+    }
+}

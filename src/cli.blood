@@ -1,9 +1,17 @@
 namespace twoblood
 
-// CLI parser and command dispatcher for 2blood.
+// CLI parser, subcommand dispatcher, agent-first UX, and deterministic exit codes (0..5).
+// Exit codes:
+//   0 = success
+//   1 = CLI / config / IO error
+//   2 = Rust parse error (under --strict)
+//   3 = blocked items (under --strict)
+//   4 = blood check failed (or spec validate failed)
+//   5 = blood test or differential --verify failed
 
 pub struct CliArgs {
     pub command: str = ""
+    pub subcommand: str = ""
     pub src: str = ""
     pub out_dir: str = ""
     pub namespace_name: str = "baport"
@@ -23,9 +31,11 @@ pub struct CliArgs {
     pub no_tests: bool = false
     pub lib_only: bool = false
     pub no_docs: bool = false
+    pub integration_tests: bool = false
     pub count: u64 = 32
     pub seed: u64 = 42
     pub iters: u64 = 50
+    pub max_clusters: u64 = 25
     pub compiler: str = "rustc"
     pub jobs: u64 = 0
     pub vendor_dir: str = ""
@@ -36,53 +46,135 @@ pub struct CliArgs {
     pub cfg_flags: Vec<str> = []
     pub blood_bin: str = "blood"
     pub crates_filter: str = ""
+    pub blood_spec_path: str = ""
+    pub rust_spec_path: str = ""
+    pub rules_path: str = ""
+    pub spec_dump_rust: bool = false
+    pub mcp_stdio: bool = false
     pub show_help: bool = false
     pub show_version: bool = false
     pub error: str = ""
 }
 
+pub fn cli_package_version() -> str {
+    "0.2.1"
+}
+
 pub fn cli_version_text() -> str {
-    "2blood 0.2.1 (pure Blood v0.0.30)\n"
+    let bver = active_blood_version(default_blood_spec())
+    "2blood ${cli_package_version()} (pure Blood v${bver})\n"
+}
+
+pub fn cli_compute_exit_code(
+    parse_errors: u64,
+    blocked: u64,
+    strict: bool,
+    check_ran: bool,
+    check_ok: bool,
+    test_or_verify_ran: bool,
+    test_or_verify_ok: bool,
+) -> u8 {
+    if strict && parse_errors > 0 { return 2 }
+    if strict && blocked > 0 { return 3 }
+    if check_ran && !check_ok { return 4 }
+    if test_or_verify_ran && !test_or_verify_ok { return 5 }
+    0
+}
+
+pub fn cli_subcommand_help_text(cmd: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    if cmd == "plan" {
+        out.push_str("USAGE: 2blood plan <DIR_OR_CARGO_TOML_OR_FILE> [FLAGS]\n\n")
+        out.push_str("Read-only topological crate/module DAG, parallel shard waves, missing deps, and hotspots.\n\n")
+        out.push_str("FLAGS:\n")
+        out.push_str("  --features LIST         Comma-separated Cargo features\n")
+        out.push_str("  --no-default-features   Disable Cargo default features\n")
+        out.push_str("  --crates LIST           Filter workspace members\n")
+        out.push_str("  --json                  Emit schema_version 2 JSON report\n")
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if cmd == "diagnose" {
+        out.push_str("USAGE: 2blood diagnose <OUT_DIR> [FLAGS]\n\n")
+        out.push_str("Run blood check --all-errors and emit deduplicated error clusters joined with sourcemap.json.\n\n")
+        out.push_str("FLAGS:\n")
+        out.push_str("  --blood-bin PATH   Blood compiler binary (default: blood)\n")
+        out.push_str("  --max-clusters N   Cap returned error clusters (default: 25)\n")
+        out.push_str("  --json             Emit schema_version 2 JSON report\n")
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if cmd == "spec" {
+        out.push_str("USAGE:\n")
+        out.push_str("  2blood spec dump [--blood | --rust] [--blood-spec FILE] [--rust-spec FILE] [--rules FILE]\n")
+        out.push_str("  2blood spec validate [--blood-bin PATH] [--blood-spec FILE] [--rust-spec FILE] [--rules FILE] [--json]\n")
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if cmd == "mcp" {
+        out.push_str("USAGE: 2blood mcp --stdio\n\n")
+        out.push_str("Run native Pure-Blood JSON-RPC 2.0 MCP server over stdin/stdout.\n")
+        out.push_str("Tools: 2blood_plan, 2blood_translate, 2blood_workspace, 2blood_diagnose, 2blood_bridge, 2blood_verify, 2blood_spec_validate.\n")
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if cmd == "translate" {
+        out.push_str("USAGE: 2blood translate <SRC> [OUT_DIR] [FLAGS]\n\n")
+        out.push_str("Translate a single Rust source file into Blood (writes sourcemap.json when OUT_DIR is set).\n\n")
+        out.push_str("FLAGS:\n")
+        out.push_str("  --stdout, --namespace NS, --package, --check, --verify, --edges, --bench,\n")
+        out.push_str("  --bridge, --batch, --count N, --seed S, --compiler PATH, --blood-bin PATH,\n")
+        out.push_str("  --blood-spec FILE, --rust-spec FILE, --rules FILE, --strict, --no-tests, --no-docs, --json\n")
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if cmd == "workspace" {
+        out.push_str("USAGE: 2blood workspace <DIR_OR_CARGO_TOML> <OUT_DIR> [FLAGS]\n\n")
+        out.push_str("Translate a Rust crate or Cargo workspace into Blood (emits translation.json + sourcemap.json).\n\n")
+        out.push_str("FLAGS:\n")
+        out.push_str("  --namespace NS, --check, --test, --verify, --strict, --lib, --no-tests, --no-docs,\n")
+        out.push_str("  --integration-tests, --features LIST, --no-default-features, --crates LIST,\n")
+        out.push_str("  --vendor DIR, --cfg KEY[=VAL], --target-os OS, --target-arch ARCH,\n")
+        out.push_str("  --blood-bin PATH, --blood-spec FILE, --rust-spec FILE, --rules FILE, -j/--jobs N, --json\n")
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if cmd == "bridge" {
+        out.push_str("USAGE: 2blood bridge <SRC> <OUT_DIR> [--namespace NS] [--batch] [--build] [--blood-spec FILE]\n")
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    if cmd == "bench" {
+        out.push_str("USAGE: 2blood bench <SRC> [--iters N] [--namespace NS] [--no-tests] [--no-docs]\n")
+        return out.to_str() catch { std.Malformed { .. } => "" }
+    }
+    cli_help_text()
 }
 
 pub fn cli_help_text() -> str {
-    let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("2blood - Pure-Blood Rust-to-Blood transpiler\n\n")
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str("2blood - Pure-Blood agent-first Rust-to-Blood transpiler\n\n")
     out.push_str("USAGE:\n")
+    out.push_str("  2blood plan <DIR_OR_CARGO_TOML> [--features LIST] [--crates LIST] [--json]\n")
     out.push_str("  2blood translate <SRC> [OUT_DIR] [FLAGS]\n")
     out.push_str("  2blood workspace <DIR_OR_CARGO_TOML> <OUT_DIR> [FLAGS]\n")
+    out.push_str("  2blood diagnose <OUT_DIR> [--blood-bin PATH] [--max-clusters N] [--json]\n")
     out.push_str("  2blood bridge <SRC> <OUT_DIR> [--batch] [--build]\n")
+    out.push_str("  2blood spec dump [--blood | --rust] [--blood-spec FILE] [--rust-spec FILE]\n")
+    out.push_str("  2blood spec validate [--blood-bin PATH] [--blood-spec FILE] [--rust-spec FILE] [--json]\n")
+    out.push_str("  2blood mcp --stdio\n")
     out.push_str("  2blood bench <SRC> [--iters N]\n")
-    out.push_str("  2blood --version | --help\n\n")
-    out.push_str("FLAGS:\n")
-    out.push_str("  --stdout          Write transpiled Blood source to stdout\n")
-    out.push_str("  --namespace NS    Blood namespace name (default: baport)\n")
-    out.push_str("  --package         Emit package.blood alongside generated source\n")
-    out.push_str("  --bridge          Generate C-ABI bridge and multi-host bindings\n")
-    out.push_str("  --batch           Generate _batch ABI exports for unary numeric fns\n")
-    out.push_str("  --build           Build staticlib + cdylib with blood build --release\n")
-    out.push_str("  --verify          Run differential verification against rustc\n")
-    out.push_str("  --edges           Include MIN/MAX/INFINITY/NEG_INFINITY/-0.0 vectors\n")
-    out.push_str("  --count N         Samples per function for --verify (default: 32)\n")
-    out.push_str("  --seed S          PRNG seed for --verify (default: 42)\n")
-    out.push_str("  --bench           Benchmark Rust vs Blood native latency\n")
-    out.push_str("  --check           Run blood check on generated package\n")
-    out.push_str("  --test            Run blood test --all-reaching on generated workspace\n")
-    out.push_str("  --json            Emit machine-readable JSON report\n")
-    out.push_str("  --strict          Fail on unsupported constructs instead of stubbing\n")
-    out.push_str("  --no-tests        Omit translated #[test] functions\n")
-    out.push_str("  --no-docs         Omit doc comments\n")
-    out.push_str("  --iters N         Iterations for bench command (default: 50)\n")
-    out.push_str("  --compiler PATH   Rust compiler for --verify (default: rustc)\n")
-    out.push_str("  -j, --jobs N      Worker threads for workspace mode (default: 0 = auto)\n")
-    out.push_str("  --vendor DIR      Vendor directory of dependency crates for workspace mode\n")
-    out.push_str("  --features LIST   Comma-separated Cargo features to enable in workspace mode\n")
-    out.push_str("  --no-default-features  Disable Cargo default features in workspace mode\n")
-    out.push_str("  --cfg KEY[=VAL]   Enable custom #[cfg] predicate (repeatable)\n")
-    out.push_str("  --target-os OS    Target OS for #[cfg(target_os = ...)] (default: linux)\n")
-    out.push_str("  --target-arch A   Target arch for #[cfg(target_arch = ...)] (default: x86_64)\n")
-    out.push_str("  --blood-bin PATH  Blood compiler binary for --check/--test/--verify (default: blood)\n")
-    out.push_str("  --crates LIST     Comma-separated workspace members to emit in workspace mode\n")
+    out.push_str("  2blood <CMD> --help | --version | --help\n\n")
+    out.push_str("EXIT CODES:\n")
+    out.push_str("  0 ok   1 cli/config/io   2 parse error (--strict)   3 blocked (--strict)\n")
+    out.push_str("  4 blood check / spec validate failed   5 blood test / --verify failed\n\n")
+    out.push_str("KEY FLAGS:\n")
+    out.push_str("  --blood-spec FILE       Load custom Blood target spec TOML\n")
+    out.push_str("  --rust-spec FILE        Load custom Rust mapping spec TOML\n")
+    out.push_str("  --rules FILE            Apply declarative port-rules.toml overlay\n")
+    out.push_str("  --integration-tests     Translate Cargo tests/*.rs in workspace mode\n")
+    out.push_str("  --max-clusters N        Cap diagnose error clusters (default: 25)\n")
+    out.push_str("  --blood-bin PATH        Blood compiler binary (default: blood)\n")
+    out.push_str("  --features LIST         Comma-separated Cargo features\n")
+    out.push_str("  --no-default-features   Disable Cargo default features\n")
+    out.push_str("  --cfg KEY[=VAL]         Enable custom #[cfg] predicate (repeatable)\n")
+    out.push_str("  --target-os OS          Target OS (default: linux)\n")
+    out.push_str("  --target-arch A         Target arch (default: x86_64)\n")
+    out.push_str("  --crates LIST           Comma-separated workspace members\n")
+    out.push_str("  --check / --test / --verify / --strict / --json\n")
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
@@ -133,134 +225,101 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             parsed.lib_only = true
         } else if a == "--no-docs" {
             parsed.no_docs = true
+        } else if a == "--integration-tests" {
+            parsed.integration_tests = true
+        } else if a == "--blood" {
+            parsed.spec_dump_rust = false
+        } else if a == "--rust" {
+            parsed.spec_dump_rust = true
+        } else if a == "--stdio" {
+            parsed.mcp_stdio = true
         } else if a == "--namespace" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --namespace"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --namespace"; return parsed }
             i += 1
             parsed.namespace_name = args[i].clone()
             parsed.namespace_explicit = true
         } else if a == "--compiler" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --compiler"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --compiler"; return parsed }
             i += 1
             parsed.compiler = args[i].clone()
         } else if a == "--jobs" || a == "-j" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --jobs"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --jobs"; return parsed }
             i += 1
             let jn = std.num.parse_u64(args[i]) catch {
-                _ => {
-                    parsed.error = "invalid integer for --jobs"
-                    return parsed
-                }
+                _ => { parsed.error = "invalid integer for --jobs"; return parsed }
             }
             parsed.jobs = jn
         } else if a == "--vendor" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --vendor"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --vendor"; return parsed }
             i += 1
             parsed.vendor_dir = args[i].clone()
         } else if a == "--features" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --features"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --features"; return parsed }
             i += 1
             parsed.features = args[i].clone()
         } else if a == "--no-default-features" {
             parsed.no_default_features = true
         } else if a == "--cfg" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --cfg"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --cfg"; return parsed }
             i += 1
             parsed.cfg_flags.push(args[i].clone())
         } else if a == "--target-os" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --target-os"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --target-os"; return parsed }
             i += 1
             parsed.target_os = args[i].clone()
         } else if a == "--target-arch" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --target-arch"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --target-arch"; return parsed }
             i += 1
             parsed.target_arch = args[i].clone()
         } else if a == "--blood-bin" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --blood-bin"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --blood-bin"; return parsed }
             i += 1
             parsed.blood_bin = args[i].clone()
         } else if a == "--crates" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --crates"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --crates"; return parsed }
             i += 1
             parsed.crates_filter = args[i].clone()
-        } else if a == "--count" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --count"
-                return parsed
-            }
+        } else if a == "--blood-spec" {
+            if i + 1 >= args.len() { parsed.error = "missing value for --blood-spec"; return parsed }
+            i += 1
+            parsed.blood_spec_path = args[i].clone()
+        } else if a == "--rust-spec" {
+            if i + 1 >= args.len() { parsed.error = "missing value for --rust-spec"; return parsed }
+            i += 1
+            parsed.rust_spec_path = args[i].clone()
+        } else if a == "--rules" {
+            if i + 1 >= args.len() { parsed.error = "missing value for --rules"; return parsed }
+            i += 1
+            parsed.rules_path = args[i].clone()
+        } else if a == "--max-clusters" {
+            if i + 1 >= args.len() { parsed.error = "missing value for --max-clusters"; return parsed }
             i += 1
             let n = std.num.parse_u64(args[i]) catch {
-                std.Malformed { .. } => {
-                    parsed.error = "invalid integer for --count"
-                    return parsed
-                }
-                std.Overflow { .. } => {
-                    parsed.error = "overflow for --count"
-                    return parsed
-                }
+                _ => { parsed.error = "invalid integer for --max-clusters"; return parsed }
+            }
+            parsed.max_clusters = n
+        } else if a == "--count" {
+            if i + 1 >= args.len() { parsed.error = "missing value for --count"; return parsed }
+            i += 1
+            let n = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => { parsed.error = "invalid integer for --count"; return parsed }
+                std.Overflow { .. } => { parsed.error = "overflow for --count"; return parsed }
             }
             parsed.count = n
         } else if a == "--seed" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --seed"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --seed"; return parsed }
             i += 1
             let n = std.num.parse_u64(args[i]) catch {
-                std.Malformed { .. } => {
-                    parsed.error = "invalid integer for --seed"
-                    return parsed
-                }
-                std.Overflow { .. } => {
-                    parsed.error = "overflow for --seed"
-                    return parsed
-                }
+                std.Malformed { .. } => { parsed.error = "invalid integer for --seed"; return parsed }
+                std.Overflow { .. } => { parsed.error = "overflow for --seed"; return parsed }
             }
             parsed.seed = n
         } else if a == "--iters" {
-            if i + 1 >= args.len() {
-                parsed.error = "missing value for --iters"
-                return parsed
-            }
+            if i + 1 >= args.len() { parsed.error = "missing value for --iters"; return parsed }
             i += 1
             let n = std.num.parse_u64(args[i]) catch {
-                std.Malformed { .. } => {
-                    parsed.error = "invalid integer for --iters"
-                    return parsed
-                }
-                std.Overflow { .. } => {
-                    parsed.error = "overflow for --iters"
-                    return parsed
-                }
+                std.Malformed { .. } => { parsed.error = "invalid integer for --iters"; return parsed }
+                std.Overflow { .. } => { parsed.error = "overflow for --iters"; return parsed }
             }
             parsed.iters = n
         } else if a.starts_with("-") {
@@ -268,6 +327,8 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             return parsed
         } else if parsed.command.len() == 0 {
             parsed.command = a.clone()
+        } else if parsed.command == "spec" && parsed.subcommand.len() == 0 {
+            parsed.subcommand = a.clone()
         } else if parsed.src.len() == 0 {
             parsed.src = a.clone()
         } else if parsed.out_dir.len() == 0 {
@@ -280,6 +341,14 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
     }
     if parsed.command.len() == 0 {
         parsed.show_help = true
+    } else if parsed.command == "spec" {
+        if parsed.subcommand.is_empty() {
+            parsed.error = "spec requires subcommand 'dump' or 'validate'"
+        } else if parsed.subcommand != "dump" && parsed.subcommand != "validate" {
+            parsed.error = "unknown spec subcommand '${parsed.subcommand}' (expected 'dump' or 'validate')"
+        }
+    } else if parsed.command == "mcp" {
+        // --stdio is optional default when invoked as `2blood mcp --stdio`
     } else if parsed.src.len() == 0 {
         parsed.error = "missing <SRC> argument for command '${parsed.command}'"
     }
@@ -292,7 +361,7 @@ priv fn cli_write_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } 
 
 priv fn format_translate_json(res: TranspileOutput, ns: str) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"namespace\": ")
+    out.push_str("{\"schema_version\": 2, \"namespace\": ")
     ws_escape_json_into(mut out, ns)
     out.push_str(", \"translated\": ")
     out.push_u64(res.translated_count)
@@ -306,187 +375,227 @@ priv fn format_translate_json(res: TranspileOutput, ns: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
+pub fn run_translate_captured(cfg: CliArgs) -> (u8, str) needs { std.sys.Host, std.sys.Threads } {
+    let (bspec, _rspec, overlay, spec_err) = ws_load_active_specs(cfg.blood_spec_path, cfg.rust_spec_path, cfg.rules_path)
+    if !spec_err.is_empty() {
+        return (1, "error: ${spec_err}")
+    }
+    let src = std.sys.Fs.read_text(cfg.src) catch {
+        std.sys.IoError { .. } => return (1, "error: failed to read ${cfg.src}")
+        std.Malformed { .. } => return (1, "error: input is not valid UTF-8")
+    }
+    let t_opts = TranspileOptions {
+        namespace_name: cfg.namespace_name.clone(),
+        emit_tests: !cfg.no_tests,
+        emit_docs: !cfg.no_docs,
+        strict: cfg.strict,
+    }
+    let src_copy = src.clone()
+    let src_dir = std.path.parent(cfg.src) catch { NotFound { .. } => "." }
+    let file_disabled = Set.new<str>()
+    if cfg.no_tests {
+        let _ = file_disabled.insert("__r2b_no_tests__")
+    }
+    ws_apply_cfg_overrides(cfg.target_os, cfg.target_arch, cfg.cfg_flags, mut file_disabled)
+    let enabled_feats = Set.new<str>()
+    if !cfg.features.is_empty() {
+        for fp in cfg.features.split(",") {
+            let ft = fp.trim()
+            if !ft.is_empty() {
+                let _ = enabled_feats.insert(ft)
+            }
+        }
+    }
+    ws_collect_toggled_off_features(src, enabled_feats, mut file_disabled)
+    let src_pre = ws_strip_disabled_features(src, file_disabled)
+    let src_exp = ws_expand_include_bytes(src_pre, cfg.src, src_dir)
+    let rust_for_map = src_exp.clone()
+    let out = transpile_source(move src_exp, t_opts)
+    if cfg.stdout_only || cfg.out_dir.len() == 0 {
+        let rc = cli_compute_exit_code(out.parse_errors.len(), out.blocked_count, cfg.strict, false, true, false, true)
+        let text = if cfg.json { format_translate_json(out, cfg.namespace_name) } else { out.code }
+        return (rc, text)
+    }
+    std.sys.Fs.make_dir_all(cfg.out_dir) catch {
+        std.sys.IoError { .. } => return (1, "error: failed to create ${cfg.out_dir}")
+    }
+    let ffi_syms = ws_scan_extern_c_symbols(rust_for_map)
+    let ffi_links = ws_collect_ffi_links(rust_for_map, overlay.ffi_links)
+    let blood_rel = "port.blood"
+    let verify_ran = false
+    let verify_ok = true
+    let verify_json = ""
+    if cfg.emit_bridge || cfg.do_verify {
+        let b_cfg = BridgeConfig {
+            namespace_name: cfg.namespace_name.clone(),
+            origin: cfg.src.clone(),
+            source_sha256: "",
+            batch: cfg.batch || cfg.do_bench,
+        }
+        let bundle = generate_bridge_bundle(src_copy, true, b_cfg) catch {
+            BridgeError { message } => return (1, "error: bridge failed: ${message}")
+        }
+        write_bridge_bundle(cfg.out_dir, bundle) catch {
+            std.sys.IoError { .. } => return (1, "error: failed to write bridge bundle")
+        }
+        std.sys.write_text(std.path.join(cfg.out_dir, "port.blood"), out.code) catch {
+            std.sys.IoError { .. } => return (1, "error: failed to write port.blood")
+        }
+        if cfg.do_verify {
+            verify_ran = true
+            let fns = parse_bridge_signatures(src_copy, true) catch {
+                BridgeError { message } => return (1, "error: ${message}")
+            }
+            let v_opts = VerifyOptions {
+                count: cfg.count,
+                seed: cfg.seed,
+                edges: cfg.edges,
+                bench: cfg.do_bench,
+                edition: "2024",
+                compiler: cfg.compiler.clone(),
+            }
+            let vres = run_verify(
+                cfg.out_dir,
+                cfg.namespace_name,
+                src_copy,
+                fns,
+                v_opts,
+                bundle.batch_fns,
+                "",
+                false,
+            ) catch {
+                BridgeError { message } => return (5, "error: verify failed: ${message}")
+                std.sys.IoError { .. } => return (1, "error: verify io failed")
+                std.sys.Nonzero { .. } => return (5, "error: verification command failed")
+            }
+            verify_ok = true
+            verify_json = "${vres.report_json}\n"
+        }
+    } else {
+        let out_file = if cfg.emit_package {
+            let pkg_src = ws_emit_package_blood_for_spec(cfg.namespace_name, "0.1.0", [], true, bspec, ffi_syms, ffi_links)
+            std.sys.write_text(std.path.join(cfg.out_dir, "package.blood"), pkg_src) catch {
+                std.sys.IoError { .. } => return (1, "error: failed to write package.blood")
+            }
+            std.sys.Fs.make_dir_all(std.path.join(cfg.out_dir, "src")) catch {
+                std.sys.IoError { .. } => return (1, "error: failed to create src dir")
+            }
+            blood_rel = "src/port.blood"
+            std.path.join(std.path.join(cfg.out_dir, "src"), "port.blood")
+        } else {
+            std.path.join(cfg.out_dir, "port.blood")
+        }
+        std.sys.write_text(out_file, out.code) catch {
+            std.sys.IoError { .. } => return (1, "error: failed to write ${out_file}")
+        }
+    }
+    let sm_entries = ws_build_file_sourcemap(cfg.src, rust_for_map, blood_rel, out.code)
+    let _ = std.sys.write_text(std.path.join(cfg.out_dir, "sourcemap.json"), format_sourcemap_json(sm_entries)) catch { _ => () }
+    let check_ran = false
+    let check_ok = true
+    let check_err = ""
+    if cfg.do_check {
+        check_ran = true
+        let (cok, cmsg) = ws_run_blood_check(cfg.out_dir, cfg.blood_bin)
+        check_ok = cok
+        if !cok {
+            check_err = "error: blood check failed\n${cmsg}\n"
+        }
+    }
+    let rc = cli_compute_exit_code(out.parse_errors.len(), out.blocked_count, cfg.strict, check_ran, check_ok, verify_ran, verify_ok)
+    if cfg.do_verify && cfg.json {
+        return (rc, verify_json)
+    }
+    if cfg.json {
+        return (rc, format_translate_json(out, cfg.namespace_name))
+    }
+    if !check_err.is_empty() {
+        return (rc, check_err)
+    }
+    (rc, "")
+}
+
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
     let cfg = parse_cli_args(args)
     if cfg.error.len() > 0 {
         std.sys.Stdio.eprintln("error: ${cfg.error}")
-        return 2
+        return 1
     }
     if cfg.show_version {
         cli_write_out(cli_version_text()) catch { std.sys.IoError { .. } => return 1 }
         return 0
     }
     if cfg.show_help {
-        cli_write_out(cli_help_text()) catch { std.sys.IoError { .. } => return 1 }
+        let help_txt = if cfg.command.is_empty() { cli_help_text() } else { cli_subcommand_help_text(cfg.command) }
+        cli_write_out(help_txt) catch { std.sys.IoError { .. } => return 1 }
         return 0
     }
 
-    if cfg.command == "translate" {
-        let src = std.sys.Fs.read_text(cfg.src) catch {
+    if cfg.command == "mcp" {
+        return run_mcp_stdio()
+    }
+
+    if cfg.command == "spec" {
+        if cfg.subcommand == "dump" {
+            let (bspec, rspec, overlay, spec_err) = ws_load_active_specs(cfg.blood_spec_path, cfg.rust_spec_path, cfg.rules_path)
+            if !spec_err.is_empty() {
+                std.sys.Stdio.eprintln("error: ${spec_err}")
+                return 1
+            }
+            let merged = merge_overlay_rules(rspec, overlay)
+            let dump = if cfg.spec_dump_rust { dump_rust_spec_toml(merged) } else { dump_blood_spec_toml(bspec) }
+            cli_write_out(dump) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let (ok, rep) = run_spec_validate(cfg.blood_bin, cfg.blood_spec_path, cfg.rust_spec_path, cfg.rules_path, cfg.json)
+        cli_write_out("${rep}\n") catch { std.sys.IoError { .. } => return 1 }
+        return if ok { 0 } else { 4 }
+    }
+
+    if cfg.command == "plan" {
+        let ws_opts = WorkspaceOptions {
+            features: cfg.features.clone(),
+            no_default_features: cfg.no_default_features,
+            crates_filter: cfg.crates_filter.clone(),
+        }
+        let plan = run_plan(cfg.src, ws_opts) catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("error: failed to read ${cfg.src}")
                 return 1
             }
             std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("error: input is not valid UTF-8")
+                std.sys.Stdio.eprintln("error: invalid UTF-8 in ${cfg.src}")
                 return 1
             }
         }
-        let t_opts = TranspileOptions {
-            namespace_name: cfg.namespace_name.clone(),
-            emit_tests: !cfg.no_tests,
-            emit_docs: !cfg.no_docs,
-            strict: cfg.strict,
-        }
-        let src_copy = src.clone()
-        let src_dir = std.path.parent(cfg.src) catch { NotFound { .. } => "." }
-        let file_disabled = Set.new<str>()
-        if cfg.no_tests {
-            let _ = file_disabled.insert("__r2b_no_tests__")
-        }
-        ws_apply_cfg_overrides(cfg.target_os, cfg.target_arch, cfg.cfg_flags, mut file_disabled)
-        let enabled_feats = Set.new<str>()
-        if !cfg.features.is_empty() {
-            for fp in cfg.features.split(",") {
-                let ft = fp.trim()
-                if !ft.is_empty() {
-                    let _ = enabled_feats.insert(ft)
-                }
-            }
-        }
-        ws_collect_toggled_off_features(src, enabled_feats, mut file_disabled)
-        let src_pre = ws_strip_disabled_features(src, file_disabled)
-        let src_exp = ws_expand_include_bytes(src_pre, cfg.src, src_dir)
-        let out = transpile_source(move src_exp, t_opts)
-        if cfg.stdout_only || cfg.out_dir.len() == 0 {
-            if cfg.json {
-                cli_write_out(format_translate_json(out, cfg.namespace_name)) catch {
-                    std.sys.IoError { .. } => return 1
-                }
+        let out_txt = if cfg.json { format_plan_json(plan) } else { format_plan_text(plan) }
+        cli_write_out(out_txt) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+
+    if cfg.command == "diagnose" {
+        let diag = run_diagnose(cfg.src, cfg.blood_bin, cfg.max_clusters)
+        let out_txt = if cfg.json { format_diagnose_json(diag) } else { format_diagnose_text(diag) }
+        cli_write_out(out_txt) catch { std.sys.IoError { .. } => return 1 }
+        return if diag.check_ok { 0 } else { 4 }
+    }
+
+    if cfg.command == "translate" {
+        let (rc, text) = run_translate_captured(cfg)
+        if !text.is_empty() {
+            if rc != 0 && !cfg.json {
+                std.sys.Stdio.eprintln(text.trim())
             } else {
-                cli_write_out(out.code) catch { std.sys.IoError { .. } => return 1 }
-            }
-            return if cfg.strict && (out.blocked_count > 0 || out.parse_errors.len() > 0) { 1 } else { 0 }
-        }
-        std.sys.Fs.make_dir_all(cfg.out_dir) catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("error: failed to create ${cfg.out_dir}")
-                return 1
+                cli_write_out(text) catch { std.sys.IoError { .. } => return 1 }
             }
         }
-        if cfg.emit_bridge || cfg.do_verify {
-            let b_cfg = BridgeConfig {
-                namespace_name: cfg.namespace_name.clone(),
-                origin: cfg.src.clone(),
-                source_sha256: "",
-                batch: cfg.batch || cfg.do_bench,
-            }
-            let bundle = generate_bridge_bundle(src_copy, true, b_cfg) catch {
-                BridgeError { message } => {
-                    std.sys.Stdio.eprintln("error: bridge failed: ${message}")
-                    return 1
-                }
-            }
-            write_bridge_bundle(cfg.out_dir, bundle) catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("error: failed to write bridge bundle")
-                    return 1
-                }
-            }
-            std.sys.write_text(std.path.join(cfg.out_dir, "port.blood"), out.code) catch {
-                std.sys.IoError { .. } => return 1
-            }
-            if cfg.do_verify {
-                let fns = parse_bridge_signatures(src_copy, true) catch {
-                    BridgeError { message } => {
-                        std.sys.Stdio.eprintln("error: ${message}")
-                        return 1
-                    }
-                }
-                let v_opts = VerifyOptions {
-                    count: cfg.count,
-                    seed: cfg.seed,
-                    edges: cfg.edges,
-                    bench: cfg.do_bench,
-                    edition: "2024",
-                    compiler: cfg.compiler.clone(),
-                }
-                let vres = run_verify(
-                    cfg.out_dir,
-                    cfg.namespace_name,
-                    src_copy,
-                    fns,
-                    v_opts,
-                    bundle.batch_fns,
-                    "",
-                    false,
-                ) catch {
-                    BridgeError { message } => {
-                        std.sys.Stdio.eprintln("error: verify failed: ${message}")
-                        return 1
-                    }
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("error: verify io failed")
-                        return 1
-                    }
-                    std.sys.Nonzero { .. } => {
-                        std.sys.Stdio.eprintln("error: verification command failed")
-                        return 1
-                    }
-                }
-                if cfg.json {
-                    cli_write_out("${vres.report_json}\n") catch { std.sys.IoError { .. } => return 1 }
-                }
-            }
-        } else {
-            let out_file = if cfg.emit_package {
-                let pkg_src = "Package {\n    name: \"${cfg.namespace_name}\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n}\n"
-                std.sys.write_text(std.path.join(cfg.out_dir, "package.blood"), pkg_src) catch {
-                    std.sys.IoError { .. } => return 1
-                }
-                std.sys.Fs.make_dir_all(std.path.join(cfg.out_dir, "src")) catch {
-                    std.sys.IoError { .. } => return 1
-                }
-                std.path.join(std.path.join(cfg.out_dir, "src"), "port.blood")
-            } else {
-                std.path.join(cfg.out_dir, "port.blood")
-            }
-            std.sys.write_text(out_file, out.code) catch {
-                std.sys.IoError { .. } => return 1
-            }
-        }
-        if cfg.do_check {
-            let cmd = std.sys.command(cfg.blood_bin)
-            cmd.args = ["--db", ".blood-db", "check", "--all-errors"]
-            cmd.cwd = cfg.out_dir
-            let _cr = std.sys.Process.run(cmd) catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("error: failed to run ${cfg.blood_bin} check")
-                    return 1
-                }
-                std.sys.Nonzero { output } => {
-                    std.sys.Stdio.eprintln("error: blood check failed")
-                    if !output.stderr.trim().is_empty() {
-                        std.sys.Stdio.eprintln(output.stderr.trim())
-                    } else if !output.stdout.trim().is_empty() {
-                        std.sys.Stdio.eprintln(output.stdout.trim())
-                    }
-                    return 1
-                }
-            }
-        }
-        if cfg.json && !cfg.do_verify {
-            cli_write_out(format_translate_json(out, cfg.namespace_name)) catch {
-                std.sys.IoError { .. } => return 1
-            }
-        }
-        return if cfg.strict && (out.blocked_count > 0 || out.parse_errors.len() > 0) { 1 } else { 0 }
+        return rc
     }
 
     if cfg.command == "bridge" {
         if cfg.out_dir.len() == 0 {
             std.sys.Stdio.eprintln("error: bridge requires <OUT_DIR>")
-            return 2
+            return 1
         }
         let is_rust = cfg.src.ends_with(".rs")
         let src = std.sys.Fs.read_text(cfg.src) catch {
@@ -526,7 +635,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
                 std.sys.IoError { .. } => return 1
                 std.sys.Nonzero { .. } => {
                     std.sys.Stdio.eprintln("error: blood build failed")
-                    return 1
+                    return 4
                 }
             }
         }
@@ -536,7 +645,12 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
     if cfg.command == "workspace" {
         if cfg.out_dir.len() == 0 {
             std.sys.Stdio.eprintln("error: workspace requires <OUT_DIR>")
-            return 2
+            return 1
+        }
+        let (_bspec, _rspec, _overlay, spec_err) = ws_load_active_specs(cfg.blood_spec_path, cfg.rust_spec_path, cfg.rules_path)
+        if !spec_err.is_empty() {
+            std.sys.Stdio.eprintln("error: ${spec_err}")
+            return 1
         }
         let ws_opts = WorkspaceOptions {
             namespace_name: cfg.namespace_name.clone(),
@@ -560,6 +674,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             cfg_flags: cfg.cfg_flags.clone(),
             blood_bin: cfg.blood_bin.clone(),
             crates_filter: cfg.crates_filter.clone(),
+            blood_spec_path: cfg.blood_spec_path.clone(),
+            rust_spec_path: cfg.rust_spec_path.clone(),
+            rules_path: cfg.rules_path.clone(),
+            integration_tests: cfg.integration_tests,
         }
         let report = run_workspace(cfg.src, cfg.out_dir, ws_opts) catch {
             std.sys.IoError { .. } => {
@@ -600,15 +718,20 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
         for fi in 0..report.files.len() {
             total_parse_errors += report.files[fi].parse_error_count
         }
-        let strict_fail = cfg.strict && (report.total_blocked > 0 || total_parse_errors > 0)
         let crates_nomatch = !cfg.crates_filter.trim().is_empty() && report.total_files == 0 && !report.check_ok
-        if crates_nomatch && !cfg.json && !report.check_output.trim().is_empty() {
-            std.sys.Stdio.eprintln("error: ${report.check_output.trim()}")
+        if crates_nomatch {
+            if !cfg.json && !report.check_output.trim().is_empty() {
+                std.sys.Stdio.eprintln("error: ${report.check_output.trim()}")
+            }
+            return 1
         }
+        let strict_fail = cfg.strict && (report.total_blocked > 0 || total_parse_errors > 0)
         if strict_fail && !cfg.json {
             std.sys.Stdio.eprintln("error: --strict failed (${report.total_blocked} blocked, ${total_parse_errors} parse errors)")
         }
-        return if strict_fail || crates_nomatch || (cfg.do_check && !report.check_ok) || (cfg.do_test && (!report.check_ok || !report.test_ok)) || (cfg.do_verify && (!report.check_ok || !report.verify_ok)) { 1 } else { 0 }
+        let tv_ran = cfg.do_test || cfg.do_verify
+        let tv_ok = (!cfg.do_test || report.test_ok) && (!cfg.do_verify || report.verify_ok)
+        return cli_compute_exit_code(total_parse_errors, report.total_blocked, cfg.strict, cfg.do_check, report.check_ok, tv_ran, tv_ok)
     }
 
     if cfg.command == "bench" {
@@ -657,5 +780,5 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
     }
 
     std.sys.Stdio.eprintln("error: unknown command '${cfg.command}'")
-    2
+    1
 }
