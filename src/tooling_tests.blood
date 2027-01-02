@@ -1935,29 +1935,14 @@ test "dedup_workspace_code drops duplicate trait methods and renames colliding t
     assert out_b.contains("test \"unit_b__same_name\"")
 }
 
-test "workspace unwraps cfg_if! macro to portable else fallback" {
-    let src = """
-    cfg_if::cfg_if! {
-        if #[cfg(target_arch = "x86_64")] {
-            mod pclmulqdq;
-            pub use self::pclmulqdq::State;
-        } else if #[cfg(target_arch = "aarch64")] {
-            mod aarch64;
-            pub use self::aarch64::State;
-        } else {
-            pub enum State {}
-            impl State {
-                pub fn new() -> Option<Self> { None }
-            }
-        }
-    }
-    """
-    let unwrapped = ws_unwrap_cfg_if_fallback(src)
-    assert unwrapped.contains("pub enum State {}")
-    assert !unwrapped.contains("pclmulqdq")
-    assert !unwrapped.contains("aarch64")
-    let mods = ws_extract_mod_decls(src)
-    assert mods.is_empty()
+test "workspace strips unavailable dev-dep items and reports count" {
+    let missing = Set.new<str>()
+    let _ = missing.insert("fake_dev")
+    let src = "#[cfg(test)]\nextern crate fake_dev;\nuse fake_dev::helper;\n#[test]\nfn t() { fake_dev::run(); }\npub fn keep() -> u32 { 1 }\n"
+    let (cleaned, skipped) = ws_strip_unavailable_dev_dep_blocks_counted(src, missing)
+    assert skipped == 3
+    assert !cleaned.contains("fake_dev")
+    assert cleaned.contains("pub fn keep() -> u32 { 1 }")
 }
 
 test "workspace strips #[cfg(feature = \"std\")] io adapters on no_std crates" {
@@ -2095,11 +2080,11 @@ test "e2e wave 10c combined no_std cfg_if optional feature assoc const and dev d
     provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave10c_combined"
         let in_dir = "${base}/crate"
-        let out_dir = "${base}/out"
+        let out_dir = "${base}/out_v2"
         std.sys.Fs.make_dir_all("${in_dir}/src/backend") catch { _ => {} }
         std.sys.write_text("${in_dir}/Cargo.toml", "[package]\nname = \"combo\"\nversion = \"0.1.0\"\n[features]\ndefault = [\"std\", \"extra\"]\nextra = [\"dep:missing-ext\"]\nstd = []\n[dependencies]\nmissing-ext = { version = \"1.0\", optional = true }\n[dev-dependencies]\nquickcheck = \"1.0\"\n") catch { _ => {} }
         std.sys.write_text("${in_dir}/src/lib.rs", "#![cfg_attr(not(feature = \"std\"), no_std)]\n#[cfg(feature = \"std\")]\nuse std::io::{self, BufRead};\n#[cfg(feature = \"extra\")]\npub mod extra;\npub mod backend;\npub const u64_MAX_LIM: u64 = 64;\npub fn cap() -> u64 { u128::MAX_LIM }\n#[cfg(feature = \"std\")]\npub fn read_all<R: BufRead>(_r: R) -> io::Result<u32> { Ok(0) }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok_cap() { assert_eq!(cap(), 64); }\n    quickcheck::quickcheck! {\n        fn qc_prop(x: u32) -> bool { x == x }\n    }\n}\n") catch { _ => {} }
-        std.sys.write_text("${in_dir}/src/backend/mod.rs", "cfg_if::cfg_if! {\n    if #[cfg(target_arch = \"aarch64\")] {\n        mod neon;\n    } else {\n        pub fn algo(x: u32) -> u32 { x + 1 }\n    }\n}\n") catch { _ => {} }
+        std.sys.write_text("${in_dir}/src/backend/mod.rs", "#[cfg(target_arch = \"aarch64\")]\nmod neon;\n#[cfg(not(target_arch = \"aarch64\"))]\npub fn algo(x: u32) -> u32 { x + 1 }\n") catch { _ => {} }
         std.sys.write_text("${in_dir}/src/backend/neon.rs", "pub fn broken_simd() { core::arch::aarch64::nope(); }\n") catch { _ => {} }
         std.sys.write_text("${in_dir}/src/extra.rs", "pub fn uses_ext() -> u32 { missing_ext::run() }\n") catch { _ => {} }
 
@@ -2109,6 +2094,7 @@ test "e2e wave 10c combined no_std cfg_if optional feature assoc const and dev d
             emit_tests: true,
         }) catch { _ => { assert false; return } }
         assert rep.total_files == 2
+        assert rep.skipped_dev_dep_items == 1
         assert rep.check_ok
     }
 }
@@ -3280,12 +3266,11 @@ test "e2e wave 51b bridge verify tuple3 scalar return" {
     }
 }
 
-test "wave 52b cfg_if qualified prefix and block comment resilience" {
-    let src = "::cfg_if::cfg_if! {\n    if #[cfg(target_arch = \"wasm32\")] {\n        /* ignored } brace */\n        pub fn f() -> u32 { 1 }\n    } else {\n        /* ok } brace */\n        pub fn f() -> u32 { 2 }\n    }\n}\n"
-    let out = ws_unwrap_cfg_if_fallback(src)
-    assert !out.contains("cfg_if")
-    assert !out.contains("::")
-    assert out.contains("pub fn f() -> u32 { 2 }")
+test "wave 52b ws_strip_disabled_features handles target_arch wasm32" {
+    let src = "#[cfg(target_arch = \"wasm32\")]\npub fn f_wasm() -> u32 { 1 }\n#[cfg(not(target_arch = \"wasm32\"))]\npub fn f_native() -> u32 { 2 }\n"
+    let out = ws_strip_disabled_features(src, Set.new<str>())
+    assert !out.contains("f_wasm")
+    assert out.contains("pub fn f_native() -> u32 { 2 }")
 }
 
 test "e2e wave 52b bridge verify unit enum param and return" {
@@ -5326,8 +5311,8 @@ test "issue 60 ws_rewrite_fn_mut_call_args multibyte utf8 boundary safety" {
     assert rw.contains("/* — é 日本語 */")
     assert rw.contains("é")
 
-    let cfg_src = "// — é 日本語\ncfg_if! { if #[cfg(all())] { pub fn ok() -> i32 { 1 } } }\n"
-    let unw = ws_unwrap_cfg_if_fallback(cfg_src)
+    let cfg_src = "// — é 日本語\n#[cfg(all())]\npub fn ok() -> i32 { 1 }\n"
+    let unw = ws_strip_disabled_features(cfg_src, Set.new<str>())
     assert unw.contains("pub fn ok()")
 }
 
@@ -5907,4 +5892,90 @@ test "issue 120 workspace skips non-rs files in src, path overrides, and cargo t
         }
         assert ok
     }
+}
+
+test "zone_d_cli_cfg_target_flags" {
+    let args: Vec<str> = [
+        "workspace",
+        "in_dir",
+        "out_dir",
+        "--target-os",
+        "macos",
+        "--target-arch",
+        "aarch64",
+        "--cfg",
+        "custom_flag",
+        "--cfg",
+        "backend=metal",
+    ]
+    let parsed = parse_cli_args(args)
+    assert parsed.error.is_empty()
+    assert parsed.command == "workspace"
+    assert parsed.target_os == "macos"
+    assert parsed.target_arch == "aarch64"
+    assert parsed.cfg_flags.len() == 2
+    assert parsed.cfg_flags[0] == "custom_flag"
+    assert parsed.cfg_flags[1] == "backend=metal"
+}
+
+test "zone_d_cfg_eval_target_and_custom_flags" {
+    let disabled = Set.new<str>()
+    let cfgs: Vec<str> = ["my_opt", "mode=fast", "debug_assertions"]
+    assert ws_eval_cfg_expr_with_target("target_os = \"macos\"", disabled, "macos", "aarch64", cfgs)
+    assert !ws_eval_cfg_expr_with_target("target_os = \"linux\"", disabled, "macos", "aarch64", cfgs)
+    assert ws_eval_cfg_expr_with_target("unix", disabled, "macos", "aarch64", cfgs)
+    assert !ws_eval_cfg_expr_with_target("windows", disabled, "macos", "aarch64", cfgs)
+    assert ws_eval_cfg_expr_with_target("target_arch = \"aarch64\"", disabled, "macos", "aarch64", cfgs)
+    assert ws_eval_cfg_expr_with_target("target_pointer_width = \"64\"", disabled, "macos", "aarch64", cfgs)
+    assert ws_eval_cfg_expr_with_target("target_pointer_width = \"32\"", disabled, "linux", "wasm32", [])
+    assert ws_eval_cfg_expr_with_target("target_family = \"wasm\"", disabled, "linux", "wasm32", [])
+    assert ws_eval_cfg_expr_with_target("all(my_opt, mode = \"fast\", debug_assertions)", disabled, "macos", "aarch64", cfgs)
+    assert !ws_eval_cfg_expr_with_target("mode = \"slow\"", disabled, "macos", "aarch64", cfgs)
+    assert !ws_eval_cfg_expr_with_target("debug_assertions", disabled, "linux", "x86_64", [])
+    assert ws_eval_cfg_expr_with_target("windows", disabled, "windows", "x86_64", [])
+    assert !ws_eval_cfg_expr_with_target("unix", disabled, "windows", "x86_64", [])
+}
+
+test "zone_d_macro_export_attr_detection" {
+    let src = "#[macro_export]\n/// docs\nmacro_rules! foo { () => {}; }\nmacro_rules! bar { () => {}; }\n"
+    let foo_pos = src.find("macro_rules! foo") catch { NotFound { .. } => 0 }
+    let bar_pos = src.find("macro_rules! bar") catch { NotFound { .. } => 0 }
+    assert ws_has_macro_export_attr(src, Span { start: foo_pos.to_u32(), end: (foo_pos + 30).to_u32() })
+    assert !ws_has_macro_export_attr(src, Span { start: bar_pos.to_u32(), end: (bar_pos + 30).to_u32() })
+}
+
+test "zone_d_local_enum_glob_expansion" {
+    let src = "pub enum Kind { Alpha, Beta { val: i32 } }\npub fn f(k: Kind) -> i32 {\n    use self::Kind::*;\n    match k {\n        Alpha => 1,\n        Beta { val } => val,\n    }\n}\npub fn g() -> str { \"Alpha\" }\n"
+    let ev = Map.new<str, Vec<str>>()
+    ev.insert("Kind", ["Alpha", "Beta"])
+    let out = ws_expand_local_enum_globs(src, ev)
+    assert out.contains("Kind::Alpha => 1")
+    assert out.contains("Kind::Beta { val } => val")
+    assert out.contains("let _ = 0") == false
+    // String literal outside the block must stay untouched
+    assert out.contains("\"Alpha\"")
+}
+
+test "zone_d_ffi_links_blood_v030" {
+    let links: Vec<BridgeLinkSpec> = [
+        BridgeLinkSpec {
+            target: "linux",
+            c_sources: ["csrc/native.c"],
+            c_flags: ["-std=c11"],
+            libs: ["m", "dl"],
+        },
+    ]
+    let pkg = gen_package_blood_with_links("demo_ffi", ["demo_*"], links)
+    assert pkg.contains("toolchain: \"0.0.30\"")
+    assert pkg.contains("ffi: Ffi {")
+    assert pkg.contains("links: [")
+    assert pkg.contains("target: \"linux\"")
+    assert pkg.contains("c_sources: [\"csrc/native.c\"]")
+    assert pkg.contains("c_flags: [\"-std=c11\"]")
+    assert pkg.contains("libs: [\"m\", \"dl\"]")
+    assert !pkg.contains("common:")
+    assert !pkg.contains("linux: Link")
+    let vpkg = ws_emit_verify_package_blood_with_links("demo_v", ["core_dep"], ["demo_*"], links)
+    assert vpkg.contains("links: [")
+    assert !vpkg.contains(".Some { value: Ffi")
 }

@@ -30,6 +30,9 @@ pub struct CliArgs {
     pub vendor_dir: str = ""
     pub features: str = ""
     pub no_default_features: bool = false
+    pub target_os: str = "linux"
+    pub target_arch: str = "x86_64"
+    pub cfg_flags: Vec<str> = []
     pub show_help: bool = false
     pub show_version: bool = false
     pub error: str = ""
@@ -72,6 +75,9 @@ pub fn cli_help_text() -> str {
     out.push_str("  --vendor DIR      Vendor directory of dependency crates for workspace mode\n")
     out.push_str("  --features LIST   Comma-separated Cargo features to enable in workspace mode\n")
     out.push_str("  --no-default-features  Disable Cargo default features in workspace mode\n")
+    out.push_str("  --cfg KEY[=VAL]   Enable custom #[cfg] predicate (repeatable)\n")
+    out.push_str("  --target-os OS    Target OS for #[cfg(target_os = ...)] (default: linux)\n")
+    out.push_str("  --target-arch A   Target arch for #[cfg(target_arch = ...)] (default: x86_64)\n")
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
@@ -165,6 +171,27 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             parsed.features = args[i].clone()
         } else if a == "--no-default-features" {
             parsed.no_default_features = true
+        } else if a == "--cfg" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --cfg"
+                return parsed
+            }
+            i += 1
+            parsed.cfg_flags.push(args[i].clone())
+        } else if a == "--target-os" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --target-os"
+                return parsed
+            }
+            i += 1
+            parsed.target_os = args[i].clone()
+        } else if a == "--target-arch" {
+            if i + 1 >= args.len() {
+                parsed.error = "missing value for --target-arch"
+                return parsed
+            }
+            i += 1
+            parsed.target_arch = args[i].clone()
         } else if a == "--count" {
             if i + 1 >= args.len() {
                 parsed.error = "missing value for --count"
@@ -297,6 +324,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
         if cfg.no_tests {
             let _ = file_disabled.insert("__r2b_no_tests__")
         }
+        ws_apply_cfg_overrides(cfg.target_os, cfg.target_arch, cfg.cfg_flags, mut file_disabled)
         let enabled_feats = Set.new<str>()
         if !cfg.features.is_empty() {
             for fp in cfg.features.split(",") {
@@ -307,7 +335,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             }
         }
         ws_collect_toggled_off_features(src, enabled_feats, mut file_disabled)
-        let src_pre = ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(src), file_disabled)
+        let src_pre = ws_strip_disabled_features(src, file_disabled)
         let src_exp = ws_expand_include_bytes(src_pre, cfg.src, src_dir)
         let out = transpile_source(move src_exp, t_opts)
         if cfg.stdout_only || cfg.out_dir.len() == 0 {
@@ -501,6 +529,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
             vendor_dir: cfg.vendor_dir.clone(),
             features: cfg.features.clone(),
             no_default_features: cfg.no_default_features,
+            target_os: cfg.target_os.clone(),
+            target_arch: cfg.target_arch.clone(),
+            cfg_flags: cfg.cfg_flags.clone(),
         }
         let report = run_workspace(cfg.src, cfg.out_dir, ws_opts) catch {
             std.sys.IoError { .. } => {
@@ -517,7 +548,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
                 std.sys.IoError { .. } => return 1
             }
         } else {
-            let summary = "workspace: ${report.total_files} files, ${report.total_translated} translated, ${report.total_blocked} blocked\n"
+            let summary = if report.skipped_dev_dep_items > 0 {
+                "workspace: ${report.total_files} files, ${report.total_translated} translated, ${report.total_blocked} blocked, ${report.skipped_dev_dep_items} skipped (missing dev-dep)\n"
+            } else {
+                "workspace: ${report.total_files} files, ${report.total_translated} translated, ${report.total_blocked} blocked\n"
+            }
             cli_write_out(summary) catch { std.sys.IoError { .. } => return 1 }
             if cfg.do_verify && !report.verify_ok && report.verify_output.len() > 0 {
                 std.sys.Stdio.eprintln("error: ${report.verify_output}")

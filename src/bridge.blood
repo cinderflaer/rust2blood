@@ -4586,21 +4586,76 @@ priv fn push_batch_export(mut out: std.bytes.Bytes, f: BridgeFn) {
     out.push_str("    src.len()\n}\n")
 }
 
-priv fn gen_package_blood(ns: str, symbols: Vec<str>) -> str {
+pub struct BridgeLinkSpec {
+    pub target: str = "linux"
+    pub c_sources: Vec<str> = []
+    pub c_flags: Vec<str> = []
+    pub libs: Vec<str> = []
+}
+
+priv fn push_blood_str_list(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_byte('"')
+        out.push_str(xs[i])
+        out.push_byte('"')
+    }
+    out.push_byte(']')
+}
+
+/// Formats Blood v0.0.30 `Ffi.links` entries (`links: [ Link { target: "...", ... } ]`).
+pub fn format_ffi_links_block(links: Vec<BridgeLinkSpec>) -> str {
+    if links.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("links: [\n")
+    for i in 0..links.len() {
+        let ln = links[i]
+        out.push_str("            Link {\n                target: \"")
+        out.push_str(ln.target)
+        out.push_str("\"\n")
+        if !ln.c_sources.is_empty() {
+            out.push_str("                c_sources: ")
+            push_blood_str_list(mut out, ln.c_sources)
+            out.push_byte('\n')
+        }
+        if !ln.c_flags.is_empty() {
+            out.push_str("                c_flags: ")
+            push_blood_str_list(mut out, ln.c_flags)
+            out.push_byte('\n')
+        }
+        if !ln.libs.is_empty() {
+            out.push_str("                libs: ")
+            push_blood_str_list(mut out, ln.libs)
+            out.push_byte('\n')
+        }
+        out.push_str("            }\n")
+    }
+    out.push_str("        ]")
+    bridge_bytes_str(move out)
+}
+
+pub fn gen_package_blood_with_links(ns: str, symbols: Vec<str>, links: Vec<BridgeLinkSpec>) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("Package {\n    name: \"")
     out.push_str(ns)
-    out.push_str("\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n    ffi: .Some { value: Ffi { symbols: [")
-    for i in 0..symbols.len() {
-        if i > 0 {
-            out.push_str(", ")
-        }
-        out.push_byte('"')
-        out.push_str(symbols[i])
-        out.push_byte('"')
+    out.push_str("\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n    ffi: Ffi {\n        symbols: ")
+    push_blood_str_list(mut out, symbols)
+    out.push_byte('\n')
+    if !links.is_empty() {
+        out.push_str("        ")
+        out.push_str(format_ffi_links_block(links))
+        out.push_byte('\n')
     }
-    out.push_str("] } }\n}\n")
+    out.push_str("    }\n}\n")
     bridge_bytes_str(move out)
+}
+
+priv fn gen_package_blood(ns: str, symbols: Vec<str>) -> str {
+    let empty_links: Vec<BridgeLinkSpec> = []
+    gen_package_blood_with_links(ns, symbols, empty_links)
 }
 
 priv fn gen_exports_blood(ns: str, fns: Vec<BridgeFn>, batch_fns: Vec<str>) -> str {

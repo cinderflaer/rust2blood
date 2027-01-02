@@ -22,6 +22,9 @@ pub struct WorkspaceOptions {
     pub vendor_dir: str = ""
     pub features: str = ""
     pub no_default_features: bool = false
+    pub target_os: str = "linux"
+    pub target_arch: str = "x86_64"
+    pub cfg_flags: Vec<str> = []
 }
 
 pub struct WorkspaceFileReport {
@@ -51,6 +54,7 @@ pub struct WorkspaceReport {
     pub verify_ran: bool = false
     pub verified_fns: u64 = 0
     pub verify_output: str = ""
+    pub skipped_dev_dep_items: u64 = 0
 }
 
 priv fn ws_write_text_fast(path: str, move text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -264,11 +268,78 @@ priv fn ws_extract_quoted_rhs(expr: str, key: str) -> str {
     res_v.trim()
 }
 
+priv fn ws_cfg_marker_val(disabled: Set<str>, prefix: str, default_val: str) -> str {
+    for item in disabled.items_view() {
+        if item.starts_with(prefix) && item.len() > prefix.len() {
+            let v: view str = item[prefix.len()..item.len()]
+            return v.to_owned()
+        }
+    }
+    default_val.clone()
+}
+
+/// Encodes `--target-os`, `--target-arch`, and `--cfg KEY[=VAL]` overrides into `disabled`.
+pub fn ws_apply_cfg_overrides(target_os: str, target_arch: str, cfg_flags: Vec<str>, mut disabled: Set<str>) {
+    let os = target_os.trim()
+    if !os.is_empty() {
+        let _ = disabled.insert("__cfg_os=${os}")
+    }
+    let arch = target_arch.trim()
+    if !arch.is_empty() {
+        let _ = disabled.insert("__cfg_arch=${arch}")
+    }
+    for i in 0..cfg_flags.len() {
+        let raw = cfg_flags[i].trim()
+        if raw.is_empty() { continue }
+        let eq = raw.find("=") catch { NotFound { .. } => raw.len() }
+        if eq < raw.len() {
+            let kv: view str = raw[0..eq]
+            let vv: view str = raw[(eq + 1)..raw.len()]
+            let k = kv.trim()
+            let v = vv.trim()
+            if !k.is_empty() {
+                let _ = disabled.insert("__cfg_kv=${k}=${v}")
+            }
+        } else {
+            let _ = disabled.insert("__cfg_on=${raw}")
+        }
+    }
+}
+
+priv fn ws_cfg_os_is_unix(os: str) -> bool {
+    os == "linux" || os == "macos" || os == "freebsd" || os == "openbsd" || os == "netbsd"
+        || os == "android" || os == "ios" || os == "dragonfly" || os == "solaris" || os == "illumos"
+}
+
+priv fn ws_cfg_arch_ptr_width(arch: str) -> str {
+    if arch == "x86" || arch == "arm" || arch == "wasm32" || arch == "mips" || arch == "powerpc" {
+        return "32"
+    }
+    "64"
+}
+
+pub fn ws_eval_cfg_expr_with_target(
+    raw_expr: str,
+    disabled: Set<str>,
+    target_os: str,
+    target_arch: str,
+    cfg_flags: Vec<str>,
+) -> bool {
+    let merged = Set.new<str>()
+    for d in disabled.items_view() {
+        let _ = merged.insert(d.clone())
+    }
+    ws_apply_cfg_overrides(target_os, target_arch, cfg_flags, mut merged)
+    ws_eval_cfg_expr(raw_expr, merged)
+}
+
 pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
     let e = raw_expr.trim()
     if e.is_empty() {
         return true
     }
+    let active_os = ws_cfg_marker_val(disabled, "__cfg_os=", "linux")
+    let active_arch = ws_cfg_marker_val(disabled, "__cfg_arch=", "x86_64")
     if e.starts_with("not(") && e.ends_with(")") && e.len() > 5 {
         let inner_v: view str = e[4..(e.len() - 1)]
         return !ws_eval_cfg_expr(inner_v.to_owned(), disabled)
@@ -305,46 +376,77 @@ pub fn ws_eval_cfg_expr(raw_expr: str, disabled: Set<str>) -> bool {
     if e.starts_with("target_arch") {
         let arch = ws_extract_quoted_rhs(e, "target_arch")
         if !arch.is_empty() {
-            return arch == "x86_64"
+            return arch == active_arch
         }
     }
     if e.starts_with("target_feature") {
         let tf = ws_extract_quoted_rhs(e, "target_feature")
         if !tf.is_empty() {
-            return false
+            return disabled.contains("__cfg_kv=target_feature=${tf}")
         }
     }
     if e.starts_with("target_os") {
         let os = ws_extract_quoted_rhs(e, "target_os")
         if !os.is_empty() {
-            return os == "linux"
+            return os == active_os
         }
     }
     if e.starts_with("target_endian") {
         let endian = ws_extract_quoted_rhs(e, "target_endian")
         if !endian.is_empty() {
-            return endian == "little"
+            let active_endian = ws_cfg_marker_val(disabled, "__cfg_kv=target_endian=", "little")
+            return endian == active_endian
         }
     }
     if e.starts_with("target_pointer_width") {
         let pw = ws_extract_quoted_rhs(e, "target_pointer_width")
         if !pw.is_empty() {
-            return pw == "64"
+            return pw == ws_cfg_arch_ptr_width(active_arch)
         }
     }
     if e.starts_with("target_family") {
         let fam = ws_extract_quoted_rhs(e, "target_family")
         if !fam.is_empty() {
-            return fam == "unix"
+            if fam == "unix" { return ws_cfg_os_is_unix(active_os) }
+            if fam == "windows" { return active_os == "windows" }
+            if fam == "wasm" { return active_arch == "wasm32" || active_arch == "wasm64" }
+            return false
         }
     }
     if e == "test" {
         return !disabled.contains("__r2b_no_tests__")
     }
-    if e == "windows" || e == "miri" || e == "doctest" {
-        return false
+    if e == "windows" {
+        return active_os == "windows"
     }
     if e == "unix" {
+        return ws_cfg_os_is_unix(active_os)
+    }
+    if e == "miri" || e == "doctest" {
+        return disabled.contains("__cfg_on=${e}")
+    }
+    if e == "debug_assertions" {
+        return disabled.contains("__cfg_on=debug_assertions")
+    }
+    let eq = e.find("=") catch { NotFound { .. } => e.len() }
+    if eq < e.len() {
+        let kv: view str = e[0..eq]
+        let key = kv.trim()
+        let val = ws_extract_quoted_rhs(e, key)
+        if !key.is_empty() && !val.is_empty() {
+            if disabled.contains("__cfg_kv=${key}=${val}") {
+                return true
+            }
+            let prefix = "__cfg_kv=${key}="
+            for item in disabled.items_view() {
+                if item.starts_with(prefix) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if disabled.contains("__cfg_on=${e}") {
         return true
     }
     true
@@ -377,8 +479,27 @@ priv fn ws_cfg_has_env_pred(cfg_inner: str) -> bool {
         || cfg_inner.contains("target_pointer_width")
         || cfg_inner.contains("target_family")
         || cfg_inner.contains("windows")
+        || cfg_inner.contains("unix")
         || cfg_inner.contains("miri")
         || cfg_inner.contains("doctest")
+        || cfg_inner.contains("debug_assertions")
+}
+
+priv fn ws_cfg_has_custom_override(cfg_inner: str, disabled: Set<str>) -> bool {
+    for item in disabled.items_view() {
+        if item.starts_with("__cfg_kv=") && item.len() > 9 {
+            let kv: view str = item[9..item.len()]
+            let kv_s = kv.to_owned()
+            let eq = kv_s.find("=") catch { NotFound { .. } => kv_s.len() }
+            if eq > 0 && eq < kv_s.len() {
+                let k: view str = kv_s[0..eq]
+                if cfg_inner.contains(k.to_owned()) {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn ws_cfg_close_pos(line: str) -> u64 {
@@ -502,9 +623,9 @@ priv fn ws_line_refs_dep(line: str, dep: str) -> bool {
     false
 }
 
-pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>) -> str {
+pub fn ws_strip_unavailable_dev_dep_blocks_counted(src: str, missing_dev_deps: Set<str>) -> (str, u64) {
     if missing_dev_deps.is_empty() {
-        return src.clone()
+        return (src.clone(), 0)
     }
     let hit_any = false
     for d in missing_dev_deps.items_view() {
@@ -514,10 +635,11 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
         }
     }
     if !hit_any {
-        return src.clone()
+        return (src.clone(), 0)
     }
     let lines = src.lines()
     let out = std.bytes.Bytes.with_capacity(src.len())
+    let skipped: u64 = 0
     let i: u64 = 0
     while i < lines.len() {
         let trim = lines[i].trim()
@@ -544,13 +666,13 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
                     }
                 }
                 if is_missing_extern {
+                    skipped += 1
                     i = j + 1
                     continue
                 }
             }
         }
-        // Drop `#[test]` functions whose body directly calls an unavailable `[dev-dependencies]` crate
-        // (e.g. `sha1-smol` `spray_and_pray` calling `rand::thread_rng()` / `openssl::...`).
+        // Drop `#[test]` functions whose body directly calls an unavailable `[dev-dependencies]` crate.
         if trim == "#[test]" {
             let j = i + 1
             while j < lines.len() {
@@ -584,6 +706,7 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
                     if saw_brace && depth <= 0 { break }
                 }
                 if refs_missing {
+                    skipped += 1
                     i = k
                     continue
                 }
@@ -599,6 +722,7 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
                 }
             }
             if is_miss {
+                skipped += 1
                 i += 1
                 continue
             }
@@ -614,6 +738,7 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
                     }
                 }
                 if matched_dep {
+                    skipped += 1
                     i += 1
                     continue
                 }
@@ -637,6 +762,7 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
                     k += 1
                     if saw_brace && depth <= 0 { break }
                 }
+                skipped += 1
                 i = k
                 continue
             }
@@ -645,7 +771,12 @@ pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>)
         out.push_byte('\n')
         i += 1
     }
-    ws_bytes_str(move out)
+    (ws_bytes_str(move out), skipped)
+}
+
+pub fn ws_strip_unavailable_dev_dep_blocks(src: str, missing_dev_deps: Set<str>) -> str {
+    let (cleaned, _skipped) = ws_strip_unavailable_dev_dep_blocks_counted(src, missing_dev_deps)
+    cleaned
 }
 
 priv fn ws_strip_toml_comment(line: str) -> str {
@@ -810,7 +941,7 @@ pub fn ws_parse_unavailable_features(cargo_toml: str, avail_deps: Set<str>) -> S
         }
     }
     // Cargo implicitly creates a feature for every `optional = true` dependency even when
-    // `[features]` does not declare `feat = ["dep:feat"]` (e.g. `sha1-smol` `serde`).
+    // `[features]` does not declare `feat = ["dep:feat"]`.
     for odep in optional_deps.items_view() {
         if !avail_deps.contains(odep) && odep != "default" && odep != "std" && odep != "alloc" {
             let _ = missing.insert(odep.clone())
@@ -1100,6 +1231,232 @@ priv fn ws_is_block_item_head(head: str) -> bool {
     false
 }
 
+/// Returns `true` when `#[macro_export]` appears on the macro item or its immediately preceding attributes.
+pub fn ws_has_macro_export_attr(src: str, span: Span) -> bool {
+    let raw = span_str(src, span)
+    if raw.contains("#[macro_export") {
+        return true
+    }
+    let start = span.start.to_u64()
+    if start == 0 {
+        return false
+    }
+    let scan_from: u64 = if start > 512 { start - 512 } else { 0 }
+    let prev_v: view str = src[scan_from..start]
+    let lines = prev_v.to_owned().lines()
+    let li = lines.len()
+    while li > 0 {
+        li -= 1
+        let t = lines[li].trim()
+        if t.is_empty() || t.starts_with("//") {
+            continue
+        }
+        if t.starts_with("#[") {
+            if t.contains("macro_export") {
+                return true
+            }
+            continue
+        }
+        break
+    }
+    false
+}
+
+priv fn ws_is_ident_char_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ws_extract_local_enum_glob_name(trimmed: str) -> str {
+    if !trimmed.starts_with("use ") || !trimmed.ends_with("::*;") {
+        return ""
+    }
+    let body_v: view str = trimmed[4..(trimmed.len() - 4)]
+    let body = body_v.trim()
+    if body.is_empty() || body.contains("{") {
+        return ""
+    }
+    let seg_start: u64 = 0
+    for i in 0..body.len() {
+        if body.byte(i) == ':' {
+            seg_start = i + 1
+        }
+    }
+    let last_v: view str = body[seg_start..body.len()]
+    let last = last_v.trim()
+    if last.is_empty() { return "" }
+    let b0 = last.byte(0)
+    if b0 >= 'A' && b0 <= 'Z' {
+        let ok = true
+        for ci in 1..last.len() {
+            if !ws_is_ident_char_byte(last.byte(ci)) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return last
+        }
+    }
+    ""
+}
+
+priv fn ws_rewrite_line_enum_variants(line: str, vmap: Map<str, str>) -> str {
+    if vmap.is_empty() { return line.clone() }
+    let n = line.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let i: u64 = 0
+    let in_str = false
+    let in_chr = false
+    while i < n {
+        let b = line.byte(i)
+        if !in_str && !in_chr && b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            let tail: view str = line[i..n]
+            out.push_str(tail)
+            break
+        }
+        if !in_chr && b == '"' {
+            in_str = !in_str
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if !in_str && b == '\'' && i + 1 < n {
+            if line.byte(i + 1) == '\\' && i + 3 < n && line.byte(i + 3) == '\'' {
+                let cv: view str = line[i..(i + 4)]
+                out.push_str(cv)
+                i += 4
+                continue
+            }
+            if i + 2 < n && line.byte(i + 2) == '\'' {
+                let cv: view str = line[i..(i + 3)]
+                out.push_str(cv)
+                i += 3
+                continue
+            }
+            // Lifetime token like `'a` — keep going without toggling char mode
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if in_str && b == '\\' && i + 1 < n {
+            out.push_byte(b)
+            out.push_byte(line.byte(i + 1))
+            i += 2
+            continue
+        }
+        if !in_str && !in_chr && ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_') {
+            let j = i
+            while j < n && ws_is_ident_char_byte(line.byte(j)) {
+                j += 1
+            }
+            let prev_is_qual = (i > 0 && (line.byte(i - 1) == '.' || line.byte(i - 1) == ':'))
+            let next_is_qual = (j < n && line.byte(j) == ':')
+            let word_v: view str = line[i..j]
+            let word = word_v.to_owned()
+            if !prev_is_qual && !next_is_qual && vmap.get_view(word) is .Some(ename) {
+                out.push_str(ename)
+                out.push_str("::")
+                out.push_str(word)
+            } else {
+                out.push_str(word)
+            }
+            i = j
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
+/// Expands function-local `use [self::|path::]Enum::*;` imports inside `{ ... }` blocks
+/// into qualified `Enum::Variant` references before parsing so bare enum variants resolve.
+pub fn ws_expand_local_enum_globs(src: str, enum_vars: Map<str, Vec<str>>) -> str {
+    if !src.contains("::*;") || enum_vars.is_empty() {
+        return src.clone()
+    }
+    let lines = src.lines()
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let depth: i64 = 0
+    let active_depths: Vec<i64> = []
+    let active_maps: Vec<Map<str, str>> = []
+    let merged = Map.new<str, str>()
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        let t = ln.trim()
+        let delta = ws_brace_delta(ln)
+        if depth > 0 {
+            let ename = ws_extract_local_enum_glob_name(t)
+            if !ename.is_empty() && enum_vars.get_view(ename) is .Some(vs) {
+                let lmap = Map.new<str, str>()
+                for vi in 0..vs.len() {
+                    let vn = vs[vi]
+                    if !vn.is_empty() {
+                        lmap.insert(vn.clone(), ename.clone())
+                        merged.insert(vn.clone(), ename.clone())
+                    }
+                }
+                active_depths.push(depth)
+                active_maps.push(lmap)
+                out.push_str(ln)
+                out.push_byte('\n')
+                depth += delta
+                continue
+            }
+        }
+        if !merged.is_empty() {
+            out.push_str(ws_rewrite_line_enum_variants(ln, merged))
+        } else {
+            out.push_str(ln)
+        }
+        out.push_byte('\n')
+        depth += delta
+        if depth < 0 { depth = 0 }
+        let popped = false
+        while !active_depths.is_empty() && active_depths[active_depths.len() - 1] > depth {
+            let _ = try { active_depths.pop()? }
+            let _ = try { active_maps.pop()? }
+            popped = true
+        }
+        if popped {
+            merged = Map.new<str, str>()
+            for mi in 0..active_maps.len() {
+                for (vk, ve) in active_maps[mi].entries() {
+                    merged.insert(vk.clone(), ve.clone())
+                }
+            }
+        }
+    }
+    ws_bytes_str(move out)
+}
+
+priv fn ws_collect_local_enum_vars_from_src(src: str, mut out: Map<str, Vec<str>>) {
+    let ast = parse_rust(src.clone())
+    for ii in 0..ast.root_items.len() {
+        let iid = ast.root_items[ii]
+        if iid.to_u64() >= ast.items.len() { continue }
+        if ast.items[iid.to_u64()].kind is .Enum(eid) && eid.to_u64() < ast.enums.len() {
+            let ed = ast.enums[eid.to_u64()]
+            let enm = span_str(ast.src, ed.name)
+            if enm.is_empty() { continue }
+            let vs: Vec<str> = []
+            for vi in 0..ed.variants.len.to_u64() {
+                let vidx = ed.variants.start.to_u64() + vi
+                if vidx < ast.id_pool.len() {
+                    let vid = ast.id_pool[vidx]
+                    if vid.to_u64() < ast.variants.len() {
+                        let vn = span_str(ast.src, ast.variants[vid.to_u64()].name)
+                        if !vn.is_empty() { vs.push(vn) }
+                    }
+                }
+            }
+            if !vs.is_empty() {
+                out.insert(enm, vs)
+            }
+        }
+    }
+}
+
 pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
     if !src.contains("#[cfg(") {
         return src.clone()
@@ -1111,7 +1468,7 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
         let (cfg_line, next_i) = ws_accumulate_cfg_line(lines, i)
         let cfg_inner = ws_extract_cfg_inner(cfg_line)
         let drop_item = false
-        let has_env = ws_cfg_has_env_pred(cfg_inner)
+        let has_env = ws_cfg_has_env_pred(cfg_inner) || ws_cfg_has_custom_override(cfg_inner, disabled)
         if !cfg_inner.is_empty() && (has_env || (disabled.contains("__r2b_no_tests__") && cfg_inner.contains("test")) || (!disabled.is_empty() && ws_cfg_refs_any_feature(cfg_inner))) {
             if !ws_eval_cfg_expr(cfg_inner, disabled) {
                 drop_item = true
@@ -1308,177 +1665,11 @@ priv fn ws_strip_no_std_cfg_std_io(src: str, is_no_std: bool) -> str {
 }
 
 pub fn ws_unwrap_cfg_if_fallback(src: str) -> str {
-    if !src.contains("cfg_if!") {
-        return src.clone()
-    }
-    let out = std.bytes.Bytes.with_capacity(src.len())
-    let n = src.len()
-    let i: u64 = 0
-    while i < n {
-        let rest_v: view str = src[i..n]
-        let hit_rel = rest_v.find("cfg_if!") catch { NotFound { .. } => n - i }
-        if hit_rel >= n - i {
-            out.push_str(rest_v)
-            break
-        }
-        let hit = i + hit_rel
-        // Include optional `::cfg_if::` or `cfg_if::` prefix before `cfg_if!`.
-        let emit_end = hit
-        if hit >= 10 && ws_bytes_eq_at(src, hit - 10, "::cfg_if::") {
-            emit_end = hit - 10
-        } else if hit >= 8 && ws_bytes_eq_at(src, hit - 8, "cfg_if::") {
-            emit_end = hit - 8
-        }
-        let pre_v: view str = src[i..emit_end]
-        out.push_str(pre_v)
-        // Find opening `{` after `cfg_if!`.
-        let brace_pos = hit + 7
-        while brace_pos < n && src.byte(brace_pos) != '{' && src.byte(brace_pos) != ';' {
-            brace_pos += 1
-        }
-        if brace_pos >= n || src.byte(brace_pos) != '{' {
-            let raw_v: view str = src[emit_end..(hit + 7)]
-            out.push_str(raw_v)
-            i = hit + 7
-            continue
-        }
-        // Match outer `{ ... }` of the `cfg_if!` invocation.
-        let depth: u64 = 0
-        let end_pos = brace_pos
-        let in_str = false
-        let in_line = false
-        let in_block = false
-        while end_pos < n {
-            let ch = src.byte(end_pos)
-            if in_line {
-                if ch == '\n' { in_line = false }
-                end_pos += 1
-                continue
-            }
-            if in_block {
-                if ch == '*' && end_pos + 1 < n && src.byte(end_pos + 1) == '/' {
-                    in_block = false
-                    end_pos += 2
-                    continue
-                }
-                end_pos += 1
-                continue
-            }
-            if in_str {
-                if ch == '\\' && end_pos + 1 < n { end_pos += 2; continue }
-                if ch == '"' { in_str = false }
-                end_pos += 1
-                continue
-            }
-            if ch == '/' && end_pos + 1 < n && src.byte(end_pos + 1) == '/' {
-                in_line = true
-                end_pos += 2
-                continue
-            }
-            if ch == '/' && end_pos + 1 < n && src.byte(end_pos + 1) == '*' {
-                in_block = true
-                end_pos += 2
-                continue
-            }
-            if ch == '"' { in_str = true; end_pos += 1; continue }
-            if ch == '{' { depth += 1 }
-            else if ch == '}' {
-                depth -= 1
-                if depth == 0 { break }
-            }
-            end_pos += 1
-        }
-        if end_pos >= n || depth != 0 {
-            let raw_v: view str = src[emit_end..n]
-            out.push_str(raw_v)
-            break
-        }
-        let body_v: view str = src[(brace_pos + 1)..end_pos]
-        let body = body_v.to_owned()
-        // Walk top-level `if ... { ... } else if ... { ... } else { ... }` inside `cfg_if!`.
-        let fallback = ""
-        let has_else_fallback = false
-        let bdepth: u64 = 0
-        let k: u64 = 0
-        let bn = body.len()
-        while k < bn {
-            let ch = body.byte(k)
-            if ch == '{' {
-                bdepth += 1
-                k += 1
-                continue
-            }
-            if ch == '}' {
-                if bdepth > 0 { bdepth -= 1 }
-                k += 1
-                continue
-            }
-            if bdepth == 0 && ch == 'e' && k + 4 <= bn {
-                let ew_v: view str = body[k..(k + 4)]
-                if ew_v == "else" {
-                    let prev_ok = k == 0 || !ws_is_ident_char(body.byte(k - 1))
-                    let next_ok = k + 4 == bn || !ws_is_ident_char(body.byte(k + 4))
-                    if prev_ok && next_ok {
-                        let p = k + 4
-                        while p < bn && (body.byte(p) == ' ' || body.byte(p) == '\t' || body.byte(p) == '\n' || body.byte(p) == '\r') {
-                            p += 1
-                        }
-                        if p < bn && body.byte(p) == '{' {
-                            let ed: u64 = 0
-                            let q = p
-                            let es = false
-                            let el = false
-                            let eb = false
-                            while q < bn {
-                                let c2 = body.byte(q)
-                                if el {
-                                    if c2 == '\n' { el = false }
-                                    q += 1; continue
-                                }
-                                if eb {
-                                    if c2 == '*' && q + 1 < bn && body.byte(q + 1) == '/' { eb = false; q += 2; continue }
-                                    q += 1; continue
-                                }
-                                if es {
-                                    if c2 == '\\' && q + 1 < bn { q += 2; continue }
-                                    if c2 == '"' { es = false }
-                                    q += 1; continue
-                                }
-                                if c2 == '/' && q + 1 < bn && body.byte(q + 1) == '/' { el = true; q += 2; continue }
-                                if c2 == '/' && q + 1 < bn && body.byte(q + 1) == '*' { eb = true; q += 2; continue }
-                                if c2 == '"' { es = true; q += 1; continue }
-                                if c2 == '{' { ed += 1 }
-                                else if c2 == '}' {
-                                    ed -= 1
-                                    if ed == 0 { break }
-                                }
-                                q += 1
-                            }
-                            if q < bn && ed == 0 {
-                                let fb_v: view str = body[(p + 1)..q]
-                                fallback = fb_v.to_owned()
-                                has_else_fallback = true
-                                break
-                            }
-                        }
-                    }
-                }
-            }
-            k += 1
-        }
-        if has_else_fallback {
-            out.push_str(fallback)
-        } else {
-            let raw_v: view str = src[emit_end..(end_pos + 1)]
-            out.push_str(raw_v)
-        }
-        i = end_pos + 1
-    }
-    ws_bytes_str(move out)
+    src.clone()
 }
 
 pub fn ws_extract_mod_decls_with_paths_ex(src: str, disabled: Set<str>) -> Vec<WsModDecl> {
-    let normalized = ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(src), disabled)
+    let normalized = ws_strip_disabled_features(src, disabled)
     let out: Vec<WsModDecl> = []
     let lines = normalized.lines()
     let pending_path = ""
@@ -1566,6 +1757,8 @@ pub fn format_workspace_report_json(report: WorkspaceReport) -> str {
     out.push_u64(report.total_translated)
     out.push_str(",\n  \"total_blocked\": ")
     out.push_u64(report.total_blocked)
+    out.push_str(",\n  \"skipped_dev_dep_items\": ")
+    out.push_u64(report.skipped_dev_dep_items)
     out.push_str(",\n  \"check_ran\": ")
     out.push_str(if report.check_ran { "true" } else { "false" })
     out.push_str(",\n  \"check_ok\": ")
@@ -1686,7 +1879,7 @@ priv fn ws_collect_included_rel_paths(
     if !src.contains("include!") || depth >= 16 {
         return
     }
-    let stripped = ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(src), disabled)
+    let stripped = ws_strip_disabled_features(src, disabled)
     let lines = stripped.lines()
     for i in 0..lines.len() {
         let inc_path = ws_parse_literal_include_path(lines[i])
@@ -2056,10 +2249,7 @@ pub fn ws_expand_includes_ex(
                 if read_ok {
                     let inc_clean = ws_strip_unavailable_dev_dep_blocks(
                         ws_strip_no_std_cfg_std_io(
-                            ws_strip_disabled_features(
-                                ws_unwrap_cfg_if_fallback(inc_raw),
-                                disabled,
-                            ),
+                            ws_strip_disabled_features(inc_raw, disabled),
                             is_no_std,
                         ),
                         missing_dev_deps,
@@ -2149,8 +2339,10 @@ priv fn ws_collect_mod_files(
         let sub_mods = ws_extract_mod_decls_with_paths_ex(sub_src, disabled)
         let sub_dir = std.path.join(dir, mod_name)
         let next_prefix = if prefix.len() == 0 { mod_name.clone() } else { "${prefix}/${mod_name}" }
+        let mod_dir = if !(std.sys.Fs.exists(sub_dir)?) && sub_src.contains("macro_rules!") { dir.clone() } else { sub_dir }
+        let mod_prefix = if mod_dir == dir { prefix.clone() } else { next_prefix }
         for i in 0..sub_mods.len() {
-            ws_collect_mod_files(sub_dir, next_prefix, sub_mods[i], disabled, mut seen, mut out_rel, mut included_rels)?
+            ws_collect_mod_files(mod_dir, mod_prefix, sub_mods[i], disabled, mut seen, mut out_rel, mut included_rels)?
         }
     } else if (std.sys.Fs.exists(nested_abs)?) && !ws_contains(seen, nested_rel) {
         seen.push(nested_rel.clone())
@@ -5059,7 +5251,7 @@ priv fn ws_run_blood_test(out_dir: str) -> (bool, str) needs { std.sys.Process }
     (ok, msg)
 }
 
-priv fn ws_emit_verify_package_blood(name: str, deps: Vec<str>, symbols: Vec<str>) -> str {
+pub fn ws_emit_verify_package_blood_with_links(name: str, deps: Vec<str>, symbols: Vec<str>, links: Vec<BridgeLinkSpec>) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("Package {\n    name: \"")
     out.push_str(name)
@@ -5075,15 +5267,21 @@ priv fn ws_emit_verify_package_blood(name: str, deps: Vec<str>, symbols: Vec<str
         }
         out.push_str("    ]\n")
     }
-    out.push_str("    ffi: .Some { value: Ffi { symbols: [")
-    for i in 0..symbols.len() {
-        if i > 0 { out.push_str(", ") }
-        out.push_byte('"')
-        out.push_str(symbols[i])
-        out.push_byte('"')
+    out.push_str("    ffi: Ffi {\n        symbols: ")
+    push_blood_str_list(mut out, symbols)
+    out.push_byte('\n')
+    if !links.is_empty() {
+        out.push_str("        ")
+        out.push_str(format_ffi_links_block(links))
+        out.push_byte('\n')
     }
-    out.push_str("] } }\n}\n")
+    out.push_str("    }\n}\n")
     ws_bytes_str(move out)
+}
+
+priv fn ws_emit_verify_package_blood(name: str, deps: Vec<str>, symbols: Vec<str>) -> str {
+    let empty_links: Vec<BridgeLinkSpec> = []
+    ws_emit_verify_package_blood_with_links(name, deps, symbols, empty_links)
 }
 
 priv fn ws_verify_crate(
@@ -5343,42 +5541,7 @@ priv fn ws_collect_index_item(
         }
         .Unsupported(_) => {
             let raw = span_str(ast.src, it.span)
-            if raw.contains("newtype_index!") {
-                let nt_names = extract_newtype_index_names(raw)
-                for ni in 0..nt_names.len() {
-                    let nm = escape_blood_ident(nt_names[ni])
-                    if !defs.contains(nm) {
-                        def_list.push(nm.clone())
-                        defs.insert(nm)
-                    }
-                }
-                let nt_consts = extract_newtype_index_consts(raw)
-                for ci in 0..nt_consts.len() {
-                    let entry = nt_consts[ci]
-                    let p1 = entry.find("|") catch { NotFound => entry.len() }
-                    if p1 + 1 < entry.len() {
-                        let rest_v: view str = entry[(p1 + 1)..entry.len()]
-                        let p2 = rest_v.find("|") catch { NotFound => rest_v.len() }
-                        if p2 > 0 {
-                            let cname_v: view str = rest_v[0..p2]
-                            let cnm = escape_blood_ident(cname_v.to_owned())
-                            if !defs.contains(cnm) {
-                                def_list.push(cnm.clone())
-                                defs.insert(cnm)
-                            }
-                        }
-                    }
-                }
-            } else if raw.contains("bitflags!") {
-                let bf_names = extract_bitflags_names(raw)
-                for bi in 0..bf_names.len() {
-                    let nm = escape_blood_ident(bf_names[bi])
-                    if !defs.contains(nm) {
-                        def_list.push(nm.clone())
-                        defs.insert(nm)
-                    }
-                }
-            } else if raw.contains("thread_local!") {
+            if raw.contains("thread_local!") {
                 let tl_names = extract_thread_local_names(raw)
                 for ti in 0..tl_names.len() {
                     let nm = escape_blood_ident(tl_names[ti])
@@ -6092,7 +6255,7 @@ priv fn ws_pass1b_bucket(move jobs: Vec<Pass1bCall>) -> Vec<Pass1bResult> {
                         let sp_sub = sub_ast.items[sid.to_u64()].span
                         let sraw = span_str(sub_ast.src, sp_sub)
                         if sraw.contains("macro_rules!") || sraw.contains("macro ") {
-                            if parse_macro_rules_def(sub_ast.src, sp_sub, job.mpkg, false) is .Some(nmd) {
+                            if parse_macro_rules_def(sub_ast.src, sp_sub, job.mpkg, ws_has_macro_export_attr(sub_ast.src, sp_sub)) is .Some(nmd) {
                                 new_macros.push(nmd)
                             }
                         }
@@ -6189,7 +6352,8 @@ priv fn run_single_crate_into(
     opts: WorkspaceOptions,
     mut reports: Vec<WorkspaceFileReport>,
     file_prefix: str,
-) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+) -> (u64, u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let total_skipped_dev: u64 = 0
     let disabled_feats = Set.new<str>()
     let default_feats = Set.new<str>()
     let missing_dev_deps = Set.new<str>()
@@ -6302,12 +6466,21 @@ priv fn run_single_crate_into(
         let file_disabled = Set.new<str>()
         for df in disabled_feats.items_view() { let _ = file_disabled.insert(df.clone()) }
         if !opts.emit_tests { let _ = file_disabled.insert("__r2b_no_tests__") }
+        ws_apply_cfg_overrides(opts.target_os, opts.target_arch, opts.cfg_flags, mut file_disabled)
         ws_collect_toggled_off_features(raw_src, default_feats, mut file_disabled)
-        let src0 = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_src), file_disabled), is_no_std_crate), missing_dev_deps)
+        let (src0, sk0) = ws_strip_unavailable_dev_dep_blocks_counted(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(raw_src, file_disabled), is_no_std_crate), missing_dev_deps)
+        total_skipped_dev += sk0
         let inc_visit = Set.new<str>()
         let _ = inc_visit.insert(ws_normalize_rel_path(abs))
         let src1 = ws_expand_includes_ex(src0, abs, file_disabled, is_no_std_crate, missing_dev_deps, mut inc_visit, 0)?
-        let src = ws_expand_include_bytes(src1, abs, cargo_dir)
+        let src2 = ws_expand_include_bytes(src1, abs, cargo_dir)
+        let src = if src2.contains("::*;") {
+            let local_ev = Map.new<str, Vec<str>>()
+            ws_collect_local_enum_vars_from_src(src2, mut local_ev)
+            ws_expand_local_enum_globs(src2, local_ev)
+        } else {
+            src2
+        }
         let kept_src = src.clone()
         let ast = parse_rust(move src)
         let sema = analyze_ast(ast)
@@ -6373,7 +6546,7 @@ priv fn run_single_crate_into(
                         sc_trait_supers.insert(tkey, ss)
                     }
                 } else if ik is .Unsupported(_) {
-                    if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, pkg_name.clone(), false) is .Some(mdef) {
+                    if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, pkg_name.clone(), ws_has_macro_export_attr(ast.src, ast.items[iid.to_u64()].span)) is .Some(mdef) {
                         sc_macros.push(mdef)
                     }
                 }
@@ -6682,7 +6855,7 @@ priv fn run_single_crate_into(
         let resolved_code = ws_rewrite_qualified_type_aliases(ws_rewrite_cg_type_args(ws_rewrite_fn_mut_call_args(ws_rewrite_u8_table_shifts(ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs), u8_table_consts), fn_mut_params), sc_cg_structs), sc_qual_aliases, sc_mod_set)
         std.sys.write_text(pending_paths[pi], resolved_code)?
     }
-    (kept_rels.len(), total_translated, total_blocked)
+    (kept_rels.len(), total_translated, total_blocked, total_skipped_dev)
 }
 
 pub fn run_workspace(
@@ -6812,6 +6985,7 @@ pub fn run_workspace(
             }
         }
         // Pass 1: build workspace-wide symbol index, explicit `pub use` re-exports, and glob re-exports.
+        let total_skipped_dev_ws: u64 = 0
         let crate_defs = Map.new<str, Set<str>>()
         let crate_def_lists = Map.new<str, Vec<str>>()
         let crate_enum_variants = Map.new<str, Vec<str>>()
@@ -6889,12 +7063,21 @@ pub fn run_workspace(
                 let mf_disabled = Set.new<str>()
                 for df in m_disabled_feats.items_view() { let _ = mf_disabled.insert(df.clone()) }
                 if !opts.emit_tests { let _ = mf_disabled.insert("__r2b_no_tests__") }
+                ws_apply_cfg_overrides(opts.target_os, opts.target_arch, opts.cfg_flags, mut mf_disabled)
                 ws_collect_toggled_off_features(raw_fsrc, m_default_feats, mut mf_disabled)
-                let fsrc0 = ws_strip_unavailable_dev_dep_blocks(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(ws_unwrap_cfg_if_fallback(raw_fsrc), mf_disabled), m_no_std), m_missing_devs)
+                let (fsrc0, sk_m) = ws_strip_unavailable_dev_dep_blocks_counted(ws_strip_no_std_cfg_std_io(ws_strip_disabled_features(raw_fsrc, mf_disabled), m_no_std), m_missing_devs)
+                total_skipped_dev_ws += sk_m
                 let inc_visit = Set.new<str>()
                 let _ = inc_visit.insert(ws_normalize_rel_path(fabs))
                 let fsrc1 = ws_expand_includes_ex(fsrc0, fabs, mf_disabled, m_no_std, m_missing_devs, mut inc_visit, 0)?
-                let fsrc = ws_expand_include_bytes(fsrc1, fabs, mabs)
+                let fsrc2 = ws_expand_include_bytes(fsrc1, fabs, mabs)
+                let fsrc = if fsrc2.contains("::*;") {
+                    let local_ev = Map.new<str, Vec<str>>()
+                    ws_collect_local_enum_vars_from_src(fsrc2, mut local_ev)
+                    ws_expand_local_enum_globs(fsrc2, local_ev)
+                } else {
+                    fsrc2
+                }
                 total_src_bytes += fsrc.len()
                 let raw_unit = ws_strip_rs_ext(rel.replace("/", "_"))
                 let unit = ws_sanitize_unit_name(raw_unit)
@@ -7229,7 +7412,7 @@ pub fn run_workspace(
                                 }
                             }
                         } else if ik is .Unsupported(_) {
-                            if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, mpkg.clone(), false) is .Some(mdef) {
+                            if parse_macro_rules_def(ast.src, ast.items[iid.to_u64()].span, mpkg.clone(), ws_has_macro_export_attr(ast.src, ast.items[iid.to_u64()].span)) is .Some(mdef) {
                                 macro_list.push(mdef)
                             }
                         }
@@ -8537,6 +8720,7 @@ pub fn run_workspace(
             verify_ran: verify_ran,
             verified_fns: verified_fns,
             verify_output: verify_output,
+            skipped_dev_dep_items: total_skipped_dev_ws,
         }
         std.sys.write_text(std.path.join(out_dir, "translation.json"), format_workspace_report_json(report))?
         return report
@@ -8555,7 +8739,7 @@ pub fn run_workspace(
     let empty_mrx: Vec<str> = []
     let empty_ld: Vec<str> = []
     let reports: Vec<WorkspaceFileReport> = []
-    let (total_files, total_translated, total_blocked) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
+    let (total_files, total_translated, total_blocked, total_skipped_dev) = run_single_crate_into(input_path, out_dir, opts.namespace_name.clone(), empty_deps, empty_rx, empty_exp, empty_ta, empty_ev, empty_pi, empty_pv, empty_pm, empty_md, empty_tassocs, empty_mrx, empty_ld, opts, mut reports, "")?
 
     let check_ok: bool = false
     let check_ran: bool = false
@@ -8603,6 +8787,7 @@ pub fn run_workspace(
         verify_ran: verify_ran,
         verified_fns: verified_fns,
         verify_output: verify_output,
+        skipped_dev_dep_items: total_skipped_dev,
     }
     let json = format_workspace_report_json(report)
     std.sys.write_text(std.path.join(out_dir, "translation.json"), json)?
