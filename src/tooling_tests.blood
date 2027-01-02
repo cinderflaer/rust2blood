@@ -6178,3 +6178,23 @@ test "w2f_toml_section_check_and_default_feature_activation" {
     let (en3, dis3) = ws_apply_user_features(WorkspaceOptions { features: "unicode" }, defs, unavail)
     assert en3.contains("unicode") && !dis3.contains("unicode") && dis3.contains("__cfg_feat_on=unicode")
 }
+
+test "w45_utf8_macro_export_lookback_and_pow_split_at_arms" {
+    // 1. Multi-byte UTF-8 char straddling start - 512 must not panic in ws_has_macro_export_attr.
+    let prefix = "// "
+    for _ in 0..20 {
+        prefix.push("é") // 2-byte UTF-8
+    }
+    while prefix.len() < 508 {
+        prefix.push("a")
+    }
+    let src = "${prefix}é\n#[macro_export]\nmacro_rules! m { () => {} }"
+    let m_pos = src.find("macro_rules!") catch { NotFound { .. } => { assert false; return } }
+    assert ws_has_macro_export_attr(src, Span { start: m_pos.to_u32(), end: (m_pos + 12).to_u32() })
+
+    // 2. Float pow() and split_at() arms both emit cleanly after duplicate_match_arm fixes.
+    let rust = "pub fn f(x: f64, y: f64) -> f64 { x.powf(y) }\npub fn g(x: f64, y: f64) -> f64 { x.pow(y) }\npub fn sp(s: &[u8], i: usize) -> (&[u8], &[u8]) { s.split_at(i) }\n"
+    let out = transpile_source(rust, default_opts())
+    assert out.code.contains("x.pow(y)")
+    assert out.code.contains("let _sa")
+}

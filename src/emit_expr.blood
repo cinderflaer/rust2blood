@@ -7837,23 +7837,28 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         }
         "split_at" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let sa = ctx.fresh_tmp("sa")
                 let mid = ctx.fresh_tmp("mid")
                 let own_split = ctx.mut_vars.contains("self") && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Field { .. }
-                ctx.out.push_str("{ let ")
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(sa)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str("; let ")
                 ctx.out.push_str(mid)
                 ctx.out.push_str(" = ")
                 emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
                 ctx.out.push_str("; (")
-                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(sa)
                 ctx.out.push_str("[0..")
                 ctx.out.push_str(mid)
                 ctx.out.push_str(if own_split { "].to_vec(), " } else { "], " })
-                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str(sa)
                 ctx.out.push_byte('[')
                 ctx.out.push_str(mid)
                 ctx.out.push_str("..")
-                emit_expr(mut ctx, ast, sema, receiver)
-                ctx.out.push_str(if own_split { ".len()].to_vec()) }" } else { ".len()]) }" })
+                ctx.out.push_str(sa)
+                ctx.out.push_str(if own_split { ".len()].to_vec()) })" } else { ".len()]) })" })
                 return
             }
         }
@@ -8767,7 +8772,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 return
             }
         }
-        "split_at" | "split_at_mut" => {
+        "split_at_mut" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let sa = ctx.fresh_tmp("sa")
                 let sm = ctx.fresh_tmp("sm")
@@ -10338,6 +10343,12 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     ctx.out.push_str(pr)
                     ctx.out.push_str(" }")
                     return
+                } else {
+                    emit_expr(mut ctx, ast, sema, receiver)
+                    ctx.out.push_str(".pow(")
+                    emit_arg_list(mut ctx, ast, sema, args, "")
+                    ctx.out.push_byte(')')
+                    return
                 }
             }
         }
@@ -10634,7 +10645,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 return
             }
         }
-        "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc" | "pow" | "to_bits" | "rem_euclid" | "signum" => {
+        "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc" | "to_bits" | "rem_euclid" | "signum" => {
             emit_expr(mut ctx, ast, sema, receiver)
             ctx.out.push_byte('.')
             ctx.out.push_str(mraw)

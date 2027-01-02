@@ -1277,6 +1277,9 @@ pub fn ws_has_macro_export_attr(src: str, span: Span) -> bool {
         return false
     }
     let scan_from: u64 = if start > 512 { start - 512 } else { 0 }
+    while scan_from < start && (src.byte(scan_from) & 0xC0u8) == 0x80u8 {
+        scan_from += 1
+    }
     let prev_v: view str = src[scan_from..start]
     let lines = prev_v.to_owned().lines()
     let li = lines.len()
@@ -1449,8 +1452,12 @@ pub fn ws_expand_local_enum_globs(src: str, enum_vars: Map<str, Vec<str>>) -> st
         if depth < 0 { depth = 0 }
         let popped = false
         while !active_depths.is_empty() && active_depths[active_depths.len() - 1] > depth {
-            let _ = try { active_depths.pop()? }
-            let _ = try { active_maps.pop()? }
+            let _ = active_depths.pop() catch {
+                NotFound { .. } => break
+            }
+            let _ = active_maps.pop() catch {
+                NotFound { .. } => break
+            }
             popped = true
         }
         if popped {
