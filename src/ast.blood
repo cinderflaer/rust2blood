@@ -639,6 +639,13 @@ pub struct ReprAttr {
     pub spec: Span
 }
 
+@derive(Copy, Eq)
+pub struct MacroTyInfo {
+    pub ty_id: u32
+    pub path: Span
+    pub body: Span
+}
+
 pub struct Ast {
     pub src: str
     pub items: Vec<Item>
@@ -675,6 +682,7 @@ pub struct Ast {
     pub where_bounds: Vec<WhereBound>
     pub cfg_attr_directives: Vec<CfgAttrDirective>
     pub repr_attrs: Vec<ReprAttr>
+    pub macro_tys: Vec<MacroTyInfo>
     pub line_starts: Vec<u32>
 }
 
@@ -729,6 +737,7 @@ pub fn Ast.new(move src: str) -> Ast {
         where_bounds: []
         cfg_attr_directives: []
         repr_attrs: []
+        macro_tys: []
         line_starts
     }
 }
@@ -904,6 +913,16 @@ pub fn Ast.repr_attrs_for(ast: Ast, target_kind: u8, target_id: u32) -> Vec<Repr
         }
     }
     out
+}
+
+/// Returns structured macro-in-type metadata (`SomeMacro![,]`, `my_ty!(...)`) for `ty_id`.
+pub fn Ast.find_macro_ty(ast: Ast, ty_id: u32) -> Option<MacroTyInfo> {
+    for m in ast.macro_tys {
+        if m.ty_id == ty_id {
+            return .Some(m)
+        }
+    }
+    .None
 }
 
 /// Binary-search O(log N) conversion from UTF-8 byte offset to 1-based line number.

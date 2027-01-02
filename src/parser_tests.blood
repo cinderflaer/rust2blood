@@ -1302,3 +1302,78 @@ test "ast byte_offset_to_line binary search" {
     assert ast.byte_offset_to_line(19) == 4
     assert ast.byte_offset_to_line(999) == 4
 }
+
+test "parse wave 4 multiline cfg_attr with doc comments and raw strings" {
+    let src = """
+pub struct Builder {}
+impl Builder {
+    /// Example:
+    /// ```rust
+    /// let x = r#"raw "text""#;
+    /// let _ = Builder {}.flag("a");
+    /// ```
+    #[cfg(feature = "env")]
+    #[doc(hidden)]
+    #[cfg_attr(
+        feature = "deprecated",
+        deprecated(since = "4.0.0", note = "Use `flag` instead")
+    )]
+    pub fn old_flag(self, name: &str) -> Self {
+        let _ = name;
+        self
+    }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 1
+    assert span_str(ast.src, ast.fns[0].name) == "old_flag"
+    let old_flag_item = ast.id_pool[ast.impls[0].items.start.to_u64()]
+    let dirs = ast.cfg_attr_directives_for(0, old_flag_item)
+    assert dirs.len() == 1
+    assert span_str(ast.src, dirs[0].predicate) == "feature = \"deprecated\""
+}
+
+test "parse wave 4 macro_in_type_arg records macro_tys side-table" {
+    let src = """
+pub struct Punct<T, P>(T, P);
+pub type List = Punct<u32, SomeMacro![,]>;
+pub type Alt = MyTy!(a, b);
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.macro_tys.len() == 2
+    assert span_str(ast.src, ast.macro_tys[0].path) == "SomeMacro"
+    assert span_str(ast.src, ast.macro_tys[0].body) == "[,]"
+    assert span_str(ast.src, ast.macro_tys[1].path) == "MyTy"
+    assert span_str(ast.src, ast.macro_tys[1].body) == "(a, b)"
+    assert ast.find_macro_ty(ast.macro_tys[0].ty_id).is_some()
+}
+
+test "parse wave 4 tuple_struct pattern preserved on fn params" {
+    let src = """
+pub struct Wrapper(pub u32);
+pub fn new_item(a: u32, Wrapper(x): Wrapper, Pair(l, r): Pair) -> u32 {
+    a + x + l + r
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.fns.len() == 1
+    let f = ast.fns[0]
+    assert f.params.len == 3
+    let p1 = ast.params[ast.id_pool[f.params.start.to_u64() + 1].to_u64()]
+    let p2 = ast.params[ast.id_pool[f.params.start.to_u64() + 2].to_u64()]
+    let pat1 = ast.pats[p1.pat.to_u64()]
+    let pat2 = ast.pats[p2.pat.to_u64()]
+    assert pat1.kind is .TupleStruct { .. }
+    assert pat2.kind is .TupleStruct { .. }
+    if pat1.kind is .TupleStruct { path, elems } {
+        assert span_str(ast.src, path) == "Wrapper"
+        assert elems.len == 1
+    }
+    if pat2.kind is .TupleStruct { path, elems } {
+        assert span_str(ast.src, path) == "Pair"
+        assert elems.len == 2
+    }
+}

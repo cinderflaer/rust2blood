@@ -1223,13 +1223,18 @@ pub fn Parser.parse_type(mut p: Parser) -> u32 {
     if k is .ColonColon || Parser.is_path_segment_tok(k) {
         let path = p.parse_path_span()
         if p.eat(.Bang) {
+            let body_start = p.peek().start
             match p.peek_kind() {
                 .LBrace => p.skip_balanced(.LBrace, .RBrace)
                 .LParen => p.skip_balanced(.LParen, .RParen)
                 .LBracket => p.skip_balanced(.LBracket, .RBracket)
                 _ => {}
             }
-            return p.ast.push_ty(Ty { kind: .Infer, span: p.span_from(start) })
+            let body_end = p.prev_end()
+            let be = if body_end < body_start { body_start } else { body_end }
+            let ty_id = p.ast.push_ty(Ty { kind: .Infer, span: p.span_from(start) })
+            p.ast.macro_tys.push(MacroTyInfo { ty_id, path, body: Span { start: body_start, end: be } })
+            return ty_id
         }
         // Bare callable trait object (`FnOnce(A) -> R` inside type args/bounds)
         let pview = span_text(p.ast.src, path)
