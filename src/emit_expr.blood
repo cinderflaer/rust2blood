@@ -3631,9 +3631,16 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
                 ctx.out.push_str(").not()")
                 return
             }
-            let is_int_not = is_int_blood_type(oty) || (oty.is_empty() && ctx.bitwise_int_ctx)
+            let oty_eff = if is_int_blood_type(ctx.current_fn_ret) && operand != NO_ID && operand.to_u64() < ast.exprs.len() && is_untyped_int_expr(ast, operand) {
+                ctx.current_fn_ret.clone()
+            } else if !oty.is_empty() {
+                oty.clone()
+            } else {
+                ""
+            }
+            let is_int_not = is_int_blood_type(oty_eff) || (oty_eff.is_empty() && ctx.bitwise_int_ctx)
             if is_int_not {
-                let mask = match oty {
+                let mask = match oty_eff {
                     "u8" => "0xFFu8"
                     "u16" => "0xFFFFu16"
                     "u32" => "0xFFFFFFFFu32"
@@ -5344,6 +5351,10 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
                 return
             }
         }
+        "std::env::args_os" | "env::args_os" | "std::env::args" | "env::args" => {
+            ctx.out.push_str("std.os.args()")
+            return
+        }
         "String::from" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
@@ -6107,6 +6118,13 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
             }
             return
         }
+    }
+    // Lower `<[T; N]>::try_from(v)` cleanly to `Result.Ok(v)` (never `slice_Vec_try_from`).
+    if raw_callee.starts_with("<[") && raw_callee.ends_with(">::try_from") && args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+        ctx.out.push_str("Result.Ok(")
+        emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+        ctx.out.push_byte(')')
+        return
     }
     // Lower `Prim::from_le_bytes`, `Prim::from_be_bytes`, `Prim::from_ne_bytes`
     if raw_callee.ends_with("::from_le_bytes") || raw_callee.ends_with("::from_be_bytes") || raw_callee.ends_with("::from_ne_bytes") {
@@ -7290,8 +7308,48 @@ priv fn try_emit_deref_get_mut_assign(mut ctx: EmitCtx, ast: Ast, sema: SemaResu
     true
 }
 
+priv fn emit_method_template(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, receiver: u32, args: IdRange, tmpl: str) {
+    let rbuf = std.bytes.Bytes.with_capacity(32)
+    let saved_r = std.mem.replace(mut ctx.out, rbuf)
+    emit_expr(mut ctx, ast, sema, receiver)
+    let rstr = std.mem.replace(mut ctx.out, saved_r).to_str() catch { std.Malformed => "" }
+    let out = tmpl.replace("{recv}", rstr).replace("$$self", rstr)
+    for ai in 0..args.len {
+        let aidx = (args.start + ai).to_u64()
+        if aidx < ast.id_pool.len() {
+            let abuf = std.bytes.Bytes.with_capacity(32)
+            let saved_a = std.mem.replace(mut ctx.out, abuf)
+            emit_expr(mut ctx, ast, sema, ast.id_pool[aidx])
+            let astr = std.mem.replace(mut ctx.out, saved_a).to_str() catch { std.Malformed => "" }
+            out = out.replace("{${ai}}", astr).replace("$$${ai}", astr)
+        }
+    }
+    ctx.out.push_str(out)
+}
+
 priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: u32, receiver: u32, method_sp: Span, turbofish: IdRange, args: IdRange) {
     let mraw = span_str(ast.src, method_sp)
+    // Apply per-project `--rules` overlay `[[method_map]]` BEFORE built-in handlers so agent overrides always win.
+    if !ctx.overlay_rules.method_map.is_empty() {
+        let ov_rty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver))
+        for mi in 0..ctx.overlay_rules.method_map.len() {
+            let me = ctx.overlay_rules.method_map[mi]
+            if me.is_assoc || me.rust != mraw { continue }
+            if me.receiver == "*" || me.receiver.is_empty() || me.receiver == ov_rty || (!ov_rty.is_empty() && last_path_segment(me.receiver.replace("::", ".")) == last_path_segment(ov_rty)) {
+                if !me.template.is_empty() {
+                    emit_method_template(mut ctx, ast, sema, receiver, args, me.template)
+                } else {
+                    emit_expr(mut ctx, ast, sema, receiver)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(me.blood)
+                    ctx.out.push_byte('(')
+                    emit_arg_list(mut ctx, ast, sema, args, "")
+                    ctx.out.push_byte(')')
+                }
+                return
+            }
+        }
+    }
     if receiver != NO_ID && receiver.to_u64() < ast.exprs.len() {
         if ast.exprs[receiver.to_u64()].kind is .Path { path: rpath, turbofish: _ } {
             let rstr = span_str(ast.src, rpath)
@@ -10679,7 +10737,79 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 return
             }
         }
-        "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc" | "to_bits" | "rem_euclid" | "signum" => {
+        "rem_euclid" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let re_a = ctx.fresh_tmp("rea")
+                let re_b = ctx.fresh_tmp("reb")
+                let re_r = ctx.fresh_tmp("rer")
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(re_a)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str("; let ")
+                ctx.out.push_str(re_b)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str("; let ")
+                ctx.out.push_str(re_r)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(re_a)
+                ctx.out.push_str(" % ")
+                ctx.out.push_str(re_b)
+                ctx.out.push_str("; if ")
+                ctx.out.push_str(re_r)
+                ctx.out.push_str(" < 0 { ")
+                ctx.out.push_str(re_r)
+                ctx.out.push_str(" + (if ")
+                ctx.out.push_str(re_b)
+                ctx.out.push_str(" < 0 { -")
+                ctx.out.push_str(re_b)
+                ctx.out.push_str(" } else { ")
+                ctx.out.push_str(re_b)
+                ctx.out.push_str(" }) } else { ")
+                ctx.out.push_str(re_r)
+                ctx.out.push_str(" } })")
+                return
+            }
+        }
+        "abs_diff" => {
+            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                let ad_ty = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
+                let ad_cast = match ad_ty {
+                    "i8" => ".to_u8()"
+                    "i16" => ".to_u16()"
+                    "i32" => ".to_u32()"
+                    "i64" => ".to_u64()"
+                    _ => ""
+                }
+                let ad_a = ctx.fresh_tmp("ada")
+                let ad_b = ctx.fresh_tmp("adb")
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(ad_a)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, receiver)
+                ctx.out.push_str("; let ")
+                ctx.out.push_str(ad_b)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str("; if ")
+                ctx.out.push_str(ad_a)
+                ctx.out.push_str(" >= ")
+                ctx.out.push_str(ad_b)
+                ctx.out.push_str(" { ")
+                ctx.out.push_str(ad_a)
+                ctx.out.push_str(" - ")
+                ctx.out.push_str(ad_b)
+                ctx.out.push_str(" } else { ")
+                ctx.out.push_str(ad_b)
+                ctx.out.push_str(" - ")
+                ctx.out.push_str(ad_a)
+                ctx.out.push_str(" } })")
+                ctx.out.push_str(ad_cast)
+                return
+            }
+        }
+        "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc" | "to_bits" | "signum" => {
             emit_expr(mut ctx, ast, sema, receiver)
             ctx.out.push_byte('.')
             ctx.out.push_str(mraw)

@@ -1165,7 +1165,61 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
     // Recurse structurally so `alias::Type` / `dep::submod::Type` are preserved inside refs, slices, tuples, arrays, and generic args.
     match tk {
         .Path { path, args } => {
-            let rp = span_str(ast.src, path)
+            let rp_raw = span_str(ast.src, path)
+            let rp = rp_raw.clone()
+            while rp.starts_with("self::") {
+                let rv: view str = rp[6..rp.len()]
+                rp = rv.to_owned()
+            }
+            if rp.starts_with("crate::") {
+                let cr_parts = rp.split("::")
+                let keep_ci: u64 = 1
+                while keep_ci + 1 < cr_parts.len() {
+                    let cs = cr_parts[keep_ci]
+                    if !cs.is_empty() && cs.byte(0) >= 'a' && cs.byte(0) <= 'z' {
+                        keep_ci += 1
+                    } else {
+                        break
+                    }
+                }
+                let cb = std.bytes.Bytes.with_capacity(rp.len())
+                for cpi in keep_ci..cr_parts.len() {
+                    if cpi > keep_ci { cb.push_str("::") }
+                    cb.push_str(cr_parts[cpi])
+                }
+                rp = cb.to_str() catch { std.Malformed => rp }
+            }
+            // Per-project `--rules` overlay `[[type_map]]` always wins before built-in lowering.
+            if !ctx.overlay_rules.type_map.is_empty() {
+                for omi in 0..ctx.overlay_rules.type_map.len() {
+                    let otm = ctx.overlay_rules.type_map[omi]
+                    if otm.rust == rp || otm.rust == rp_raw || (rp.contains("::") && last_path_segment(rp) == otm.rust && !sema.structs.contains_str(otm.rust) && !sema.enums.contains_str(otm.rust)) {
+                        ctx.out.push_str(otm.blood)
+                        if args.len > 0 && !otm.drop_trailing_generics {
+                            ctx.out.push_byte('<')
+                            let emit_n = if otm.arity > 0 && args.len > otm.arity { otm.arity } else { args.len }
+                            for ai in 0..emit_n {
+                                if ai > 0 { ctx.out.push_str(", ") }
+                                let aidx = (args.start + ai).to_u64()
+                                if aidx < ast.id_pool.len() {
+                                    ctx.emit_type(ast, sema, ast.id_pool[aidx])
+                                }
+                            }
+                            ctx.out.push_byte('>')
+                        }
+                        return
+                    }
+                }
+            }
+            // Check declarative `rust_spec` mappings for OS/std types not specialized structurally below.
+            if rp == "OsString" || rp == "std::ffi::OsString" || rp == "ffi::OsString" || rp == "OsStr" || rp == "std::ffi::OsStr" || rp == "ffi::OsStr" {
+                if lookup_type_map(ctx.rust_spec, rp) is .Some(tm_os) {
+                    ctx.out.push_str(tm_os.blood)
+                    return
+                }
+                ctx.out.push_str("str")
+                return
+            }
             if rp == "io::Error" || rp == "std::io::Error" || (rp == "Error" && ctx.uses_io_error && !sema.structs.contains_str("Error") && !sema.enums.contains_str("Error")) {
                 ctx.out.push_str("std.sys.IoError")
                 return
@@ -1276,6 +1330,10 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
             let bclean = strip_self_prefix(bstr.trim())
             if bclean == "PartialOrd" || bclean == "Ord" {
                 ctx.out.push_str("i64")
+                return
+            }
+            if bclean == "Display" || bclean == "fmt::Display" || bclean == "core::fmt::Display" || bclean == "std::fmt::Display" || bstr.starts_with("Display ") || bstr.starts_with("fmt::Display ") || bstr.starts_with("core::fmt::Display ") || bstr.starts_with("std::fmt::Display ") || bstr.contains("Display +") {
+                ctx.out.push_str("str")
                 return
             }
             if bstr.contains("Iterator") && bstr.contains("Item") && bstr.contains("=") {
@@ -4245,7 +4303,18 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             if item_id.to_u64() >= ast.items.len() { continue }
             if ast.items[item_id.to_u64()].kind is .Fn(fid) {
                 if cfg_skip_fns.contains(fid) { continue }
+                let bl_tm = count_lines_in_bytes(ctx.out)
                 let rep = emit_fn_decl(mut ctx, ast, sema, fid, target_ty, trait_raw, imp.generics)
+                if rep.reason != "skipped by overlay rules" && rep.reason != "skipped non-linux cfg" && rep.reason != "skipped should_panic test" && rep.reason != "skipped test" {
+                    ctx.source_map.push(SourceMapEntry {
+                        blood_line: bl_tm,
+                        rust_line: rep.line,
+                        rust_symbol: "${target_base}.${rep.rust_name}",
+                        kind: "method",
+                        status: if rep.translated { "translated" } else { "blocked" },
+                        blocked_reason: if rep.translated { "" } else { rep.reason.clone() },
+                    })
+                }
                 if rep.translated {
                     if ctx.current_fn_uses_stdio { uses_stdio = true }
                     if ctx.current_fn_uses_env { uses_env = true }
@@ -4321,7 +4390,26 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                         }
                         ctx.out.push_str(" { ")
                         if !assoc_args_hdr.is_empty() {
-                            ctx.out.push_str("val.")
+                            let has_self_w = false
+                            for pi_sw in 0..fdw.params.len {
+                                let pidx_sw = (fdw.params.start + pi_sw).to_u64()
+                                if pidx_sw < ast.id_pool.len() {
+                                    let pid_sw = ast.id_pool[pidx_sw]
+                                    if pid_sw.to_u64() < ast.params.len() {
+                                        let pk_sw = ast.params[pid_sw.to_u64()].kind
+                                        if pk_sw is .SelfVal || pk_sw is .SelfRef || pk_sw is .SelfMutRef || pk_sw is .SelfMutVal {
+                                            has_self_w = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            if has_self_w {
+                                ctx.out.push_str("val.")
+                            } else {
+                                ctx.out.push_str(target_ty)
+                                ctx.out.push_byte('.')
+                            }
                             ctx.out.push_str(escape_reserved_method(span_str(ast.src, fdw.name)))
                             ctx.out.push_byte('(')
                             let arg_w: u64 = 0
@@ -4385,7 +4473,18 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             match it.kind {
                 .Fn(fid) => {
                     if cfg_skip_fns_inh.contains(fid) { continue }
+                    let bl_im = count_lines_in_bytes(ctx.out)
                     let rep = emit_fn_decl(mut ctx, ast, sema, fid, target_ty, trait_raw, imp.generics)
+                    if rep.reason != "skipped by overlay rules" && rep.reason != "skipped non-linux cfg" && rep.reason != "skipped should_panic test" && rep.reason != "skipped test" {
+                        ctx.source_map.push(SourceMapEntry {
+                            blood_line: bl_im,
+                            rust_line: rep.line,
+                            rust_symbol: "${target_base}.${rep.rust_name}",
+                            kind: "method",
+                            status: if rep.translated { "translated" } else { "blocked" },
+                            blocked_reason: if rep.translated { "" } else { rep.reason.clone() },
+                        })
+                    }
                     if rep.translated {
                         if ctx.current_fn_uses_stdio {
                             uses_stdio = true
@@ -6955,12 +7054,34 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             let dparams = std.mem.replace(mut ctx.destructured_params, [])
             for di in 0..dparams.len() {
                 let (darg, dpat) = dparams[di]
-                ctx.write_indent()
-                ctx.out.push_str("    let ")
-                emit_pat(mut ctx, ast, sema, dpat)
-                ctx.out.push_str(" = ")
-                ctx.out.push_str(darg)
-                ctx.out.push_byte('\n')
+                if dpat != NO_ID && dpat.to_u64() < ast.pats.len() && ast.pats[dpat.to_u64()].kind is .TupleStruct { path: _, elems: ts_el } {
+                    for ti in 0..ts_el.len {
+                        let tidx = (ts_el.start + ti).to_u64()
+                        if tidx < ast.id_pool.len() {
+                            let ep = ast.id_pool[tidx]
+                            if ep.to_u64() < ast.pats.len() && ast.pats[ep.to_u64()].kind is .Ident { name: enm, subpat: NO_ID, .. } {
+                                let en = span_str(ast.src, enm)
+                                if en != "_" {
+                                    ctx.write_indent()
+                                    ctx.out.push_str("    let ")
+                                    ctx.out.push_str(escape_blood_ident(en))
+                                    ctx.out.push_str(" = ")
+                                    ctx.out.push_str(darg)
+                                    ctx.out.push_str(".f")
+                                    ctx.out.push_u64(ti.to_u64())
+                                    ctx.out.push_byte('\n')
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("    let ")
+                    emit_pat(mut ctx, ast, sema, dpat)
+                    ctx.out.push_str(" = ")
+                    ctx.out.push_str(darg)
+                    ctx.out.push_byte('\n')
+                }
             }
             ctx.out.push_str(rendered_body)
             ctx.write_indent()
@@ -7062,12 +7183,34 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
             let dparams = std.mem.replace(mut ctx.destructured_params, [])
             for di in 0..dparams.len() {
                 let (darg, dpat) = dparams[di]
-                ctx.write_indent()
-                ctx.out.push_str("    let ")
-                emit_pat(mut ctx, ast, sema, dpat)
-                ctx.out.push_str(" = ")
-                ctx.out.push_str(darg)
-                ctx.out.push_byte('\n')
+                if dpat != NO_ID && dpat.to_u64() < ast.pats.len() && ast.pats[dpat.to_u64()].kind is .TupleStruct { path: _, elems: ts_el } {
+                    for ti in 0..ts_el.len {
+                        let tidx = (ts_el.start + ti).to_u64()
+                        if tidx < ast.id_pool.len() {
+                            let ep = ast.id_pool[tidx]
+                            if ep.to_u64() < ast.pats.len() && ast.pats[ep.to_u64()].kind is .Ident { name: enm, subpat: NO_ID, .. } {
+                                let en = span_str(ast.src, enm)
+                                if en != "_" {
+                                    ctx.write_indent()
+                                    ctx.out.push_str("    let ")
+                                    ctx.out.push_str(escape_blood_ident(en))
+                                    ctx.out.push_str(" = ")
+                                    ctx.out.push_str(darg)
+                                    ctx.out.push_str(".f")
+                                    ctx.out.push_u64(ti.to_u64())
+                                    ctx.out.push_byte('\n')
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ctx.write_indent()
+                    ctx.out.push_str("    let ")
+                    emit_pat(mut ctx, ast, sema, dpat)
+                    ctx.out.push_str(" = ")
+                    ctx.out.push_str(darg)
+                    ctx.out.push_byte('\n')
+                }
             }
             ctx.out.push_str(rendered_body)
             ctx.write_indent()

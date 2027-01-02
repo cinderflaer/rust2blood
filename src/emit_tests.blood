@@ -9467,3 +9467,97 @@ to = "renamed_fn"
         """)?
     }
 }
+
+test "emit wave 4 zone c overlay type method maps rem_euclid abs_diff args_os display try_from tuple param not and method sourcemap" {
+    let src = """
+    pub struct Wrapper(pub i32);
+    pub struct Widget { pub v: i32 }
+    impl Widget {
+        pub fn get(&self) -> i32 { self.v }
+    }
+
+    pub fn use_custom_type(x: MyForeign) -> usize {
+        x.special_len()
+    }
+
+    pub fn math_ops(a: i32, b: i32) -> i32 {
+        a.rem_euclid(b) + (a.abs_diff(b) as i32)
+    }
+
+    pub fn os_args() -> usize {
+        std::env::args_os().len()
+    }
+
+    pub fn ret_display<'a>(s: &'a str) -> impl std::fmt::Display + 'a {
+        s
+    }
+
+    pub fn unpack(Wrapper(x): Wrapper) -> i32 {
+        x
+    }
+
+    pub fn invert_u32() -> u32 {
+        !0b1111_0000
+    }
+
+    pub fn try_arr(v: &[u8]) -> Result<[u8; 4], ()> {
+        <[u8; 4]>::try_from(v)
+    }
+    """
+    let overlay = """
+[[type_map]]
+rust = "MyForeign"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = ""
+
+[[method_map]]
+receiver = "*"
+rust = "special_len"
+blood = "len"
+template = "{recv}.len()"
+mut_self = false
+is_assoc = false
+probe = ""
+"""
+    let out = transpile_source(src.clone(), TranspileOptions {
+        overlay_rules_toml: overlay,
+    })
+    assert out.parse_errors.is_empty()
+    // 1. Live overlay [[type_map]] & [[method_map]] rewrites
+    assert out.code.contains("x: str")
+    assert out.code.contains("x.len()")
+    // 2. rem_euclid & abs_diff lowered (never .rem_euclid / .abs_diff)
+    assert !out.code.contains(".rem_euclid(") && !out.code.contains(".abs_diff(")
+    // 3. std::env::args_os -> std.os.args()
+    assert out.code.contains("std.os.args()")
+    // 4. -> impl std::fmt::Display + 'a -> -> str
+    assert out.code.contains("-> str")
+    // 5. Tuple-struct param destructuring -> .f0
+    assert out.code.contains(".f0")
+    // 6. Bitwise NOT on untyped int literal in u32 fn uses 0xFFFFFFFFu32
+    assert out.code.contains("0xFFFFFFFFu32")
+    // 7. <[u8; 4]>::try_from(v) -> Result.Ok(v) (never slice_Vec_try_from)
+    assert out.code.contains("Result.Ok(v)") && !out.code.contains("slice_Vec_try_from")
+    // 8. impl method source_map recorded accurately
+    let saw_widget_get = false
+    for sme in out.source_map {
+        if sme.kind == "method" && sme.rust_symbol == "Widget.get" && sme.rust_line >= 1 && sme.blood_line >= 1 {
+            saw_widget_get = true
+        }
+    }
+    assert saw_widget_get
+    // 9. Live Blood 0.0.30 check on rem_euclid + abs_diff + invert_u32
+    provide { std.sys.Host } {
+        check_emitted_pkg("w4_zc_math_and_not", """
+        pub fn math_ops(a: i32, b: i32) -> i32 {
+            a.rem_euclid(b) + (a.abs_diff(b) as i32)
+        }
+        pub fn invert_u32() -> u32 {
+            !0b1111_0000
+        }
+        """)?
+    }
+}
