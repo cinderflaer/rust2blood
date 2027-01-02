@@ -1169,3 +1169,113 @@ pub fn with_local_macros() -> i32 {
     assert ast.fns.len() == 1
     assert ast.root_items.len() == 5
 }
+
+test "parse wave 3 const_params where_bounds supertraits cfg_attr repr and local items" {
+    let src = """
+#[repr(C, align(8))]
+#[cfg_attr(all(feature = "serde", not(test)), derive(Clone), allow(dead_code))]
+pub struct Matrix<T, const ROWS: usize = 4, const COLS: usize = 4>
+where
+    T: Copy + Default,
+{
+    #[repr(transparent)]
+    pub data: [[T; COLS]; ROWS],
+}
+
+pub trait Sub<const K: usize>: SuperA + SuperB
+where
+    Self: Sized,
+{
+    fn step(&self) -> usize;
+}
+
+impl<T, const N: usize> Sub<N> for Matrix<T, N, N>
+where
+    T: Copy,
+    [T; N]: Sized,
+{
+    fn step(&self) -> usize {
+        struct Local { x: usize }
+        enum Tag { A, B }
+        impl Local { fn get(&self) -> usize { self.x } }
+        const LOCAL_C: usize = 7;
+        type LocalAlias = usize;
+        fn helper(v: LocalAlias) -> LocalAlias { v + LOCAL_C }
+        let l = Local { x: N };
+        let _ = Tag::A;
+        helper(l.get())
+    }
+}
+
+pub fn make_buf<const CAP: usize = 16, R>(r: R) -> usize
+where
+    R: Read + ?Sized,
+{
+    let _ = r;
+    CAP
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+
+    // const_params on struct (2 with defaults), trait (1), impl (1), fn (1 with default)
+    let scps = ast.const_params_for(1, 0)
+    assert scps.len() == 2
+    assert span_str(ast.src, scps[0].name) == "ROWS"
+    assert span_str(ast.src, scps[0].default_expr) == "4"
+    assert span_str(ast.src, scps[1].name) == "COLS"
+    assert ast.const_params_for(3, 0).len() == 1
+    let outer_impl_id: u32 = NO_ID
+    for i in 0..ast.impls.len() {
+        let tp = span_str(ast.src, ast.impls[i].trait_path)
+        if tp.starts_with("Sub") {
+            outer_impl_id = i.to_u32()
+        }
+    }
+    assert outer_impl_id != NO_ID
+    assert ast.const_params_for(4, outer_impl_id).len() == 1
+    let make_buf_id: u32 = NO_ID
+    for i in 0..ast.fns.len() {
+        if span_str(ast.src, ast.fns[i].name) == "make_buf" {
+            make_buf_id = i.to_u32()
+        }
+    }
+    assert make_buf_id != NO_ID
+    let fcps = ast.const_params_for(0, make_buf_id)
+    assert fcps.len() == 1
+    assert span_str(ast.src, fcps[0].name) == "CAP"
+    assert span_str(ast.src, fcps[0].default_expr) == "16"
+
+    // where_bounds & supertraits
+    let swbs = ast.where_bounds_for(1, 0)
+    assert swbs.len() == 1
+    assert span_str(ast.src, swbs[0].target) == "T"
+    assert span_str(ast.src, swbs[0].bounds) == "Copy + Default"
+    let sups = ast.supertraits_for(0)
+    assert sups.len() == 2
+    assert span_str(ast.src, sups[0].target) == "SuperA"
+    assert span_str(ast.src, sups[1].target) == "SuperB"
+    assert ast.where_bounds_for(3, 0).len() == 1
+    assert ast.where_bounds_for(4, outer_impl_id).len() == 2
+    let fwbs = ast.where_bounds_for(0, make_buf_id)
+    assert fwbs.len() == 1
+    assert span_str(ast.src, fwbs[0].bounds) == "Read + ?Sized"
+
+    // repr_attrs & cfg_attr_directives
+    let sreprs = ast.repr_attrs_for(0, ast.root_items[0])
+    assert sreprs.len() == 1
+    assert span_str(ast.src, sreprs[0].spec) == "C, align(8)"
+    let fdirs = ast.cfg_attr_directives_for(0, ast.root_items[0])
+    assert fdirs.len() == 2
+    assert span_str(ast.src, fdirs[0].predicate) == "all(feature = \"serde\", not(test))"
+    assert span_str(ast.src, fdirs[0].attr) == "derive(Clone)"
+    assert span_str(ast.src, fdirs[1].attr) == "allow(dead_code)"
+    assert ast.repr_attrs_for(1, 0).len() == 1
+
+    // structured local items inside step()
+    assert ast.structs.len() == 2
+    assert ast.enums.len() == 1
+    assert ast.impls.len() == 2
+    assert ast.consts.len() == 1
+    assert ast.type_aliases.len() == 1
+}

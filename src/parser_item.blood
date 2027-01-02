@@ -2,7 +2,12 @@ namespace twoblood
 
 pub fn Parser.parse_item(mut p: Parser) -> u32 {
     let start = p.peek().start
-    let (derives, doc, cfgs) = p.parse_attrs_and_docs_with_cfgs()
+    let pa = p.parse_attrs_and_docs_full()
+    let derives = pa.derives
+    let doc = pa.doc
+    let cfgs = pa.cfgs
+    let cfg_attrs = pa.cfg_attrs
+    let reprs = pa.reprs
     if p.is_eof() || p.peek_kind() is .RBrace {
         return NO_ID
     }
@@ -191,12 +196,12 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                 let _ = p.bump()
                 let uname = p.parse_ident_span()
                 let ugen = p.parse_generics()
-                p.skip_where_clause()
+                let uwbs = p.parse_where_bounds_collect()
                 let ufids: Vec<u32> = []
                 if p.eat(.LBrace) {
                     while !p.is_eof() && !(p.peek_kind() is .RBrace) {
                         let fs = p.peek().start
-                        let (_, _, fcfgs) = p.parse_attrs_and_docs_with_cfgs()
+                        let fpa = p.parse_attrs_and_docs_full()
                         if p.peek_kind() is .RBrace {
                             break
                         }
@@ -206,8 +211,14 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                         let fty = p.parse_type()
                         let fid = p.ast.fields.len().to_u32()
                         p.ast.fields.push(FieldDef { vis: fvis, name: fname, ty: fty, span: p.span_from(fs) })
-                        if !fcfgs.is_empty() {
-                            p.ast.record_cfg_spans(1, fid, fcfgs)
+                        if !fpa.cfgs.is_empty() {
+                            p.ast.record_cfg_spans(1, fid, fpa.cfgs)
+                        }
+                        if !fpa.cfg_attrs.is_empty() {
+                            p.ast.record_cfg_attr_directives(1, fid, fpa.cfg_attrs)
+                        }
+                        if !fpa.reprs.is_empty() {
+                            p.ast.record_repr_attrs(1, fid, fpa.reprs)
                         }
                         ufids.push(fid)
                         if !p.eat(.Comma) {
@@ -218,8 +229,13 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
                 }
                 let ufields = p.ast.push_ids(ufids)
                 let usp = p.span_from(start)
+                let union_idx = p.ast.unions.len().to_u32()
                 let item_id = p.ast.push_item(Item { kind: .Unsupported(uname), span: usp })
                 p.ast.unions.push(UnionDecl { item_id, vis, derives, name: uname, generics: ugen, fields: ufields, doc, span: usp })
+                p.ast.record_const_params_from_generics(6, union_idx, ugen)
+                if !uwbs.is_empty() {
+                    p.ast.record_where_bounds(6, union_idx, uwbs, false)
+                }
                 item_id
             } else if Parser.is_path_segment_tok(p.peek_kind()) {
                 // Macro invocation at item position (e.g. `macro_rules!`, `bitflags!`, etc.)
@@ -250,8 +266,16 @@ pub fn Parser.parse_item(mut p: Parser) -> u32 {
             }
         }
     }
-    if out_item != NO_ID && !cfgs.is_empty() {
-        p.ast.record_cfg_spans(0, out_item, cfgs)
+    if out_item != NO_ID {
+        if !cfgs.is_empty() {
+            p.ast.record_cfg_spans(0, out_item, cfgs)
+        }
+        if !cfg_attrs.is_empty() {
+            p.ast.record_cfg_attr_directives(0, out_item, cfg_attrs)
+        }
+        if !reprs.is_empty() {
+            p.ast.record_repr_attrs(0, out_item, reprs)
+        }
     }
     out_item
 }
@@ -272,7 +296,7 @@ pub fn Parser.parse_fn_decl(
     let generics = p.parse_generics()
     let params = p.parse_fn_params()
     let ret_ty = if p.eat(.Arrow) { p.parse_type() } else { NO_ID }
-    p.skip_where_clause()
+    let wbs = p.parse_where_bounds_collect()
     let body = if p.peek_kind() is .LBrace {
         p.parse_block(false)
     } else {
@@ -296,6 +320,10 @@ pub fn Parser.parse_fn_decl(
         doc
         span
     })
+    p.ast.record_const_params_from_generics(0, fid, generics)
+    if !wbs.is_empty() {
+        p.ast.record_where_bounds(0, fid, wbs, false)
+    }
     p.ast.push_item(Item { kind: .Fn(fid), span })
 }
 
@@ -421,14 +449,14 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
     p.expect(.KwStruct, "expected `struct`")
     let name = p.parse_ident_span()
     let generics = p.parse_generics()
-    p.skip_where_clause()
+    let wbs = p.parse_where_bounds_collect()
     let is_tuple = false
     let is_unit = false
     let fids = Vec.new<u32>()
     if p.eat(.LBrace) {
         while !p.is_eof() && !(p.peek_kind() is .RBrace) {
             let fs = p.peek().start
-            let (_, _, fcfgs) = p.parse_attrs_and_docs_with_cfgs()
+            let fpa = p.parse_attrs_and_docs_full()
             if p.peek_kind() is .RBrace {
                 break
             }
@@ -442,8 +470,14 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
             }
             let fid = p.ast.fields.len().to_u32()
             p.ast.fields.push(FieldDef { vis: fvis, name: fname, ty: fty, span: p.span_from(fs) })
-            if !fcfgs.is_empty() {
-                p.ast.record_cfg_spans(1, fid, fcfgs)
+            if !fpa.cfgs.is_empty() {
+                p.ast.record_cfg_spans(1, fid, fpa.cfgs)
+            }
+            if !fpa.cfg_attrs.is_empty() {
+                p.ast.record_cfg_attr_directives(1, fid, fpa.cfg_attrs)
+            }
+            if !fpa.reprs.is_empty() {
+                p.ast.record_repr_attrs(1, fid, fpa.reprs)
             }
             fids.push(fid)
             if !p.eat(.Comma) {
@@ -455,7 +489,7 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
         is_tuple = true
         while !p.is_eof() && !(p.peek_kind() is .RParen) {
             let fs = p.peek().start
-            let (_, _, tcfgs) = p.parse_attrs_and_docs_with_cfgs()
+            let tpa = p.parse_attrs_and_docs_full()
             if p.peek_kind() is .RParen {
                 break
             }
@@ -463,8 +497,14 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
             let fty = p.parse_type()
             let fid = p.ast.fields.len().to_u32()
             p.ast.fields.push(FieldDef { vis: fvis, name: Span { start: fs, end: fs }, ty: fty, span: p.span_from(fs) })
-            if !tcfgs.is_empty() {
-                p.ast.record_cfg_spans(1, fid, tcfgs)
+            if !tpa.cfgs.is_empty() {
+                p.ast.record_cfg_spans(1, fid, tpa.cfgs)
+            }
+            if !tpa.cfg_attrs.is_empty() {
+                p.ast.record_cfg_attr_directives(1, fid, tpa.cfg_attrs)
+            }
+            if !tpa.reprs.is_empty() {
+                p.ast.record_repr_attrs(1, fid, tpa.reprs)
             }
             fids.push(fid)
             if !p.eat(.Comma) {
@@ -472,7 +512,8 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
             }
         }
         p.expect(.RParen, "expected `)` after tuple struct fields")
-        p.skip_where_clause()
+        let twbs = p.parse_where_bounds_collect()
+        for wb in twbs { wbs.push(wb) }
         p.eat(.Semi)
     } else {
         is_unit = true
@@ -492,6 +533,10 @@ pub fn Parser.parse_struct_decl(mut p: Parser, start: u32, vis: Visibility, deri
         doc
         span
     })
+    p.ast.record_const_params_from_generics(1, sid, generics)
+    if !wbs.is_empty() {
+        p.ast.record_where_bounds(1, sid, wbs, false)
+    }
     p.ast.push_item(Item { kind: .Struct(sid), span })
 }
 
@@ -499,12 +544,12 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
     p.expect(.KwEnum, "expected `enum`")
     let name = p.parse_ident_span()
     let generics = p.parse_generics()
-    p.skip_where_clause()
+    let wbs = p.parse_where_bounds_collect()
     let vids = Vec.new<u32>()
     if p.eat(.LBrace) {
         while !p.is_eof() && !(p.peek_kind() is .RBrace) {
             let vs = p.peek().start
-            let (_, _, vcfgs) = p.parse_attrs_and_docs_with_cfgs()
+            let vpa = p.parse_attrs_and_docs_full()
             if p.peek_kind() is .RBrace {
                 break
             }
@@ -525,7 +570,7 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
                 let fids = Vec.new<u32>()
                 while !p.is_eof() && !(p.peek_kind() is .RBrace) {
                     let fs = p.peek().start
-                    let (_, _, efcfgs) = p.parse_attrs_and_docs_with_cfgs()
+                    let efpa = p.parse_attrs_and_docs_full()
                     if p.peek_kind() is .RBrace {
                         break
                     }
@@ -538,8 +583,14 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
                     }
                     let fid = p.ast.fields.len().to_u32()
                     p.ast.fields.push(FieldDef { vis: fvis, name: fname, ty: fty, span: p.span_from(fs) })
-                    if !efcfgs.is_empty() {
-                        p.ast.record_cfg_spans(1, fid, efcfgs)
+                    if !efpa.cfgs.is_empty() {
+                        p.ast.record_cfg_spans(1, fid, efpa.cfgs)
+                    }
+                    if !efpa.cfg_attrs.is_empty() {
+                        p.ast.record_cfg_attr_directives(1, fid, efpa.cfg_attrs)
+                    }
+                    if !efpa.reprs.is_empty() {
+                        p.ast.record_repr_attrs(1, fid, efpa.reprs)
                     }
                     fids.push(fid)
                     if !p.eat(.Comma) {
@@ -552,8 +603,14 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
             let discr = if p.eat(.Eq) { p.parse_expr(0) } else { NO_ID }
             let vid = p.ast.variants.len().to_u32()
             p.ast.variants.push(VariantDef { name: vname, shape, discr, span: p.span_from(vs) })
-            if !vcfgs.is_empty() {
-                p.ast.record_cfg_spans(2, vid, vcfgs)
+            if !vpa.cfgs.is_empty() {
+                p.ast.record_cfg_spans(2, vid, vpa.cfgs)
+            }
+            if !vpa.cfg_attrs.is_empty() {
+                p.ast.record_cfg_attr_directives(2, vid, vpa.cfg_attrs)
+            }
+            if !vpa.reprs.is_empty() {
+                p.ast.record_repr_attrs(2, vid, vpa.reprs)
             }
             vids.push(vid)
             if !p.eat(.Comma) {
@@ -574,6 +631,10 @@ pub fn Parser.parse_enum_decl(mut p: Parser, start: u32, vis: Visibility, derive
         doc
         span
     })
+    p.ast.record_const_params_from_generics(2, eid, generics)
+    if !wbs.is_empty() {
+        p.ast.record_where_bounds(2, eid, wbs, false)
+    }
     p.ast.push_item(Item { kind: .Enum(eid), span })
 }
 
@@ -581,15 +642,29 @@ pub fn Parser.parse_trait_decl(mut p: Parser, start: u32, vis: Visibility, doc: 
     p.expect(.KwTrait, "expected `trait`")
     let name = p.parse_ident_span()
     let generics = p.parse_generics()
-    // Skip supertraits `: SuperA + SuperB`
+    // Preserve supertraits `: SuperA + SuperB`
+    let supers: Vec<(Span, Span)> = []
     if p.eat(.Colon) {
+        let sup_start = p.peek().start
+        let sup_end = sup_start
         let angle: u64 = 0
         let paren: u64 = 0
         let bracket: u64 = 0
         while !p.is_eof() {
             let sk = p.peek_kind()
-            if angle == 0 && paren == 0 && bracket == 0 && (sk is .LBrace || sk is .KwWhere || sk is .Eq || sk is .Semi) {
-                break
+            if angle == 0 && paren == 0 && bracket == 0 {
+                if sk is .LBrace || sk is .KwWhere || sk is .Eq || sk is .Semi {
+                    break
+                }
+                if sk is .Plus {
+                    if sup_end > sup_start {
+                        supers.push((Span { start: sup_start, end: sup_end }, Span { start: 0, end: 0 }))
+                    }
+                    let _ = p.bump()
+                    sup_start = p.peek().start
+                    sup_end = sup_start
+                    continue
+                }
             }
             match sk {
                 .Lt => { angle += 1 }
@@ -599,6 +674,7 @@ pub fn Parser.parse_trait_decl(mut p: Parser, start: u32, vis: Visibility, doc: 
                     if angle == 1 && p.pos < p.toks.len() {
                         let t = p.toks[p.pos]
                         p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                        sup_end = t.start + 1
                         angle = 0
                         continue
                     } else if angle >= 2 {
@@ -613,10 +689,13 @@ pub fn Parser.parse_trait_decl(mut p: Parser, start: u32, vis: Visibility, doc: 
                 .RBracket => { if bracket > 0 { bracket -= 1 } }
                 _ => {}
             }
-            let _ = p.bump()
+            sup_end = p.bump().end
+        }
+        if sup_end > sup_start {
+            supers.push((Span { start: sup_start, end: sup_end }, Span { start: 0, end: 0 }))
         }
     }
-    p.skip_where_clause()
+    let wbs = p.parse_where_bounds_collect()
     // Trait alias: `pub trait Dss = DynSend + DynSync;`
     if p.eat(.Eq) {
         let angle: u64 = 0
@@ -644,6 +723,13 @@ pub fn Parser.parse_trait_decl(mut p: Parser, start: u32, vis: Visibility, doc: 
         let span = p.span_from(start)
         let tid = p.ast.traits.len().to_u32()
         p.ast.traits.push(TraitDecl { vis, name, generics, items: empty_range(), doc, span })
+        p.ast.record_const_params_from_generics(3, tid, generics)
+        if !supers.is_empty() {
+            p.ast.record_where_bounds(3, tid, supers, true)
+        }
+        if !wbs.is_empty() {
+            p.ast.record_where_bounds(3, tid, wbs, false)
+        }
         return p.ast.push_item(Item { kind: .Trait(tid), span })
     }
     let items = Vec.new<u32>()
@@ -663,6 +749,13 @@ pub fn Parser.parse_trait_decl(mut p: Parser, start: u32, vis: Visibility, doc: 
     let span = p.span_from(start)
     let tid = p.ast.traits.len().to_u32()
     p.ast.traits.push(TraitDecl { vis, name, generics, items: range, doc, span })
+    p.ast.record_const_params_from_generics(3, tid, generics)
+    if !supers.is_empty() {
+        p.ast.record_where_bounds(3, tid, supers, true)
+    }
+    if !wbs.is_empty() {
+        p.ast.record_where_bounds(3, tid, wbs, false)
+    }
     p.ast.push_item(Item { kind: .Trait(tid), span })
 }
 
@@ -682,7 +775,7 @@ pub fn Parser.parse_impl_decl(mut p: Parser, start: u32) -> u32 {
         trait_path = Span { start: first_ty_start, end: raw_end }
         target_ty = p.parse_type()
     }
-    p.skip_where_clause()
+    let wbs = p.parse_where_bounds_collect()
     let items = Vec.new<u32>()
     if p.eat(.LBrace) {
         while !p.is_eof() && !(p.peek_kind() is .RBrace) {
@@ -702,6 +795,10 @@ pub fn Parser.parse_impl_decl(mut p: Parser, start: u32) -> u32 {
     p.ast.impls.push(ImplDecl { generics, trait_path, target_ty, items: range, span })
     if is_neg {
         p.ast.neg_impl_ids.push(iid)
+    }
+    p.ast.record_const_params_from_generics(4, iid, generics)
+    if !wbs.is_empty() {
+        p.ast.record_where_bounds(4, iid, wbs, false)
     }
     p.ast.push_item(Item { kind: .Impl(iid), span })
 }
@@ -758,13 +855,18 @@ pub fn Parser.parse_type_alias_decl(mut p: Parser, start: u32, vis: Visibility) 
             let _ = p.bump()
         }
     }
-    p.skip_where_clause()
+    let wbs = p.parse_where_bounds_collect()
     let ty = if p.eat(.Eq) { p.parse_type() } else { NO_ID }
-    p.skip_where_clause()
+    let wbs2 = p.parse_where_bounds_collect()
+    for wb in wbs2 { wbs.push(wb) }
     p.eat(.Semi)
     let span = p.span_from(start)
     let tid = p.ast.type_aliases.len().to_u32()
     p.ast.type_aliases.push(TypeAliasDecl { vis, name, generics, ty, span })
+    p.ast.record_const_params_from_generics(5, tid, generics)
+    if !wbs.is_empty() {
+        p.ast.record_where_bounds(5, tid, wbs, false)
+    }
     p.ast.push_item(Item { kind: .TypeAlias(tid), span })
 }
 
@@ -835,9 +937,13 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
             continue
         }
         let stmt_cfgs: Vec<Span> = []
+        let stmt_cfg_attrs: Vec<(Span, Span)> = []
+        let stmt_reprs: Vec<Span> = []
         if (p.peek_kind() is .Pound && (p.peek_kind_at(1) is .LBracket || p.peek_kind_at(1) is .Bang)) || p.peek_kind() is .DocComment {
-            let (_, _, sc) = p.parse_attrs_and_docs_with_cfgs()
-            stmt_cfgs = sc
+            let spa = p.parse_attrs_and_docs_full()
+            stmt_cfgs = spa.cfgs
+            stmt_cfg_attrs = spa.cfg_attrs
+            stmt_reprs = spa.reprs
             if p.peek_kind() is .RBrace {
                 break
             }
@@ -883,6 +989,7 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
         }
         // Local item statement (skip inline `const { ... }` block expressions)
         let is_local_item = (Parser.starts_item(k)
+            || (k is .KwAsync && p.peek_kind_at(1) is .KwFn)
             || (k is .KwUnsafe && (p.peek_kind_at(1) is .KwExtern || p.peek_kind_at(1) is .KwImpl || p.peek_kind_at(1) is .KwTrait || p.peek_kind_at(1) is .KwFn))
             || (k is .Ident && p.tok_text_view(p.peek()) == "union" && p.peek_kind_at(1) is .Ident)
             || (k is .Ident && p.tok_text_view(p.peek()) == "macro" && p.peek_kind_at(1) is .Ident)
@@ -895,6 +1002,14 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
                 if !stmt_cfgs.is_empty() {
                     p.ast.record_cfg_spans(0, it, stmt_cfgs.clone())
                     p.ast.record_cfg_spans(4, sid, stmt_cfgs)
+                }
+                if !stmt_cfg_attrs.is_empty() {
+                    p.ast.record_cfg_attr_directives(0, it, stmt_cfg_attrs.clone())
+                    p.ast.record_cfg_attr_directives(4, sid, stmt_cfg_attrs)
+                }
+                if !stmt_reprs.is_empty() {
+                    p.ast.record_repr_attrs(0, it, stmt_reprs.clone())
+                    p.ast.record_repr_attrs(4, sid, stmt_reprs)
                 }
                 stmts.push(sid)
                 continue

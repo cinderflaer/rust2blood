@@ -602,6 +602,43 @@ pub struct UnionDecl {
     pub span: Span
 }
 
+/// owner_kind: 0=Fn, 1=Struct, 2=Enum, 3=Trait, 4=Impl, 5=TypeAlias, 6=Union
+@derive(Copy, Eq)
+pub struct ConstParam {
+    pub owner_kind: u8
+    pub owner_id: u32
+    pub name: Span
+    pub ty: u32
+    pub default_expr: Span
+}
+
+/// owner_kind: 0=Fn, 1=Struct, 2=Enum, 3=Trait, 4=Impl, 5=TypeAlias, 6=Union
+@derive(Copy, Eq)
+pub struct WhereBound {
+    pub owner_kind: u8
+    pub owner_id: u32
+    pub target: Span
+    pub bounds: Span
+    pub is_supertrait: bool
+}
+
+/// target_kind: 0=Item, 1=Field, 2=Variant, 3=Arm, 4=Stmt, 5=Expr
+@derive(Copy, Eq)
+pub struct CfgAttrDirective {
+    pub target_kind: u8
+    pub target_id: u32
+    pub predicate: Span
+    pub attr: Span
+}
+
+/// target_kind: 0=Item, 1=Field, 2=Variant, 3=Arm, 4=Stmt, 5=Expr
+@derive(Copy, Eq)
+pub struct ReprAttr {
+    pub target_kind: u8
+    pub target_id: u32
+    pub spec: Span
+}
+
 pub struct Ast {
     pub src: str
     pub items: Vec<Item>
@@ -634,6 +671,10 @@ pub struct Ast {
     pub extern_blocks: Vec<ExternBlock>
     pub unions: Vec<UnionDecl>
     pub neg_impl_ids: Vec<u32>
+    pub const_params: Vec<ConstParam>
+    pub where_bounds: Vec<WhereBound>
+    pub cfg_attr_directives: Vec<CfgAttrDirective>
+    pub repr_attrs: Vec<ReprAttr>
 }
 
 pub fn Ast.new(move src: str) -> Ast {
@@ -670,6 +711,10 @@ pub fn Ast.new(move src: str) -> Ast {
         extern_blocks: []
         unions: []
         neg_impl_ids: []
+        const_params: []
+        where_bounds: []
+        cfg_attr_directives: []
+        repr_attrs: []
     }
 }
 
@@ -741,6 +786,109 @@ pub fn Ast.find_at_pat_binder(ast: Ast, pat_id: u32) -> Option<(Span, u32)> {
         }
         _ => .None
     }
+}
+
+pub fn Ast.record_const_params_from_generics(mut ast: Ast, owner_kind: u8, owner_id: u32, generics: IdRange) {
+    let i: u64 = 0
+    while i < generics.len.to_u64() {
+        let gid = ast.id_pool[generics.start.to_u64() + i].to_u64()
+        if gid < ast.generic_params.len() {
+            let gp = ast.generic_params[gid]
+            if gp.is_const {
+                ast.const_params.push(ConstParam {
+                    owner_kind
+                    owner_id
+                    name: gp.name
+                    ty: gp.const_ty
+                    default_expr: gp.bounds
+                })
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn Ast.const_params_for(ast: Ast, owner_kind: u8, owner_id: u32) -> Vec<ConstParam> {
+    let out: Vec<ConstParam> = []
+    for cp in ast.const_params {
+        if cp.owner_kind == owner_kind && cp.owner_id == owner_id {
+            out.push(cp)
+        }
+    }
+    out
+}
+
+pub fn Ast.record_where_bounds(mut ast: Ast, owner_kind: u8, owner_id: u32, items: Vec<(Span, Span)>, is_supertrait: bool) {
+    for (target, bounds) in items {
+        ast.where_bounds.push(WhereBound {
+            owner_kind
+            owner_id
+            target
+            bounds
+            is_supertrait
+        })
+    }
+}
+
+pub fn Ast.where_bounds_for(ast: Ast, owner_kind: u8, owner_id: u32) -> Vec<WhereBound> {
+    let out: Vec<WhereBound> = []
+    for wb in ast.where_bounds {
+        if wb.owner_kind == owner_kind && wb.owner_id == owner_id && !wb.is_supertrait {
+            out.push(wb)
+        }
+    }
+    out
+}
+
+pub fn Ast.supertraits_for(ast: Ast, trait_id: u32) -> Vec<WhereBound> {
+    let out: Vec<WhereBound> = []
+    for wb in ast.where_bounds {
+        if wb.owner_kind == 3 && wb.owner_id == trait_id && wb.is_supertrait {
+            out.push(wb)
+        }
+    }
+    out
+}
+
+pub fn Ast.record_cfg_attr_directives(mut ast: Ast, target_kind: u8, target_id: u32, items: Vec<(Span, Span)>) {
+    for (predicate, attr) in items {
+        ast.cfg_attr_directives.push(CfgAttrDirective {
+            target_kind
+            target_id
+            predicate
+            attr
+        })
+    }
+}
+
+pub fn Ast.cfg_attr_directives_for(ast: Ast, target_kind: u8, target_id: u32) -> Vec<CfgAttrDirective> {
+    let out: Vec<CfgAttrDirective> = []
+    for d in ast.cfg_attr_directives {
+        if d.target_kind == target_kind && d.target_id == target_id {
+            out.push(d)
+        }
+    }
+    out
+}
+
+pub fn Ast.record_repr_attrs(mut ast: Ast, target_kind: u8, target_id: u32, specs: Vec<Span>) {
+    for spec in specs {
+        ast.repr_attrs.push(ReprAttr {
+            target_kind
+            target_id
+            spec
+        })
+    }
+}
+
+pub fn Ast.repr_attrs_for(ast: Ast, target_kind: u8, target_id: u32) -> Vec<ReprAttr> {
+    let out: Vec<ReprAttr> = []
+    for r in ast.repr_attrs {
+        if r.target_kind == target_kind && r.target_id == target_id {
+            out.push(r)
+        }
+    }
+    out
 }
 
 pub fn Ast.push_ids(mut ast: Ast, xs: Vec<u32>) -> IdRange {

@@ -181,14 +181,29 @@ pub fn Parser.skip_to_stmt_sync(mut p: Parser) {
     }
 }
 
+pub struct ParsedAttrs {
+    pub derives: DeriveFlags
+    pub doc: Span
+    pub cfgs: Vec<Span>
+    pub cfg_attrs: Vec<(Span, Span)>
+    pub reprs: Vec<Span>
+}
+
 pub fn Parser.parse_attrs_and_docs(mut p: Parser) -> (DeriveFlags, Span) {
-    let (flags, doc, _) = p.parse_attrs_and_docs_with_cfgs()
-    (flags, doc)
+    let pa = p.parse_attrs_and_docs_full()
+    (pa.derives, pa.doc)
 }
 
 pub fn Parser.parse_attrs_and_docs_with_cfgs(mut p: Parser) -> (DeriveFlags, Span, Vec<Span>) {
+    let pa = p.parse_attrs_and_docs_full()
+    (pa.derives, pa.doc, pa.cfgs)
+}
+
+pub fn Parser.parse_attrs_and_docs_full(mut p: Parser) -> ParsedAttrs {
     let flags = empty_derives()
     let cfgs: Vec<Span> = []
+    let cfg_attrs: Vec<(Span, Span)> = []
+    let reprs: Vec<Span> = []
     let doc_start: u32 = NO_ID
     let doc_end: u32 = 0
     while !p.is_eof() {
@@ -205,7 +220,7 @@ pub fn Parser.parse_attrs_and_docs_with_cfgs(mut p: Parser) -> (DeriveFlags, Spa
             // Inner attribute #![...]
             p.eat(.Bang)
             if p.peek_kind() is .LBracket {
-                p.parse_attr_body_with_cfgs(mut flags, mut cfgs)
+                p.parse_attr_body_full(mut flags, mut cfgs, mut cfg_attrs, mut reprs)
             }
             continue
         }
@@ -216,15 +231,17 @@ pub fn Parser.parse_attrs_and_docs_with_cfgs(mut p: Parser) -> (DeriveFlags, Spa
     } else {
         Span { start: doc_start, end: doc_end }
     }
-    (flags, doc, cfgs)
+    ParsedAttrs { derives: flags, doc, cfgs, cfg_attrs, reprs }
 }
 
 pub fn Parser.parse_attr_body(mut p: Parser, mut flags: DeriveFlags) {
     let unused_cfgs: Vec<Span> = []
-    p.parse_attr_body_with_cfgs(mut flags, mut unused_cfgs)
+    let unused_cfg_attrs: Vec<(Span, Span)> = []
+    let unused_reprs: Vec<Span> = []
+    p.parse_attr_body_full(mut flags, mut unused_cfgs, mut unused_cfg_attrs, mut unused_reprs)
 }
 
-priv fn Parser.parse_attr_body_with_cfgs(mut p: Parser, mut flags: DeriveFlags, mut cfgs: Vec<Span>) {
+priv fn Parser.parse_attr_body_full(mut p: Parser, mut flags: DeriveFlags, mut cfgs: Vec<Span>, mut cfg_attrs: Vec<(Span, Span)>, mut reprs: Vec<Span>) {
     if !p.eat(.LBracket) {
         return
     }
@@ -281,6 +298,82 @@ priv fn Parser.parse_attr_body_with_cfgs(mut p: Parser, mut flags: DeriveFlags, 
             }
             if name == "should_panic" {
                 flags.is_should_panic = true
+                continue
+            }
+            if name == "cfg_attr" && p.eat(.LParen) {
+                let pdepth: u64 = 1
+                let bdepth: u64 = 0
+                let pred_start = p.peek().start
+                let pred_end = pred_start
+                let have_pred = false
+                let attr_start = pred_start
+                let attr_end = pred_start
+                while !p.is_eof() && pdepth > 0 {
+                    let pk = p.peek_kind()
+                    if pk is .LParen {
+                        pdepth += 1
+                        let _ = p.bump()
+                    } else if pk is .RParen {
+                        pdepth -= 1
+                        if pdepth == 0 {
+                            if have_pred {
+                                attr_end = p.peek().start
+                                if attr_end > attr_start {
+                                    cfg_attrs.push((Span { start: pred_start, end: pred_end }, Span { start: attr_start, end: attr_end }))
+                                }
+                            }
+                        }
+                        let _ = p.bump()
+                    } else if pk is .LBracket {
+                        bdepth += 1
+                        let _ = p.bump()
+                    } else if pk is .RBracket {
+                        if bdepth > 0 { bdepth -= 1 }
+                        let _ = p.bump()
+                    } else if pk is .Comma && pdepth == 1 && bdepth == 0 {
+                        if !have_pred {
+                            pred_end = p.peek().start
+                            have_pred = true
+                            let _ = p.bump()
+                            attr_start = p.peek().start
+                            attr_end = attr_start
+                        } else {
+                            attr_end = p.peek().start
+                            if attr_end > attr_start {
+                                cfg_attrs.push((Span { start: pred_start, end: pred_end }, Span { start: attr_start, end: attr_end }))
+                            }
+                            let _ = p.bump()
+                            attr_start = p.peek().start
+                            attr_end = attr_start
+                        }
+                    } else {
+                        let _ = p.bump()
+                    }
+                }
+                continue
+            }
+            if name == "repr" && p.eat(.LParen) {
+                let r_start = p.peek().start
+                let r_end = r_start
+                let pdepth: u64 = 1
+                while !p.is_eof() && pdepth > 0 {
+                    let pk = p.peek_kind()
+                    if pk is .LParen {
+                        pdepth += 1
+                        let _ = p.bump()
+                    } else if pk is .RParen {
+                        pdepth -= 1
+                        if pdepth == 0 {
+                            r_end = p.peek().start
+                        }
+                        let _ = p.bump()
+                    } else {
+                        let _ = p.bump()
+                    }
+                }
+                if r_end > r_start {
+                    reprs.push(Span { start: r_start, end: r_end })
+                }
                 continue
             }
             if name == "cfg" && p.eat(.LParen) {
@@ -473,13 +566,16 @@ pub fn Parser.parse_generics(mut p: Parser) -> IdRange {
                 b_end = p.bump().end
             }
         }
-        // Skip default type argument `= T`
+        // Skip default type/const argument `= T` (for `const` params, save span into `bounds`)
         if p.eat(.Eq) {
+            let def_start = p.peek().start
+            let def_end = def_start
             let angle: u64 = 0
             let paren: u64 = 0
+            let brace: u64 = 0
             while !p.is_eof() {
                 let k = p.peek_kind()
-                if angle == 0 && paren == 0 && (k is .Comma || k is .Gt || k is .Shr) {
+                if angle == 0 && paren == 0 && brace == 0 && (k is .Comma || k is .Gt || k is .Shr) {
                     break
                 }
                 match k {
@@ -490,6 +586,7 @@ pub fn Parser.parse_generics(mut p: Parser) -> IdRange {
                         if angle == 1 && p.pos < p.toks.len() {
                             let t = p.toks[p.pos]
                             p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                            def_end = t.start + 1
                             angle = 0
                             continue
                         } else if angle >= 2 {
@@ -500,9 +597,15 @@ pub fn Parser.parse_generics(mut p: Parser) -> IdRange {
                     }
                     .LParen => { paren += 1 }
                     .RParen => { if paren > 0 { paren -= 1 } }
+                    .LBrace => { brace += 1 }
+                    .RBrace => { if brace > 0 { brace -= 1 } }
                     _ => {}
                 }
-                let _ = p.bump()
+                def_end = p.bump().end
+            }
+            if is_const && def_end > def_start {
+                b_start = def_start
+                b_end = def_end
             }
         }
         let gid = p.ast.generic_params.len().to_u32()
@@ -580,41 +683,82 @@ priv fn Parser.skip_use_capturing_bound(mut p: Parser) {
 }
 
 pub fn Parser.skip_where_clause(mut p: Parser) {
+    let _ = p.parse_where_bounds_collect()
+}
+
+/// Parses a `where` clause into `(target_span, bounds_span)` predicate pairs while preserving
+/// nested `<>`/`()`/`[]`, `<<`, `>>` splitting, `for<'a>`, `?Sized`, and `Item = T`.
+pub fn Parser.parse_where_bounds_collect(mut p: Parser) -> Vec<(Span, Span)> {
+    let out: Vec<(Span, Span)> = []
     if !p.eat(.KwWhere) {
-        return
+        return out
     }
-    let angle: u64 = 0
-    let paren: u64 = 0
-    let bracket: u64 = 0
     while !p.is_eof() {
-        let k = p.peek_kind()
-        if angle == 0 && paren == 0 && bracket == 0 && (k is .LBrace || k is .Semi || k is .Eq) {
+        let tk0 = p.peek_kind()
+        if tk0 is .LBrace || tk0 is .Semi || tk0 is .Eq {
             break
         }
-        match k {
-            .Lt => { angle += 1 }
-            .Shl => { angle += 2 }
-            .Gt => { if angle > 0 { angle -= 1 } }
-            .Shr => {
-                if angle == 1 && p.pos < p.toks.len() {
-                    let t = p.toks[p.pos]
-                    p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
-                    angle = 0
+        let t_start = p.peek().start
+        let t_end = t_start
+        let b_start = t_start
+        let b_end = t_start
+        let saw_colon = false
+        let angle: u64 = 0
+        let paren: u64 = 0
+        let bracket: u64 = 0
+        while !p.is_eof() {
+            let k = p.peek_kind()
+            if angle == 0 && paren == 0 && bracket == 0 {
+                if k is .LBrace || k is .Semi || k is .Eq || k is .Comma {
+                    break
+                }
+                if !saw_colon && k is .Colon {
+                    saw_colon = true
+                    let _ = p.bump()
+                    b_start = p.peek().start
+                    b_end = b_start
                     continue
-                } else if angle >= 2 {
-                    angle -= 2
-                } else {
-                    angle = 0
                 }
             }
-            .LParen => { paren += 1 }
-            .RParen => { if paren > 0 { paren -= 1 } }
-            .LBracket => { bracket += 1 }
-            .RBracket => { if bracket > 0 { bracket -= 1 } }
-            _ => {}
+            match k {
+                .Lt => { angle += 1 }
+                .Shl => { angle += 2 }
+                .Gt => { if angle > 0 { angle -= 1 } }
+                .Shr => {
+                    if angle == 1 && p.pos < p.toks.len() {
+                        let t = p.toks[p.pos]
+                        p.toks[p.pos] = Token { kind: .Gt, start: t.start + 1, end: t.end }
+                        if saw_colon { b_end = t.start + 1 } else { t_end = t.start + 1 }
+                        angle = 0
+                        continue
+                    } else if angle >= 2 {
+                        angle -= 2
+                    } else {
+                        angle = 0
+                    }
+                }
+                .LParen => { paren += 1 }
+                .RParen => { if paren > 0 { paren -= 1 } }
+                .LBracket => { bracket += 1 }
+                .RBracket => { if bracket > 0 { bracket -= 1 } }
+                _ => {}
+            }
+            let end_pos = p.bump().end
+            if saw_colon {
+                b_end = end_pos
+            } else {
+                t_end = end_pos
+            }
         }
-        let _ = p.bump()
+        if t_end > t_start {
+            let bs = if saw_colon && b_end > b_start { Span { start: b_start, end: b_end } } else { Span { start: 0, end: 0 } }
+            out.push((Span { start: t_start, end: t_end }, bs))
+        }
+        if !p.eat(.Comma) {
+            break
+        }
     }
+    out
 }
 
 priv fn Parser.consume_trait_obj_bounds_tail(mut p: Parser, start: u32, is_dyn: bool) -> u32 {
