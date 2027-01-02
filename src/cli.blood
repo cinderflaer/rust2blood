@@ -57,7 +57,7 @@ pub struct CliArgs {
 }
 
 pub fn cli_package_version() -> str {
-    "0.2.1"
+    "0.3.0"
 }
 
 pub fn cli_version_text() -> str {

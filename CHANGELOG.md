@@ -2,6 +2,36 @@
 
 All notable changes to `2blood` (formerly `rust2blood`) are documented in this file.
 
+## [v0.3.0] - 2027-01-02
+
+### Added
+- **Data-driven versioned spec engine (`specs/blood-0.0.30.toml`, `specs/rust-to-blood.toml`, `src/spec_tables.blood`, `src/spec_tables_tests.blood`):**
+  - Declarative `BloodTargetSpec`, `RustMappingSpec`, `CapabilityEntry`, `TypeMapEntry`, `TraitMapEntry`, `MethodMapEntry`, `ConstMapEntry`, `UnsupportedEntry`, and zero-dep TOML loader/dumper matching compiled-in defaults.
+  - Declarative agent overlay rules (`PortOverlayRules`, `RenameRule`, `FfiLinkRule`, `load_overlay_rules_toml`, `merge_overlay_rules`) via `--rules <port-rules.toml>` so agents apply per-project overrides without hand-editing generated `.blood` files.
+  - Live target compatibility probe (`generate_blood_probe_source`, `2blood spec dump|validate`).
+- **Agent-first CLI & native MCP server (`src/mcp.blood`, `src/cli.blood`, `src/workspace.blood`):**
+  - **`2blood plan <DIR_OR_CARGO>`:** read-only topological DAG, disjoint parallel shard waves, missing required vs optional deps, feature flags, hotspots, and estimated blocked items (`schema_version: 2`).
+  - **`2blood diagnose <OUT_DIR>`:** parses `blood check --all-errors`, joins with `sourcemap.json` (`blood_file:line -> rust_file:line + rust_symbol`), and returns deduplicated impact-ranked error clusters.
+  - **`2blood spec dump|validate`** with `--blood-spec`, `--rust-spec`, and `--blood-bin`.
+  - **`2blood mcp --stdio`:** Pure-Blood JSON-RPC 2.0 MCP server exposing `7` tools (`2blood_plan`, `2blood_translate`, `2blood_workspace`, `2blood_diagnose`, `2blood_bridge`, `2blood_verify`, `2blood_spec_validate`), with JSON-escaped `out_dir` and raw-byte `\n`-framed UTF-8 stdio reading.
+  - `--integration-tests` (`tests/*.rs`), `Ffi.links` from `#[link]`/`extern "C"`+overlays, subcommand `--help`, and deterministic exit codes (`0` ok, `1` CLI/config, `2` parse, `3` blocked, `4` check fail, `5` test/verify fail).
+- **Deep systems lowering (`src/{emit,emit_expr,sema_types,macro_expand,emit_macros}.blood`):**
+  - `TranspileOutput.source_map` (`SourceMapEntry`) powered by O(log N) `Ast.byte_offset_to_line`.
+  - Pure-Blood `U128` helper gated on `!blood_spec.has_native_u128`.
+  - Direct-style `async fn` -> `needs { std.tasks.Tasks }` (keeping trait impls pure).
+  - `Display -> impl std.Show` bridge (skipping already-derived types).
+  - `#[cfg_attr(pred, attrs...)]` directive evaluator (nested + multi-attr) and recursive `expand_macro_call_items`.
+
+### Fixed
+- **Closes `#122`** (`either` `Either<L, R>.Item` = `0` hits in corpus via stdlib `core::iter` supertrait `Item` lift; `0` open issues remaining).
+- Replaced `try std.num.parse_{u64,i64}` (2-failure mismatch in Blood `0.0.30`) with explicit `catch` arms in `specs/rust-to-blood.toml`, `src/spec_tables.blood`, and `src/emit_expr.blood`.
+- NaN-safe `PartialOrd::partial_cmp`; `compute_cfg_skipped_impl_fns` now uses active `ctx.cfg_ctx` + leading-attr `extract_item_cfg_pred`.
+- Escaped `out_dir` in `2blood_bridge` MCP JSON response, raw-byte chunk-safe UTF-8 framing in `run_mcp_stdio`, and `ws_opts.strict` check in `2blood_workspace`.
+
+### Verified (`v0.3.0` Release Gate)
+- Pure-Blood source tree (`29` `.blood` files in `src/`, `20` prod files = `74,543` LOC, `9` test files, `0` `.c`/`.h`, `0` `std.Unsafe`) and `@professor` 6-point gate: **PASS** (`0` Blockers, `0` Majors, `0` hardcodes/silent stubs).
+- Colab VM (`blood 0.0.30`, `clang 19.1.1`, `rustc 1.101.0`): `blood check --all-errors` OK; `blood lint --json` `0` errors (`1,015` warnings, `68` advice); `blood test --all-reaching`: **`599/599` passed** (`0` failed, `0` skipped, `0` refused); `2blood spec validate --json`: **`ok: true`** (`69` type maps, `20` method maps).
+
 ## [v0.2.1] - 2027-01-02
 
 ### Fixed

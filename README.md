@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="/system.conf"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.30-e51e3b?style=flat-square" alt="Pure Blood v0.0.30"></a>
-  <a href="/src/main.blood"><img src="https://img.shields.io/badge/Blood%20LOC-70%2C006-b8142c?style=flat-square" alt="70,006 production lines of Pure Blood"></a>
+  <a href="/src/main.blood"><img src="https://img.shields.io/badge/Blood%20LOC-74%2C543-b8142c?style=flat-square" alt="74,543 production lines of Pure Blood"></a>
   <a href="/system.conf"><img src="https://img.shields.io/badge/Rust-1.101.0%20(Ed.%202024)-d4622b?style=flat-square" alt="Rust 1.101.0 Edition 2024"></a>
   <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-3a7ca5?style=flat-square" alt="License: MIT"></a>
-  <a href="/.github/workflows/ci.yml"><img src="https://img.shields.io/badge/Tests-582%2F582-2f855a?style=flat-square" alt="582/582 Tests"></a>
+  <a href="/.github/workflows/ci.yml"><img src="https://img.shields.io/badge/Tests-599%2F599-2f855a?style=flat-square" alt="599/599 Tests"></a>
   <a href="https://github.com/cinderflaer/2blood/releases"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20arm64-4a5568?style=flat-square" alt="Platform: Linux x86_64 | arm64"></a>
 </p>
 
@@ -23,9 +23,9 @@
 
 <br>
 
-**2blood** is a native **Rust 1.101.0 (Edition 2024) → Blood (`v0.0.30`)** transpiler, multi-file workspace migrator, multi-host C-ABI bridge generator, and differential verifier written in **100% Pure Blood (`v0.0.30`)**. It compiles to a single native binary with **zero Python**, **zero Tree-sitter C bindings**, and **zero pinned nightly `rustc_private`** dependencies. The compiler tree under [`/src`](/src) holds `26` `.blood` files (`18` non-test production files totaling `70,006` LOC excluding `*_tests.blood` and inline tests, `8` test files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
+**2blood** is a native **Rust 1.101.0 (Edition 2024) → Blood (`v0.0.30`)** transpiler, multi-file workspace migrator, multi-host C-ABI bridge generator, and differential verifier written in **100% Pure Blood (`v0.0.30`)**. It compiles to a single native binary with **zero Python**, **zero Tree-sitter C bindings**, and **zero pinned nightly `rustc_private`** dependencies. The compiler tree under [`/src`](/src) holds `29` `.blood` files (`20` non-test production files totaling `74,543` LOC excluding `*_tests.blood` and inline tests, `9` test files, `0` `.c`/`.h` files, `0` `std.Unsafe`).
 
-> **Status:** `v0.2.1` ships **`582/582` passing native tests** (`0` lint errors, `0` third-party/corpus hardcodes across all 18 production files, verified by adversarial diff audit) on Pure Blood `v0.0.30`. Wave 2F fixes whole-ident type replacement (`BString` no longer mangled to `Bstr`), `crate::` path flattening, local `use Enum::{V1, V2}` / `use Enum::*` resolution, ALL-CAPS enum variants in `match` OR-patterns, `char::from_digit` & `PartialOrd::partial_cmp`, `u128`/`i128::from_str` honest `mark_unsupported`, UTF-8 boundary lookback snaps, Cargo `[features] default` activation (unless `--no-default-features`), section-header `[workspace]` detection, and issues `#128` & `#133` (keeping `#122` open for callback `Self::Item` in `either`). On the 14-crate real-world Rust corpus, `2blood v0.2.1` achieves **`0` parse errors**, **`4` syntax errors** (down from `12` in `v0.2.0`), **`1,082` `unbound_name`** (down from `1,094`), **`1,138` total Blood errors** (down from `1,156`), and `itoa` **PASS** (`37` fns, `0` err). Reproducible zero-Nix [`vsection`](https://github.com/cinderflaer/Vsection) builds live in [`/system.conf`](/system.conf).
+> **Status:** `v0.3.0` is **agent-first & data-driven** on Pure Blood `v0.0.30` with **`599/599` passing native tests** (`0` lint errors, `0` third-party/corpus hardcodes across all 20 production files, verified by `@professor` 6-point gate). Declarative version specs live in [`/specs/blood-0.0.30.toml`](/specs/blood-0.0.30.toml) and [`/specs/rust-to-blood.toml`](/specs/rust-to-blood.toml) (overridable at runtime via `--blood-spec`, `--rust-spec`, and per-project agent `--rules port-rules.toml` overlays). New agent-native subcommands: **`2blood plan`** (DAG + parallel shard waves + hotspots), **`2blood diagnose`** (deduplicated `blood check --all-errors` clusters joined with `sourcemap.json` → exact `rust_file:line`), **`2blood spec dump|validate`** (`ok: true`, `69` type maps, `20` method maps verified live against Blood `0.0.30`), and **`2blood mcp --stdio`** (`7` JSON-RPC 2.0 MCP tools), plus deterministic exit codes `0..5`. Also adds `U128` lowering, direct-style `async fn` (`needs { std.tasks.Tasks }`), `Display -> std.Show`, `#[cfg_attr(...)]` evaluation, recursive item-generating `macro_rules!`, `Ffi.links` from `#[link]`/`extern "C"`+overlays, and closes `#122` (`0` open issues). Reproducible zero-Nix [`vsection`](https://github.com/cinderflaer/Vsection) builds live in [`/system.conf`](/system.conf).
 
 <table width="100%">
   <tr>
@@ -74,12 +74,12 @@ large_numeric (2,201 LOC)    █                        8.11 ms          (ba.py:
 
 ## Quick Start
 
-### Install Prebuilt Release (`v0.2.1`; prior releases through `v0.1.14` used `rust2blood`)
+### Install Prebuilt Release (`v0.3.0`; prior releases through `v0.1.14` used `rust2blood`)
 
 Download the SHA-256-verified Linux `x86_64` tarball from [GitHub Releases](https://github.com/cinderflaer/2blood/releases):
 
 ```sh
-ver=v0.2.1
+ver=v0.3.0
 base="https://github.com/cinderflaer/2blood/releases/download/${ver}"
 curl -fsSLO "${base}/2blood-${ver}-linux-x86_64.tar.gz"
 curl -fsSLO "${base}/SHA256SUMS.txt"
@@ -131,12 +131,19 @@ install -Dm755 2blood ~/.local/bin/2blood
 ## CLI Reference
 
 ```text
+2blood plan <DIR_OR_CARGO_TOML> [--features ...] [--crates ...] [--json]
 2blood translate <SRC> [OUT_DIR] [FLAGS]
 2blood workspace <DIR_OR_CARGO_TOML> <OUT_DIR> [FLAGS]
+2blood diagnose <OUT_DIR> [--blood-bin PATH] [--max-clusters N] [--json]
+2blood spec dump [--blood | --rust]
+2blood spec validate [--blood-bin PATH] [--blood-spec FILE] [--rust-spec FILE] [--json]
 2blood bridge <SRC> <OUT_DIR> [--batch] [--build]
 2blood bench <SRC> [--iters N]
-2blood --version | --help
+2blood mcp --stdio
+2blood --version | --help | <subcommand> --help
 ```
+
+**Deterministic exit codes:** `0` ok, `1` CLI/config error, `2` Rust parse error (`--strict`), `3` blocked items (`--strict`), `4` `blood check` failed, `5` `blood test`/`--verify` failed.
 
 | Flag | Purpose |
 | :--- | :--- |
@@ -151,6 +158,10 @@ install -Dm755 2blood ~/.local/bin/2blood
 | `--edges` | Include boundary vectors (`MIN`, `MAX`, `-0.0`, `INFINITY`, `NEG_INFINITY`, byte slices) |
 | `--count N` / `--seed S` | Sample count per function (default `32`) and PRNG seed (default `42`) |
 | `--bench` | Compare native Rust vs Blood execution latency during `--verify` |
+| `--blood-spec FILE` | Override compiled-in Blood target spec TOML (e.g. [`/specs/blood-0.0.30.toml`](/specs/blood-0.0.30.toml)) |
+| `--rust-spec FILE` | Override compiled-in Rust→Blood mapping spec TOML (e.g. [`/specs/rust-to-blood.toml`](/specs/rust-to-blood.toml)) |
+| `--rules FILE` | Load declarative per-project agent overlay rules (`port-rules.toml`: renames, skips, `ffi_link`, extra mappings) |
+| `--integration-tests` | Translate Cargo `tests/*.rs` integration test targets in `workspace` mode |
 | `--check` | Run `blood check --all-errors` on the generated Blood package and print full diagnostics |
 | `--blood-bin PATH` | Override path to `blood` binary used by `--check`/`--test`/`--build`/`--verify` |
 | `--crates LIST` | Filter workspace members to comma-separated crate names (retaining transitive in-workspace `deps:`) |
@@ -183,8 +194,9 @@ Rust 1.101.0 source (.rs / Cargo.toml)
 | **Arena AST & Parser** | [`src/ast.blood`](/src/ast.blood), [`src/parser.blood`](/src/parser.blood), [`src/parser_item.blood`](/src/parser_item.blood), [`src/parser_expr.blood`](/src/parser_expr.blood) | Flat `u32` `id_pool` arena (no per-node `Vec` allocations), full items/exprs/patterns/let-chains/const-generics |
 | **Semantic Analysis** | [`src/sema.blood`](/src/sema.blood), [`src/sema_types.blood`](/src/sema_types.blood) | Struct/enum/trait/method tables, Rust→Blood type mapping, keyword escaping, transitive `mut`/`needs`/`fails` |
 | **Code Emitter & Macros** | [`src/macro_expand.blood`](/src/macro_expand.blood), [`src/emit.blood`](/src/emit.blood), [`src/emit_expr.blood`](/src/emit_expr.blood), [`src/emit_iter.blood`](/src/emit_iter.blood), [`src/emit_macros.blood`](/src/emit_macros.blood) | Boolean `#[cfg(...)]` evaluator (`CfgContext`), recursive `macro_rules!` expansion, Blood `v0.0.30` codegen, iterator chain fusion, lossless 128-bit const splitting, honest `// TODO(2blood)` stubs |
-| **Tooling & CLI** | [`src/bridge.blood`](/src/bridge.blood), [`src/verify.blood`](/src/verify.blood), [`src/workspace.blood`](/src/workspace.blood), [`src/cli.blood`](/src/cli.blood), [`src/main.blood`](/src/main.blood) | C-ABI host bindings (`Ffi.links`), differential verifier, multi-crate resolver, benchmark runner, CLI |
-| **Test Suites** | [`src/lexer_tests.blood`](/src/lexer_tests.blood), [`src/parser_tests.blood`](/src/parser_tests.blood), [`src/macro_cfg_tests.blood`](/src/macro_cfg_tests.blood), [`src/sema_tests.blood`](/src/sema_tests.blood), [`src/emit_items_tests.blood`](/src/emit_items_tests.blood), [`src/emit_tests.blood`](/src/emit_tests.blood), [`src/iter_tests.blood`](/src/iter_tests.blood), [`src/tooling_tests.blood`](/src/tooling_tests.blood) | `582/582` unit, live E2E `blood check`, runtime, and verifier tests |
+| **Declarative Specs** | [`src/spec_tables.blood`](/src/spec_tables.blood), [`specs/blood-0.0.30.toml`](/specs/blood-0.0.30.toml), [`specs/rust-to-blood.toml`](/specs/rust-to-blood.toml) | Target/mapping/capability/keyword/unsupported TOML specs, `PortOverlayRules` merger, and Blood probe generator |
+| **Tooling, MCP & CLI** | [`src/bridge.blood`](/src/bridge.blood), [`src/verify.blood`](/src/verify.blood), [`src/workspace.blood`](/src/workspace.blood), [`src/mcp.blood`](/src/mcp.blood), [`src/cli.blood`](/src/cli.blood), [`src/main.blood`](/src/main.blood) | `plan`, `diagnose`, `spec dump\|validate`, `mcp --stdio` (`7` tools), C-ABI bindings (`Ffi.links`), differential verifier, CLI |
+| **Test Suites** | [`src/lexer_tests.blood`](/src/lexer_tests.blood), [`src/parser_tests.blood`](/src/parser_tests.blood), [`src/macro_cfg_tests.blood`](/src/macro_cfg_tests.blood), [`src/spec_tables_tests.blood`](/src/spec_tables_tests.blood), [`src/sema_tests.blood`](/src/sema_tests.blood), [`src/emit_items_tests.blood`](/src/emit_items_tests.blood), [`src/emit_tests.blood`](/src/emit_tests.blood), [`src/iter_tests.blood`](/src/iter_tests.blood), [`src/tooling_tests.blood`](/src/tooling_tests.blood) | `599/599` unit, live E2E `blood check`, runtime, MCP, spec-probe, and verifier tests |
 
 ---
 
