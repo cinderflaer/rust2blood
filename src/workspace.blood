@@ -10847,6 +10847,112 @@ priv fn ws_replace_whole_ident_in_line(line: str, from: str, to: str) -> str {
     ws_bytes_str(move out)
 }
 
+priv fn ws_subst_idents_simultaneous(rhs: str, params: Vec<str>, repls: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(rhs.len() + 32)
+    let n = rhs.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let b = rhs.byte(i)
+        if b == '"' && (i == 0 || rhs.byte(i - 1) != '\\') {
+            in_str = !in_str
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if !in_str && b == '/' && i + 1 < n && rhs.byte(i + 1) == '/' {
+            let rest_v: view str = rhs[i..n]
+            out.push_str(rest_v)
+            break
+        }
+        if !in_str && ws_is_ident_char_byte(b) {
+            let start = i
+            while i < n && ws_is_ident_char_byte(rhs.byte(i)) { i += 1 }
+            let tok_v: view str = rhs[start..i]
+            let tok = tok_v.to_owned()
+            let replaced = false
+            for pi in 0..params.len() {
+                if params[pi] == tok {
+                    out.push_str(repls[pi])
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                out.push_str(tok)
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
+priv fn ws_prev_word_before(line: str, pos: u64) -> str {
+    let end = pos
+    while end > 0 && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && ws_is_ident_char_byte(line.byte(start - 1)) {
+        start -= 1
+    }
+    if start < end {
+        let wv: view str = line[start..end]
+        wv.to_owned()
+    } else {
+        ""
+    }
+}
+
+priv fn ws_replace_bare_fn_call_in_line(line: str, orig: str, target: str) -> str {
+    if orig.is_empty() || !line.contains(orig) { return line.clone() }
+    let out = std.bytes.Bytes.with_capacity(line.len() + 16)
+    let n = line.len()
+    let m = orig.len()
+    let i: u64 = 0
+    let in_str = false
+    let is_priv_decl = line.starts_with("priv fn ${orig}(") || line.starts_with("priv fn ${orig}<")
+    if is_priv_decl {
+        out.push_str("priv fn ")
+        out.push_str(target)
+        i = 8 + m
+    }
+    while i < n {
+        let b = line.byte(i)
+        if b == '"' && (i == 0 || line.byte(i - 1) != '\\') {
+            in_str = !in_str
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if !in_str && b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            let rest_v: view str = line[i..n]
+            out.push_str(rest_v)
+            break
+        }
+        if !in_str && i + m < n && ws_bytes_eq_at(line, i, orig) {
+            let prev_b: u8 = if i > 0 { line.byte(i - 1) } else { 0 }
+            let prev_ok = i == 0 || (!ws_is_ident_char_byte(prev_b) && prev_b != '.' && prev_b != ':')
+            let next_b = line.byte(i + m)
+            let next_ok = next_b == '(' || next_b == '<'
+            if prev_ok && next_ok {
+                let pw = ws_prev_word_before(line, i)
+                let kw_blocked = pw == "fn" || pw == "let" || pw == "struct" || pw == "enum" || pw == "trait" || pw == "impl" || pw == "type" || pw == "const" || pw == "static" || pw == "mod"
+                if !kw_blocked {
+                    out.push_str(target)
+                    i += m
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
 priv fn ws_expand_generic_alias_in_line(line: str, rule: WsGenericTypeAliasRule, skip_defs: Set<str>) -> str {
     if skip_defs.contains(rule.name) || !line.contains(rule.name) || !line.contains("<") { return line.clone() }
     let t = line.trim()
@@ -10888,11 +10994,12 @@ priv fn ws_expand_generic_alias_in_line(line: str, rule: WsGenericTypeAliasRule,
                 if gt < n {
                     let arg_v: view str = line[(after_i + 1)..gt]
                     let args = ws_split_top_commas(arg_v.trim())
-                    let inst = rule.rhs.clone()
+                    let repls: Vec<str> = []
                     for pi in 0..rule.params.len() {
                         let repl = if pi < args.len() { args[pi].clone() } else if pi < rule.defaults.len() && !rule.defaults[pi].is_empty() { rule.defaults[pi].clone() } else { rule.params[pi].clone() }
-                        inst = ws_replace_whole_ident_in_line(inst, rule.params[pi], repl)
+                        repls.push(repl)
                     }
+                    let inst = ws_subst_idents_simultaneous(rule.rhs, rule.params, repls)
                     out.push_str(inst)
                     i = gt + 1
                     continue
@@ -10994,7 +11101,7 @@ pub fn ws_mangle_colliding_priv_fns_dir(src_dir: str) needs { std.sys.Fs } {
             let ln = lines[li].clone()
             for ci in 0..cols.len() {
                 let orig = cols[ci]
-                ln = ws_replace_whole_ident_in_line(ln, orig, "${stem}__${orig}")
+                ln = ws_replace_bare_fn_call_in_line(ln, orig, "${stem}__${orig}")
             }
             out.push_str(ln)
             if li + 1 < lines.len() { out.push_byte('\n') }

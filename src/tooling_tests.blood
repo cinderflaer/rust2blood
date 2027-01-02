@@ -6340,15 +6340,16 @@ test "w4d_active_mod_tree_skips_orphans" {
 }
 
 test "w4d_cross_file_generic_type_alias_and_use_as" {
-    let a_src = "use std::result::Result as StdResult;\npub type MyRes<T, E = MyErr> = Result<T, E>;\npub struct Concrete {}\n"
-    let b_src = "pub fn f(x: MyRes<u32>) -> StdResult<u32, str> { Ok(1) }\n"
+    let a_src = "use std::result::Result as StdResult;\npub type MyRes<T, E = MyErr> = Result<T, E>;\npub type SwapPair<A, B> = (A, B);\npub struct Concrete {}\n"
+    let b_src = "pub fn f(x: MyRes<u32>, p: SwapPair<B, i32>) -> StdResult<u32, str> { Ok(1) }\n"
     let ast_a = parse_rust(a_src)
     let ast_b = parse_rust(b_src.clone())
     let (use_as, gen_al) = ws_collect_crate_type_alias_rules([ast_a, ast_b])
     assert use_as.contains("StdResult")
-    assert gen_al.len() == 1 && gen_al[0].name == "MyRes"
+    assert gen_al.len() == 2
     let rw = ws_apply_crate_type_alias_rules(b_src, use_as, gen_al, Set.new<str>())
     assert rw.contains("Result<u32, MyErr>") && rw.contains("Result<u32, str>")
+    assert rw.contains("(B, i32)") && !rw.contains("(i32, i32)")
     assert !rw.contains("MyRes<") && !rw.contains("StdResult<")
 }
 
@@ -6357,12 +6358,13 @@ test "w4d_mangle_colliding_priv_fns" {
         let tmp = std.r#test.TempDir.with_prefix("2blood_w4d_priv_") catch { _ => return }
         let sd = "${tmp.path()}/src"
         let _ = std.sys.Fs.make_dir_all(sd) catch { _ => () }
-        let _ = std.sys.write_text("${sd}/bash.blood", "priv fn helper(x: u32) -> u32 { x + 1 }\npriv fn unique_b() -> u32 { helper(1) }\n") catch { _ => () }
+        let _ = std.sys.write_text("${sd}/bash.blood", "priv fn helper(x: u32) -> u32 { x + 1 }\npriv fn unique_b(obj: Foo) -> u32 { let helper = 1; obj.helper() + obj.helper + helper(1) + helper }\n") catch { _ => () }
         let _ = std.sys.write_text("${sd}/zsh.blood", "priv fn helper(x: u32) -> u32 { x + 2 }\npub fn entry() -> u32 { helper(2) }\n") catch { _ => () }
         ws_mangle_colliding_priv_fns_dir(sd)
         let bash_out = std.sys.Fs.read_text("${sd}/bash.blood") catch { _ => "" }
         let zsh_out = std.sys.Fs.read_text("${sd}/zsh.blood") catch { _ => "" }
         assert bash_out.contains("priv fn bash__helper(") && bash_out.contains("bash__helper(1)") && bash_out.contains("priv fn unique_b(")
+        assert bash_out.contains("let helper = 1;") && bash_out.contains("obj.helper()") && bash_out.contains("obj.helper +")
         assert zsh_out.contains("priv fn zsh__helper(") && zsh_out.contains("zsh__helper(2)")
         let _ = tmp.close() catch { _ => () }
     }
