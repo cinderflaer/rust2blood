@@ -3875,22 +3875,48 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             ctx.impl_extra_generics.push(lifted.clone())
         }
     }
-    // Also lift sibling-impl associated types pointing at generic param assoc types (e.g. `impl DoubleEndedIterator for Either<L, R>` inheriting `Item = L.Item`).
+    // Also lift sibling/supertrait associated types actually referenced as `Self::<Assoc>` in this generic impl (e.g. `impl DoubleEndedIterator for Either<L, R>` referencing `Self::Item`, never `Extend` or concrete `struct Buffer`).
     if ctx.impl_extra_generics.is_empty() && !imp_gnames.is_empty() {
-        for (ak, av) in ctx.impl_assoc_types.entries() {
-            if ak == "Output" || imp_gnames.contains(ak) { continue }
-            if av == ak {
-                ctx.impl_extra_generics.push(ak.clone())
-                continue
+        let imp_src = span_str(ast.src, imp.span)
+        if imp_src.contains("Self::") {
+            let lifted_seen = Set.new<str>()
+            for (ak, av) in ctx.impl_assoc_types.entries() {
+                if ak == "Output" || imp_gnames.contains(ak) || lifted_seen.contains(ak) { continue }
+                if sema.structs.contains_str(ak) || sema.enums.contains_str(ak) || ctx.local_def_set.contains(ak) { continue }
+                if !imp_src.contains("Self::${ak}") { continue }
+                let dot_p = av.find(".") catch { NotFound => av.len() }
+                if dot_p > 0 && dot_p + 1 < av.len() {
+                    let ghead_v: view str = av[0..dot_p]
+                    let atail_v: view str = av[(dot_p + 1)..av.len()]
+                    let ghead = ghead_v.trim()
+                    let atail = atail_v.trim()
+                    if imp_gnames.contains(ghead) && !atail.contains(".") && !atail.contains("<") && !atail.is_empty() && atail.byte(0) >= 'A' && atail.byte(0) <= 'Z' && !sema.structs.contains_str(atail) && !sema.enums.contains_str(atail) && !ctx.local_def_set.contains(atail) {
+                        let _ = lifted_seen.insert(ak.clone())
+                        ctx.impl_extra_generics.push(ak.clone())
+                    }
+                }
             }
-            let dot_p = av.find(".") catch { NotFound => av.len() }
-            if dot_p > 0 && dot_p + 1 < av.len() {
-                let ghead_v: view str = av[0..dot_p]
-                let atail_v: view str = av[(dot_p + 1)..av.len()]
-                let ghead = ghead_v.trim()
-                let atail = atail_v.trim()
-                if imp_gnames.contains(ghead) && !atail.contains(".") && !atail.contains("<") && !atail.is_empty() && atail.byte(0) >= 'A' && atail.byte(0) <= 'Z' && !sema.structs.contains_str(atail) && !sema.enums.contains_str(atail) && !ctx.local_def_set.contains(atail) {
-                    ctx.impl_extra_generics.push(ak.clone())
+            let cand_traits: Vec<str> = []
+            let tb_l = strip_self_prefix(strip_generic_args(trait_raw))
+            if !tb_l.is_empty() {
+                cand_traits.push(tb_l.clone())
+                if ctx.trait_supers_map.get_view(tb_l) is .Some(supers) {
+                    for si_l in 0..supers.len() {
+                        cand_traits.push(supers[si_l].clone())
+                    }
+                }
+            }
+            for cti in 0..cand_traits.len() {
+                if ctx.trait_assocs_map.get_view(cand_traits[cti]) is .Some(alist) {
+                    for ai_l in 0..alist.len() {
+                        let an_l = safe_trait_assoc_name(alist[ai_l])
+                        if an_l.is_empty() || an_l == "Output" || imp_gnames.contains(an_l) || lifted_seen.contains(an_l) || ctx.impl_assoc_types.contains_str(an_l) { continue }
+                        if sema.structs.contains_str(an_l) || sema.enums.contains_str(an_l) || ctx.local_def_set.contains(an_l) { continue }
+                        if imp_src.contains("Self::${an_l}") {
+                            let _ = lifted_seen.insert(an_l.clone())
+                            ctx.impl_extra_generics.push(an_l)
+                        }
+                    }
                 }
             }
         }
@@ -7105,7 +7131,7 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                                         let rendered = ctx.out.to_str() catch { std.Malformed => "" }
                                         ctx.out = saved_out
                                         let arhs = replace_self_ty(strip_lifetimes_in_bound(rendered), tty)
-                                        if !anm.is_empty() && !arhs.is_empty() && (arhs != anm || anm != "Output") {
+                                        if !anm.is_empty() && !arhs.is_empty() && arhs != anm {
                                             let existing_m = if ctx.struct_impl_assocs.get_view(tty) is .Some(em) {
                                                 let nm = Map.new<str, str>()
                                                 for (ek, ev) in em.entries() { nm.insert(ek.clone(), ev.clone()) }

@@ -9326,6 +9326,22 @@ test "emit wave 2f corpus fixes utf8 cfg boundary sibling double ended iter and 
             Keviyah::בשז => 2,
         }
     }
+
+    pub trait MyExtend<A> {
+        fn extend_one(&mut self, a: A);
+    }
+    impl<L, R, A> MyExtend<A> for MyEither<L, R> {
+        fn extend_one(&mut self, _a: A) {}
+    }
+
+    pub struct Buffer { pub data: Vec<u8> }
+    pub trait SealedBuf { type Buffer; }
+    pub trait IntFmt { type Buffer; fn len_buf(b: &Self::Buffer) -> usize; }
+    impl SealedBuf for u64 { type Buffer = Buffer; }
+    impl IntFmt for u64 {
+        type Buffer = Vec<u8>;
+        fn len_buf(b: &Self::Buffer) -> usize { b.len() }
+    }
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
@@ -9335,6 +9351,11 @@ test "emit wave 2f corpus fixes utf8 cfg boundary sibling double ended iter and 
     assert !out.code.contains("MyEither<L, R>.Item")
     assert out.code.contains("f: (Acc, Item) -> Acc")
     assert out.code.contains("predicate: (Item) -> bool")
+    // 2b. Unused Item is NOT over-lifted onto MyEither.extend_one
+    assert !out.code.contains("MyEither.extend_one<L, R, A, Item>")
+    // 2c. Concrete struct assoc Buffer in SealedBuf does NOT clobber IntFmt's Vec<u8>
+    assert !out.code.contains("impl IntFmt<Buffer> for u64")
+    assert !out.code.contains("impl SealedBuf<Buffer> for u64")
     // 3. Match arms + to_discriminant end with commas (fixes Blood 0.0.30 parse error on `0\n._u5d1_`)
     assert out.code.contains("Keviyah._u5d1__u5d7__u5d2_ => 1,")
     assert out.code.contains("Keviyah._u5d1__u5e9__u5d6_ => 2,")
