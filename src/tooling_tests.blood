@@ -6309,6 +6309,118 @@ test "w3d_mcp_escape_and_chunked_utf8" {
     assert p.is_empty()
 }
 
+// ===========================================================================
+// Wave 4D: Active mod-tree, Cross-file aliases, priv fn mangling, Diagnose
+// ===========================================================================
+
+test "w4d_active_mod_tree_skips_orphans" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("2blood_w4d_mod_") catch { _ => return }
+        let root = tmp.path()
+        let _ = std.sys.Fs.make_dir_all("${root}/pkg/src") catch { _ => () }
+        let _ = std.sys.write_text("${root}/pkg/Cargo.toml", "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/pkg/src/lib.rs", "mod active;\n// mod dead;\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/pkg/src/active.rs", "pub fn ok() -> u32 { 1 }\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/pkg/src/dead.rs", "pub fn nope() -> u32 { 2 }\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/pkg/src/orphan.rs", "pub fn stray() -> u32 { 3 }\n") catch { _ => () }
+
+        let (_sr, rels) = ws_discover_rs_files("${root}/pkg") catch { _ => { let _ = tmp.close() catch { _ => () }; assert false; return } }
+        assert ws_contains(rels, "lib.rs") && ws_contains(rels, "active.rs")
+        assert !ws_contains(rels, "dead.rs") && !ws_contains(rels, "orphan.rs")
+
+        // Flat dir without lib.rs/main.rs still falls back to listing .rs files.
+        let _ = std.sys.Fs.make_dir_all("${root}/flat") catch { _ => () }
+        let _ = std.sys.write_text("${root}/flat/a.rs", "pub fn a() -> u32 { 1 }\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/flat/b.rs", "pub fn b() -> u32 { 2 }\n") catch { _ => () }
+        let (_fsr, frels) = ws_discover_rs_files("${root}/flat") catch { _ => { let _ = tmp.close() catch { _ => () }; assert false; return } }
+        assert ws_contains(frels, "a.rs") && ws_contains(frels, "b.rs")
+
+        let _ = tmp.close() catch { _ => () }
+    }
+}
+
+test "w4d_cross_file_generic_type_alias_and_use_as" {
+    let a_src = "use std::result::Result as StdResult;\npub type MyRes<T, E = MyErr> = Result<T, E>;\npub struct Concrete {}\n"
+    let b_src = "pub fn f(x: MyRes<u32>) -> StdResult<u32, str> { Ok(1) }\n"
+    let ast_a = parse_rust(a_src)
+    let ast_b = parse_rust(b_src.clone())
+    let (use_as, gen_al) = ws_collect_crate_type_alias_rules([ast_a, ast_b])
+    assert use_as.contains("StdResult")
+    assert gen_al.len() == 1 && gen_al[0].name == "MyRes"
+    let rw = ws_apply_crate_type_alias_rules(b_src, use_as, gen_al, Set.new<str>())
+    assert rw.contains("Result<u32, MyErr>") && rw.contains("Result<u32, str>")
+    assert !rw.contains("MyRes<") && !rw.contains("StdResult<")
+}
+
+test "w4d_mangle_colliding_priv_fns" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("2blood_w4d_priv_") catch { _ => return }
+        let sd = "${tmp.path()}/src"
+        let _ = std.sys.Fs.make_dir_all(sd) catch { _ => () }
+        let _ = std.sys.write_text("${sd}/bash.blood", "priv fn helper(x: u32) -> u32 { x + 1 }\npriv fn unique_b() -> u32 { helper(1) }\n") catch { _ => () }
+        let _ = std.sys.write_text("${sd}/zsh.blood", "priv fn helper(x: u32) -> u32 { x + 2 }\npub fn entry() -> u32 { helper(2) }\n") catch { _ => () }
+        ws_mangle_colliding_priv_fns_dir(sd)
+        let bash_out = std.sys.Fs.read_text("${sd}/bash.blood") catch { _ => "" }
+        let zsh_out = std.sys.Fs.read_text("${sd}/zsh.blood") catch { _ => "" }
+        assert bash_out.contains("priv fn bash__helper(") && bash_out.contains("bash__helper(1)") && bash_out.contains("priv fn unique_b(")
+        assert zsh_out.contains("priv fn zsh__helper(") && zsh_out.contains("zsh__helper(2)")
+        let _ = tmp.close() catch { _ => () }
+    }
+}
+
+test "w4d_diagnose_full_template_and_multicrate_sourcemap" {
+    let raw = "[check] rejected dot_call: no method .rem_euclid on i32 (src/lib.blood) at src/lib.blood:10:5\n[check] rejected dot_call: no method .rem_euclid on i32 (src/lib.blood) at src/lib.blood:14:5\n[check] rejected type_mismatch: expected u32, found i64 at src/lib.blood:20:5\n[load] rejected unbound_name: Foo is not bound; did you mean bar.Foo? (src/lib.blood) at src/lib.blood:25:5\n"
+    let dr = diagnose_check_output("out", false, raw, "", 10)
+    assert dr.total_diagnostics == 4 && dr.cluster_count == 3
+    assert dr.clusters[0].count == 2 && dr.clusters[0].fix_category == "missing_method" && dr.clusters[0].symbol.contains("rem_euclid")
+    let saw_tm = false
+    let saw_ms = false
+    for i in 0..dr.clusters.len() {
+        let c = dr.clusters[i]
+        if c.fix_category == "type_mismatch" && c.symbol.contains("expected u32, found i64") { saw_tm = true }
+        if c.fix_category == "missing_symbol" && c.symbol == "Foo" { saw_ms = true }
+    }
+    assert saw_tm && saw_ms
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("2blood_w4d_sm_") catch { _ => return }
+        let root = tmp.path()
+        let _ = std.sys.Fs.make_dir_all("${root}/ws/sub/src") catch { _ => () }
+        let _ = std.sys.Fs.make_dir_all("${root}/out/sub/src") catch { _ => () }
+        let _ = std.sys.write_text("${root}/ws/sub/src/lib.rs", "\n\npub fn boom(x: u32) -> u32 {\n    x\n}\n") catch { _ => () }
+        let _ = std.sys.write_text("${root}/out/sub/src/lib.blood", "namespace sub\n\npub fn boom(x: u32) -> u32 {\n    x\n}\n") catch { _ => () }
+        let frep = WorkspaceFileReport {
+            unit: "lib",
+            rel_path: "lib.rs",
+            blood_file: "sub/src/lib.blood",
+            blood_namespace: "sub",
+            translated_count: 1,
+            blocked_count: 0,
+            parse_error_count: 0,
+            status: "translated",
+            error: "",
+        }
+        let entries = ws_build_report_sourcemap_multi(["sub"], ["${root}/ws/sub"], "${root}/out", [frep])
+        assert entries.len() == 1 && entries[0].symbol == "boom" && entries[0].rust_line == 3 && entries[0].blood_line == 3
+        let _ = tmp.close() catch { _ => () }
+    }
+}
+
+test "w4d_spec_dump_rules_and_translate_features" {
+    let p1 = parse_cli_args(["spec", "dump", "--rules"])
+    assert p1.error.is_empty() && p1.command == "spec" && p1.subcommand == "dump" && p1.spec_dump_rules
+    let p2 = parse_cli_args(["translate", "foo.rs", "--no-default-features", "--features", "serde,alloc"])
+    assert p2.error.is_empty() && p2.no_default_features && p2.features == "serde,alloc"
+}
+
+test "w4d_multiline_cfg_attr_skip" {
+    let src = "#[cfg(feature = \"env\")]\n#[cfg_attr(\n    feature = \"deprecated\",\n    deprecated(note = \"old\")\n)]\npub fn env_only() -> u32 { 1 }\npub fn keep_me() -> u32 { 2 }\n"
+    let dis = Set.new<str>()
+    let _ = dis.insert("env")
+    let out = ws_strip_disabled_features(src, dis)
+    assert !out.contains("env_only") && !out.contains("deprecated") && out.contains("keep_me")
+}
+
 test "w2f_toml_section_check_and_default_feature_activation" {
     let fake_ws = "[package]\nname = \"solo\"\n# mentions [workspace] in comment\ndescription = \"not a [workspace]\"\n"
     assert ws_has_toml_section(fake_ws, "[package]")

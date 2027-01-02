@@ -639,6 +639,31 @@ priv fn ws_line_refs_dep(line: str, dep: str) -> bool {
     false
 }
 
+priv fn ws_skip_attr_lines(lines: Vec<str>, start: u64) -> u64 {
+    let j = start
+    let depth: i64 = 0
+    while j < lines.len() {
+        let ln = lines[j]
+        let in_str = false
+        let i: u64 = 0
+        while i < ln.len() {
+            let b = ln.byte(i)
+            if b == '"' && (i == 0 || ln.byte(i - 1) != '\\') {
+                in_str = !in_str
+            } else if !in_str && b == '/' && i + 1 < ln.len() && ln.byte(i + 1) == '/' {
+                break
+            } else if !in_str {
+                if b == '[' { depth += 1 }
+                else if b == ']' { depth -= 1 }
+            }
+            i += 1
+        }
+        j += 1
+        if depth <= 0 { break }
+    }
+    j
+}
+
 pub fn ws_strip_unavailable_dev_dep_blocks_counted(src: str, missing_dev_deps: Set<str>) -> (str, u64) {
     if missing_dev_deps.is_empty() {
         return (src.clone(), 0)
@@ -664,7 +689,11 @@ pub fn ws_strip_unavailable_dev_dep_blocks_counted(src: str, missing_dev_deps: S
             let j = i + 1
             while j < lines.len() {
                 let tj = lines[j].trim()
-                if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("//") {
+                if tj.starts_with("#[") {
+                    j = ws_skip_attr_lines(lines, j)
+                    continue
+                }
+                if tj.is_empty() || tj.starts_with("//") {
                     j += 1
                     continue
                 }
@@ -693,7 +722,11 @@ pub fn ws_strip_unavailable_dev_dep_blocks_counted(src: str, missing_dev_deps: S
             let j = i + 1
             while j < lines.len() {
                 let tj = lines[j].trim()
-                if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("//") {
+                if tj.starts_with("#[") {
+                    j = ws_skip_attr_lines(lines, j)
+                    continue
+                }
+                if tj.is_empty() || tj.starts_with("//") {
                     j += 1
                     continue
                 }
@@ -1574,7 +1607,11 @@ pub fn ws_strip_disabled_features(src: str, disabled: Set<str>) -> str {
             let j = next_i
             while j < lines.len() {
                 let tj = lines[j].trim()
-                if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("///") || tj.starts_with("//") {
+                if tj.starts_with("#[") {
+                    j = ws_skip_attr_lines(lines, j)
+                    continue
+                }
+                if tj.is_empty() || tj.starts_with("///") || tj.starts_with("//") {
                     j += 1
                     continue
                 }
@@ -1660,7 +1697,11 @@ priv fn ws_strip_no_std_cfg_std_io(src: str, is_no_std: bool) -> str {
             let j = i + 1
             while j < lines.len() {
                 let tj = lines[j].trim()
-                if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("///") || tj.starts_with("//") {
+                if tj.starts_with("#[") {
+                    j = ws_skip_attr_lines(lines, j)
+                    continue
+                }
+                if tj.is_empty() || tj.starts_with("///") || tj.starts_with("//") {
                     j += 1
                     continue
                 }
@@ -2445,13 +2486,15 @@ priv fn ws_collect_disabled_mod_names(src: str, disabled: Set<str>, mut excluded
             let pending_path = ""
             while j < lines.len() {
                 let tj = lines[j].trim()
-                if tj.is_empty() || tj.starts_with("#[") || tj.starts_with("///") || tj.starts_with("//") {
-                    if tj.starts_with("#[") {
-                        let p = ws_extract_attr_path(tj)
-                        if !p.is_empty() {
-                            pending_path = p
-                        }
+                if tj.starts_with("#[") {
+                    let p = ws_extract_attr_path(tj)
+                    if !p.is_empty() {
+                        pending_path = p
                     }
+                    j = ws_skip_attr_lines(lines, j)
+                    continue
+                }
+                if tj.is_empty() || tj.starts_with("///") || tj.starts_with("//") {
                     j += 1
                     continue
                 }
@@ -2576,9 +2619,11 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
             }
         }
     }
+    let has_root_entry = !target_rels.is_empty()
     let lib_rs = std.path.join(root_dir, "lib.rs")
     let main_rs = std.path.join(root_dir, "main.rs")
     if (std.sys.Fs.exists(lib_rs)?) && !ws_contains(seen, "lib.rs") {
+        has_root_entry = true
         seen.push("lib.rs")
         rels.push("lib.rs")
         let lib_src = std.sys.Fs.read_text(lib_rs)?
@@ -2592,6 +2637,7 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
         }
     }
     if (std.sys.Fs.exists(main_rs)?) && !ws_contains(seen, "main.rs") {
+        has_root_entry = true
         seen.push("main.rs")
         rels.push("main.rs")
         let main_src = std.sys.Fs.read_text(main_rs)?
@@ -2629,17 +2675,21 @@ pub fn ws_discover_rs_files_ex(input_path: str, disabled: Set<str>) -> (str, Vec
             }
         }
     }
-    let entries = std.sys.Fs.list(root_dir)?
-    for i in 0..entries.len() {
-        let name = entries[i].name
-        if ws_is_rs_file(name) && !ws_contains(seen, name) {
-            let stem_v: view str = name[0..(name.len() - 3)]
-            let stem = stem_v.to_owned()
-            if disabled.contains(stem) || excluded_mods.contains(stem) || included_rels.contains(name) {
-                continue
+    // Only fall back to flat directory globbing when no crate root (lib.rs / main.rs / Cargo target) exists.
+    // When a crate root exists, dead/orphan/commented-out .rs files must NOT be pulled into translation.
+    if !has_root_entry {
+        let entries = std.sys.Fs.list(root_dir)?
+        for i in 0..entries.len() {
+            let name = entries[i].name
+            if ws_is_rs_file(name) && !ws_contains(seen, name) {
+                let stem_v: view str = name[0..(name.len() - 3)]
+                let stem = stem_v.to_owned()
+                if disabled.contains(stem) || excluded_mods.contains(stem) || included_rels.contains(name) {
+                    continue
+                }
+                seen.push(name.clone())
+                rels.push(name.clone())
             }
-            seen.push(name.clone())
-            rels.push(name.clone())
         }
     }
     (root_dir, move rels)
@@ -7112,6 +7162,20 @@ priv fn run_single_crate_into(
             }
         }
     }
+    let (sc_use_as, sc_gen_aliases) = ws_collect_crate_type_alias_rules(parsed_asts)
+    if !sc_use_as.is_empty() || !sc_gen_aliases.is_empty() {
+        for ki in 0..kept_srcs.len() {
+            let rw_ta = ws_apply_crate_type_alias_rules(kept_srcs[ki], sc_use_as, sc_gen_aliases, file_local_defs[ki])
+            if rw_ta != kept_srcs[ki] {
+                kept_srcs[ki] = rw_ta.clone()
+                let new_ast = parse_rust(move rw_ta)
+                let new_sema = analyze_ast(new_ast)
+                ws_collect_fn_ret_types(new_sema, mut sc_fn_ret_seen, mut sc_fn_ret_types)
+                parsed_asts[ki] = move new_ast
+                parsed_semas[ki] = move new_sema
+            }
+        }
+    }
     let sc_type_conflicts = ws_collect_type_alias_conflicts(parsed_asts, parsed_semas)
     for ki in 0..parsed_asts.len() {
         ws_collect_type_aliases_scoped(parsed_asts[ki], parsed_semas[ki], sc_type_conflicts, mut sc_fn_ret_seen, mut sc_fn_ret_types)
@@ -8501,6 +8565,29 @@ pub fn run_workspace(
             let r_seen = Set.new<str>()
             let r_list: Vec<str> = []
             let crate_ty_conflicts = ws_collect_type_alias_conflicts_files(parsed_by_idx[i].files)
+            let mc_srcs: Vec<str> = []
+            let mc_concrete = Set.new<str>()
+            for fi in 0..parsed_by_idx[i].files.len() {
+                mc_srcs.push(parsed_by_idx[i].files[fi].ast.src.clone())
+                let f_c = ws_collect_file_concrete_type_names(parsed_by_idx[i].files[fi].ast)
+                for fnm in f_c.items_view() {
+                    let _ = mc_concrete.insert(fnm.clone())
+                }
+            }
+            let (mc_use_as, mc_gen_aliases) = ws_collect_crate_type_alias_rules_from_srcs(mc_srcs, mc_concrete)
+            if !mc_use_as.is_empty() || !mc_gen_aliases.is_empty() {
+                for fi in 0..parsed_by_idx[i].files.len() {
+                    let raw_f = parsed_by_idx[i].files[fi].ast.src
+                    let f_local = ws_collect_file_concrete_type_names(parsed_by_idx[i].files[fi].ast)
+                    let rw_ta = ws_apply_crate_type_alias_rules(raw_f, mc_use_as, mc_gen_aliases, f_local)
+                    if rw_ta != raw_f {
+                        let new_ast = parse_rust(move rw_ta)
+                        let new_sema = analyze_ast(new_ast)
+                        parsed_by_idx[i].files[fi].ast = move new_ast
+                        parsed_by_idx[i].files[fi].sema = move new_sema
+                    }
+                }
+            }
             for fi in 0..parsed_by_idx[i].files.len() {
                 ws_collect_fn_ret_types(parsed_by_idx[i].files[fi].sema, mut r_seen, mut r_list)
                 ws_collect_type_aliases_scoped(parsed_by_idx[i].files[fi].ast, parsed_by_idx[i].files[fi].sema, crate_ty_conflicts, mut r_seen, mut r_list)
@@ -9126,6 +9213,7 @@ pub fn run_workspace(
                 let resolved_code = ws_rewrite_qualified_type_aliases(ws_rewrite_cg_type_args(ws_rewrite_fn_mut_call_args(ws_rewrite_u8_table_shifts(ws_rewrite_tuple_struct_ctors(ws_rewrite_assoc_consts(pending_codes[pi], assoc_consts, typed_assoc_consts), tuple_structs), u8_table_consts), fn_mut_params), ws_cg_structs), ws_qual_aliases, ws_mod_set)
                 ws_write_text_fast(pending_paths[pi], move resolved_code)?
             }
+            ws_mangle_colliding_priv_fns_dir(std.path.join(std.path.join(out_dir, member_pkgs[ei]), "src"))
         }
         for wi in 0..member_pkgs.len() {
             let mpkg = member_pkgs[wi].clone()
@@ -9255,7 +9343,7 @@ pub fn run_workspace(
             missing_deps: ws_missing_deps,
             cfg_skipped_files: ws_cfg_skipped,
         }
-        let ws_sm = ws_build_report_sourcemap(input_path, out_dir, report.files)
+        let ws_sm = ws_build_report_sourcemap_multi(member_pkgs, member_abs_paths, out_dir, report.files)
         ws_write_text_fast(std.path.join(out_dir, "sourcemap.json"), format_sourcemap_json(ws_sm))?
         ws_write_text_fast(std.path.join(out_dir, "translation.json"), format_workspace_report_json(report))?
         return report
@@ -9302,6 +9390,7 @@ pub fn run_workspace(
         let it_cnt = ws_emit_integration_tests(sc_base_dir, out_dir, sc_ns, opts)?
         total_files += it_cnt
     }
+    ws_mangle_colliding_priv_fns_dir(std.path.join(out_dir, "src"))
 
     let check_ok: bool = false
     let check_ran: bool = false
@@ -10059,33 +10148,128 @@ pub struct DiagReport {
     pub clusters: Vec<DiagCluster>
 }
 
+priv fn ws_build_report_sourcemap_multi(
+    member_pkgs: Vec<str>,
+    member_abs_paths: Vec<str>,
+    out_dir: str,
+    files: Vec<WorkspaceFileReport>,
+) -> Vec<WsSourceMapEntry> needs { std.sys.Fs } {
+    let all: Vec<WsSourceMapEntry> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        let rpath = ""
+        for mi in 0..member_pkgs.len() {
+            let prefix = "${member_pkgs[mi]}/"
+            if f.blood_file.starts_with(prefix) {
+                let mdir = member_abs_paths[mi]
+                let cand1 = std.path.join(mdir, f.rel_path)
+                let cand2 = std.path.join(std.path.join(mdir, "src"), f.rel_path)
+                if std.sys.Fs.exists(cand1) catch { _ => false } {
+                    rpath = cand1
+                } else if std.sys.Fs.exists(cand2) catch { _ => false } {
+                    rpath = cand2
+                }
+                break
+            }
+        }
+        if rpath.is_empty() { continue }
+        let bpath = if f.blood_file.starts_with("/") { f.blood_file.clone() } else { std.path.join(out_dir, f.blood_file) }
+        let rsrc = std.sys.Fs.read_text(rpath) catch { _ => "" }
+        let bsrc = std.sys.Fs.read_text(bpath) catch { _ => "" }
+        if rsrc.is_empty() || bsrc.is_empty() { continue }
+        let sub = ws_build_file_sourcemap(f.rel_path, rsrc, f.blood_file, bsrc)
+        for si in 0..sub.len() {
+            let e = sub[si]
+            all.push(WsSourceMapEntry {
+                rust_file: e.rust_file.clone(),
+                rust_line: e.rust_line,
+                blood_file: e.blood_file.clone(),
+                blood_line: e.blood_line,
+                symbol: e.symbol.clone(),
+                kind: e.kind.clone(),
+                status: e.status.clone(),
+                blocked_reason: e.blocked_reason.clone(),
+            })
+        }
+    }
+    all
+}
+
 priv fn ws_diag_fix_category(code: str, msg: str) -> str {
     let c = code
     if c.contains("unbound") || msg.contains("is not bound") { return "missing_symbol" }
-    if c.contains("syntax") || c.contains("parse") || msg.contains("expected ") { return "syntax" }
+    if c.contains("dot_call") || msg.contains("no method ") { return "missing_method" }
+    if c.contains("unsupported_pattern") { return "unsupported_pattern" }
+    if c.contains("invalid_copy") { return "invalid_copy" }
     if c.contains("type") || msg.contains("mismatch") || msg.contains("type argument") { return "type_mismatch" }
+    if c.contains("syntax") || c.contains("parse") || msg.contains("expected ") { return "syntax" }
     if c.contains("view_escapes") || c.contains("live_view") || c.contains("moved_read_param") || c.contains("borrow") { return "ownership" }
     if c.contains("duplicate") || c.contains("overlapping_impl") || c.contains("already defined") { return "duplicate" }
     if c.contains("not_built_yet") || c.contains("unsupported") || c.contains("trait_call") { return "unsupported_construct" }
     "other"
 }
 
-priv fn ws_diag_extract_symbol(msg: str) -> str {
+priv fn ws_diag_normalize_sig(msg: str) -> str {
     let t = msg.trim()
-    let end_p: u64 = 0
-    while end_p < t.len() {
-        let b = t.byte(end_p)
-        if ws_is_ident_char_byte(b) || b == '.' || b == ':' {
-            end_p += 1
+    let cut = t.len()
+    let p_at = t.find(" at ") catch { NotFound { .. } => t.len() }
+    if p_at < cut { cut = p_at }
+    let p_sc = t.find("; ") catch { NotFound { .. } => t.len() }
+    if p_sc < cut { cut = p_sc }
+    let p_par = t.find(" (") catch { NotFound { .. } => t.len() }
+    if p_par < cut { cut = p_par }
+    let sv: view str = t[0..cut]
+    let base = sv.trim()
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    let i: u64 = 0
+    while i < base.len() {
+        let b = base.byte(i)
+        if b == '`' {
+            i += 1
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let prev_ident = i > 0 && ws_is_ident_char_byte(base.byte(i - 1))
+            if prev_ident {
+                while i < base.len() && base.byte(i) >= '0' && base.byte(i) <= '9' {
+                    out.push_byte(base.byte(i))
+                    i += 1
+                }
+            } else {
+                while i < base.len() && base.byte(i) >= '0' && base.byte(i) <= '9' { i += 1 }
+                out.push_str("<N>")
+            }
         } else {
-            break
+            out.push_byte(b)
+            i += 1
         }
     }
-    if end_p > 0 {
-        let sv: view str = t[0..end_p]
-        return sv.to_owned()
+    let s = out.to_str() catch { std.Malformed { .. } => base }
+    if s.len() > 96 {
+        let sv2: view str = s[0..96]
+        return sv2.trim()
     }
-    "unknown"
+    if s.is_empty() { "unknown" } else { s }
+}
+
+priv fn ws_diag_extract_symbol_for_code(code: str, msg: str) -> str {
+    if code.contains("unbound") || msg.contains("is not bound") {
+        let t = msg.trim()
+        let end_p: u64 = 0
+        while end_p < t.len() {
+            let b = t.byte(end_p)
+            if ws_is_ident_char_byte(b) || b == '.' || b == ':' {
+                end_p += 1
+            } else {
+                break
+            }
+        }
+        if end_p > 0 {
+            let sv: view str = t[0..end_p]
+            return sv.to_owned()
+        }
+    }
+    ws_diag_normalize_sig(msg)
 }
 
 priv fn ws_diag_lookup_rust_loc(sm_entries: Vec<WsSourceMapEntry>, blood_file: str, blood_line: u64) -> str {
@@ -10204,7 +10388,7 @@ pub fn diagnose_check_output(out_dir: str, check_ok: bool, check_output: str, so
             continue
         }
         total_diags += 1
-        let sym = ws_diag_extract_symbol(msg)
+        let sym = ws_diag_extract_symbol_for_code(code, msg)
         let fcat = ws_diag_fix_category(code, msg)
         let (bf, bl) = ws_parse_blood_loc_tail(msg)
         let bloc = if !bf.is_empty() { "${bf}:${bl}" } else { "" }
@@ -10398,5 +10582,423 @@ pub fn run_spec_validate(
         (true, "spec validate ok: blood=${detected_ver} spec=${active_blood_version(bspec)} types=${merged.type_map.len()} methods=${merged.method_map.len()}")
     } else {
         (false, "spec validate fail: blood=${detected_ver} spec=${active_blood_version(bspec)}\n${check_out}")
+    }
+}
+
+// ===========================================================================
+// Wave 4D: Cross-file Generic Type Aliases, `use X as Y`, & `priv fn` Mangling
+// ===========================================================================
+
+pub struct WsGenericTypeAliasRule {
+    pub name: str
+    pub params: Vec<str>
+    pub defaults: Vec<str>
+    pub rhs: str
+}
+
+priv fn ws_collect_file_concrete_type_names(ast: Ast) -> Set<str> {
+    let out = Set.new<str>()
+    for ii in 0..ast.root_items.len() {
+        let iid = ast.root_items[ii]
+        if iid.to_u64() >= ast.items.len() { continue }
+        let ik = ast.items[iid.to_u64()].kind
+        if ik is .Struct(sid) && sid.to_u64() < ast.structs.len() {
+            let _ = out.insert(span_str(ast.src, ast.structs[sid.to_u64()].name))
+        } else if ik is .Enum(eid) && eid.to_u64() < ast.enums.len() {
+            let _ = out.insert(span_str(ast.src, ast.enums[eid.to_u64()].name))
+        } else if ik is .Trait(tid) && tid.to_u64() < ast.traits.len() {
+            let _ = out.insert(span_str(ast.src, ast.traits[tid.to_u64()].name))
+        } else if ik is .TypeAlias(taid) && taid.to_u64() < ast.type_aliases.len() {
+            let _ = out.insert(span_str(ast.src, ast.type_aliases[taid.to_u64()].name))
+        }
+    }
+    out
+}
+
+priv fn ws_split_top_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '<' || b == '(' || b == '[' { depth += 1 }
+        else if b == '>' || b == ')' || b == ']' { if depth > 0 { depth -= 1 } }
+        else if b == ',' && depth == 0 {
+            let pv: view str = s[start..i]
+            let p = pv.trim()
+            if !p.is_empty() { out.push(p) }
+            start = i + 1
+        }
+    }
+    let tail_v: view str = s[start..s.len()]
+    let tail = tail_v.trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}
+
+priv fn ws_parse_generic_type_alias_line(line: str) -> Option<WsGenericTypeAliasRule> {
+    let t = line.trim()
+    let rest = t
+    if rest.starts_with("pub(crate) ") { let rv: view str = rest[11..rest.len()]; rest = rv.trim() }
+    else if rest.starts_with("pub(super) ") { let rv: view str = rest[11..rest.len()]; rest = rv.trim() }
+    else if rest.starts_with("pub ") { let rv: view str = rest[4..rest.len()]; rest = rv.trim() }
+    else { return .None }
+    if !rest.starts_with("type ") { return .None }
+    let av: view str = rest[5..rest.len()]
+    let after = av.trim()
+    let j: u64 = 0
+    while j < after.len() && ws_is_ident_char_byte(after.byte(j)) { j += 1 }
+    if j == 0 { return .None }
+    let nm_v: view str = after[0..j]
+    let nm = nm_v.trim()
+    if nm.is_empty() || !(nm.byte(0) >= 'A' && nm.byte(0) <= 'Z') { return .None }
+    let tail_v: view str = after[j..after.len()]
+    let tail = tail_v.trim()
+    if !tail.starts_with("<") { return .None }
+    let depth: i64 = 0
+    let gt: u64 = tail.len()
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if b == '<' { depth += 1 }
+        else if b == '>' {
+            depth -= 1
+            if depth == 0 { gt = i; break }
+        }
+    }
+    if gt >= tail.len() { return .None }
+    let pv: view str = tail[1..gt]
+    let param_parts = ws_split_top_commas(pv.trim())
+    let params: Vec<str> = []
+    let defaults: Vec<str> = []
+    for pi in 0..param_parts.len() {
+        let pp = param_parts[pi]
+        if pp.starts_with("'") || pp.starts_with("const ") { continue }
+        let eq = pp.find("=") catch { NotFound { .. } => pp.len() }
+        let pn_v: view str = pp[0..eq]
+        let pn_raw = pn_v.trim()
+        let col = pn_raw.find(":") catch { NotFound { .. } => pn_raw.len() }
+        let pnm_v: view str = pn_raw[0..col]
+        let pnm = pnm_v.trim()
+        let def = if eq + 1 < pp.len() { let dv: view str = pp[(eq + 1)..pp.len()]; dv.trim() } else { "" }
+        if !pnm.is_empty() {
+            params.push(pnm)
+            defaults.push(def)
+        }
+    }
+    if params.is_empty() { return .None }
+    let after_gt_v: view str = tail[(gt + 1)..tail.len()]
+    let after_gt = after_gt_v.trim()
+    if !after_gt.starts_with("=") { return .None }
+    let rhs_v: view str = after_gt[1..after_gt.len()]
+    let rhs_raw = rhs_v.trim()
+    let semi = rhs_raw.find(";") catch { NotFound { .. } => return .None }
+    let rhs_c_v: view str = rhs_raw[0..semi]
+    let rhs = rhs_c_v.trim()
+    if rhs.is_empty() { return .None }
+    .Some(WsGenericTypeAliasRule { name: nm, params: params, defaults: defaults, rhs: rhs })
+}
+
+priv fn ws_parse_use_as_alias_line(line: str) -> Option<(str, str)> {
+    let t = line.trim()
+    let rest = t
+    if rest.starts_with("pub(crate) ") { let rv: view str = rest[11..rest.len()]; rest = rv.trim() }
+    else if rest.starts_with("pub(super) ") { let rv: view str = rest[11..rest.len()]; rest = rv.trim() }
+    else if rest.starts_with("pub ") { let rv: view str = rest[4..rest.len()]; rest = rv.trim() }
+    if !rest.starts_with("use ") { return .None }
+    if rest.contains("{") { return .None }
+    let semi = rest.find(";") catch { NotFound { .. } => return .None }
+    let uv: view str = rest[4..semi]
+    let body = uv.trim()
+    let asp = body.find(" as ") catch { NotFound { .. } => return .None }
+    let lhs_v: view str = body[0..asp]
+    let lhs = lhs_v.trim()
+    let rhs_v: view str = body[(asp + 4)..body.len()]
+    let alias = rhs_v.trim()
+    if alias.is_empty() || alias == "_" || !(alias.byte(0) >= 'A' && alias.byte(0) <= 'Z') { return .None }
+    for ai in 0..alias.len() {
+        if !ws_is_ident_char_byte(alias.byte(ai)) { return .None }
+    }
+    let last_sep: u64 = 0
+    let found_sep = false
+    for i in 0..lhs.len() {
+        if i + 1 < lhs.len() && lhs.byte(i) == ':' && lhs.byte(i + 1) == ':' {
+            last_sep = i + 2
+            found_sep = true
+        }
+    }
+    let orig_v: view str = if found_sep { lhs[last_sep..lhs.len()] } else { lhs[0..lhs.len()] }
+    let orig = orig_v.trim()
+    if orig.is_empty() || orig == alias || !(orig.byte(0) >= 'A' && orig.byte(0) <= 'Z') { return .None }
+    for oi in 0..orig.len() {
+        if !ws_is_ident_char_byte(orig.byte(oi)) { return .None }
+    }
+    .Some((alias, orig))
+}
+
+pub fn ws_collect_crate_type_alias_rules_from_srcs(srcs: Vec<str>, concrete: Set<str>) -> (Map<str, str>, Vec<WsGenericTypeAliasRule>) {
+    let use_as = Map.new<str, str>()
+    let use_conflicts = Set.new<str>()
+    let gen_map = Map.new<str, u64>()
+    let gen_conflicts = Set.new<str>()
+    let gen_list: Vec<WsGenericTypeAliasRule> = []
+    for ki in 0..srcs.len() {
+        let lines = srcs[ki].lines()
+        for li in 0..lines.len() {
+            let ln = lines[li]
+            if ln.contains(" as ") && ln.contains("use ") {
+                if ws_parse_use_as_alias_line(ln) is .Some((alias, orig)) {
+                    if !concrete.contains(alias) {
+                        if use_as.get_view(alias) is .Some(prev) {
+                            if prev != orig { let _ = use_conflicts.insert(alias.clone()) }
+                        } else {
+                            use_as.insert(alias, orig)
+                        }
+                    }
+                }
+            }
+            if ln.contains("type ") && ln.contains("<") && ln.contains("=") {
+                if ws_parse_generic_type_alias_line(ln) is .Some(rule) {
+                    if !concrete.contains(rule.name) {
+                        if gen_map.get_view(rule.name) is .Some(gi) {
+                            if gen_list[gi].rhs != rule.rhs { let _ = gen_conflicts.insert(rule.name.clone()) }
+                        } else {
+                            gen_map.insert(rule.name.clone(), gen_list.len())
+                            gen_list.push(rule)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let clean_use = Map.new<str, str>()
+    for (ak, av) in use_as.entries() {
+        if !use_conflicts.contains(ak) && !concrete.contains(ak) {
+            clean_use.insert(ak.clone(), av.clone())
+        }
+    }
+    let clean_gen: Vec<WsGenericTypeAliasRule> = []
+    for gi in 0..gen_list.len() {
+        let r = gen_list[gi]
+        if !gen_conflicts.contains(r.name) && !concrete.contains(r.name) {
+            let ps: Vec<str> = []
+            for pi in 0..r.params.len() { ps.push(r.params[pi].clone()) }
+            let ds: Vec<str> = []
+            for di in 0..r.defaults.len() { ds.push(r.defaults[di].clone()) }
+            clean_gen.push(WsGenericTypeAliasRule { name: r.name.clone(), params: ps, defaults: ds, rhs: r.rhs.clone() })
+        }
+    }
+    (clean_use, clean_gen)
+}
+
+pub fn ws_collect_crate_type_alias_rules(asts: Vec<Ast>) -> (Map<str, str>, Vec<WsGenericTypeAliasRule>) {
+    let concrete = Set.new<str>()
+    let srcs: Vec<str> = []
+    for ki in 0..asts.len() {
+        let ast = asts[ki]
+        srcs.push(ast.src.clone())
+        for ii in 0..ast.root_items.len() {
+            let iid = ast.root_items[ii]
+            if iid.to_u64() >= ast.items.len() { continue }
+            let ik = ast.items[iid.to_u64()].kind
+            if ik is .Struct(sid) && sid.to_u64() < ast.structs.len() {
+                let _ = concrete.insert(span_str(ast.src, ast.structs[sid.to_u64()].name))
+            } else if ik is .Enum(eid) && eid.to_u64() < ast.enums.len() {
+                let _ = concrete.insert(span_str(ast.src, ast.enums[eid.to_u64()].name))
+            } else if ik is .Trait(tid) && tid.to_u64() < ast.traits.len() {
+                let _ = concrete.insert(span_str(ast.src, ast.traits[tid.to_u64()].name))
+            }
+        }
+    }
+    ws_collect_crate_type_alias_rules_from_srcs(srcs, concrete)
+}
+
+priv fn ws_replace_whole_ident_in_line(line: str, from: str, to: str) -> str {
+    if from.is_empty() || !line.contains(from) { return line.clone() }
+    let out = std.bytes.Bytes.with_capacity(line.len() + 16)
+    let n = line.len()
+    let m = from.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let b = line.byte(i)
+        if b == '"' && (i == 0 || line.byte(i - 1) != '\\') {
+            in_str = !in_str
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if !in_str && b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            let rest_v: view str = line[i..n]
+            out.push_str(rest_v)
+            break
+        }
+        if !in_str && i + m <= n && ws_bytes_eq_at(line, i, from) {
+            let prev_ok = i == 0 || !ws_is_ident_char_byte(line.byte(i - 1))
+            let next_ok = i + m >= n || !ws_is_ident_char_byte(line.byte(i + m))
+            if prev_ok && next_ok {
+                out.push_str(to)
+                i += m
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
+priv fn ws_expand_generic_alias_in_line(line: str, rule: WsGenericTypeAliasRule, skip_defs: Set<str>) -> str {
+    if skip_defs.contains(rule.name) || !line.contains(rule.name) || !line.contains("<") { return line.clone() }
+    let t = line.trim()
+    if t.starts_with("pub type ${rule.name}<") || t.starts_with("type ${rule.name}<") || t.starts_with("pub(crate) type ${rule.name}<") {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len() + 32)
+    let n = line.len()
+    let m = rule.name.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let b = line.byte(i)
+        if b == '"' && (i == 0 || line.byte(i - 1) != '\\') {
+            in_str = !in_str
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if !in_str && b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            let rest_v: view str = line[i..n]
+            out.push_str(rest_v)
+            break
+        }
+        if !in_str && i + m < n && ws_bytes_eq_at(line, i, rule.name) {
+            let prev_ok = i == 0 || !ws_is_ident_char_byte(line.byte(i - 1))
+            let after_i = i + m
+            if prev_ok && line.byte(after_i) == '<' {
+                let depth: i64 = 0
+                let gt: u64 = n
+                for k in after_i..n {
+                    let kb = line.byte(k)
+                    if kb == '<' { depth += 1 }
+                    else if kb == '>' {
+                        depth -= 1
+                        if depth == 0 { gt = k; break }
+                    }
+                }
+                if gt < n {
+                    let arg_v: view str = line[(after_i + 1)..gt]
+                    let args = ws_split_top_commas(arg_v.trim())
+                    let inst = rule.rhs.clone()
+                    for pi in 0..rule.params.len() {
+                        let repl = if pi < args.len() { args[pi].clone() } else if pi < rule.defaults.len() && !rule.defaults[pi].is_empty() { rule.defaults[pi].clone() } else { rule.params[pi].clone() }
+                        inst = ws_replace_whole_ident_in_line(inst, rule.params[pi], repl)
+                    }
+                    out.push_str(inst)
+                    i = gt + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    ws_bytes_str(move out)
+}
+
+pub fn ws_apply_crate_type_alias_rules(
+    src: str,
+    use_as: Map<str, str>,
+    gen_aliases: Vec<WsGenericTypeAliasRule>,
+    local_defs: Set<str>,
+) -> str {
+    if use_as.is_empty() && gen_aliases.is_empty() { return src.clone() }
+    let lines = src.lines()
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    for li in 0..lines.len() {
+        let ln = lines[li].clone()
+        let t = ln.trim()
+        let is_decl = t.starts_with("use ") || t.starts_with("pub use ") || t.starts_with("pub(crate) use ")
+            || t.starts_with("type ") || t.starts_with("pub type ") || t.starts_with("pub(crate) type ")
+            || t.starts_with("//")
+        if !is_decl {
+            for (ak, av) in use_as.entries() {
+                if !local_defs.contains(ak) && ln.contains(ak) {
+                    ln = ws_replace_whole_ident_in_line(ln, ak, av)
+                }
+            }
+            for gi in 0..gen_aliases.len() {
+                ln = ws_expand_generic_alias_in_line(ln, gen_aliases[gi], local_defs)
+            }
+        }
+        out.push_str(ln)
+        if li + 1 < lines.len() { out.push_byte('\n') }
+    }
+    ws_bytes_str(move out)
+}
+
+pub fn ws_mangle_colliding_priv_fns_dir(src_dir: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(src_dir) catch { _ => false }) { return }
+    let ents = std.sys.Fs.list(src_dir) catch { _ => return }
+    let files: Vec<str> = []
+    for i in 0..ents.len() {
+        let nm = ents[i].name
+        if nm.ends_with(".blood") && !nm.starts_with(".") {
+            files.push(nm.clone())
+        }
+    }
+    if files.len() < 2 { return }
+    ws_sort_strs(mut files)
+    let fn_counts = Map.new<str, u64>()
+    let file_priv_fns: Vec<Vec<str>> = []
+    let file_srcs: Vec<str> = []
+    for fi in 0..files.len() {
+        let txt = std.sys.Fs.read_text(std.path.join(src_dir, files[fi])) catch { _ => "" }
+        let pfs: Vec<str> = []
+        let lines = txt.lines()
+        for li in 0..lines.len() {
+            let t = lines[li]
+            if t.starts_with("priv fn ") {
+                let av: view str = t[8..t.len()]
+                let after = av.trim()
+                let j: u64 = 0
+                while j < after.len() && ws_is_ident_char_byte(after.byte(j)) { j += 1 }
+                if j > 0 && j < after.len() && (after.byte(j) == '(' || after.byte(j) == '<') {
+                    let nv: view str = after[0..j]
+                    let nm = nv.to_owned()
+                    if !pfs.contains(nm) {
+                        pfs.push(nm.clone())
+                        let prev = if fn_counts.get_view(nm) is .Some(c) { c } else { 0 }
+                        fn_counts.insert(nm, prev + 1)
+                    }
+                }
+            }
+        }
+        file_priv_fns.push(pfs)
+        file_srcs.push(txt)
+    }
+    for fi in 0..files.len() {
+        let cols: Vec<str> = []
+        for pi in 0..file_priv_fns[fi].len() {
+            let fnm = file_priv_fns[fi][pi]
+            if fn_counts.get_view(fnm) is .Some(c) {
+                if c >= 2 { cols.push(fnm.clone()) }
+            }
+        }
+        if cols.is_empty() { continue }
+        let fnm_s = files[fi]
+        let sv: view str = fnm_s[0..(fnm_s.len() - 6)]
+        let stem = ws_sanitize_unit_name(sv.to_owned())
+        let lines = file_srcs[fi].lines()
+        let out = std.bytes.Bytes.with_capacity(file_srcs[fi].len() + 64)
+        for li in 0..lines.len() {
+            let ln = lines[li].clone()
+            for ci in 0..cols.len() {
+                let orig = cols[ci]
+                ln = ws_replace_whole_ident_in_line(ln, orig, "${stem}__${orig}")
+            }
+            out.push_str(ln)
+            if li + 1 < lines.len() { out.push_byte('\n') }
+        }
+        let _ = ws_write_text_fast(std.path.join(src_dir, files[fi]), ws_bytes_str(move out)) catch { _ => () }
     }
 }

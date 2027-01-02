@@ -50,6 +50,7 @@ pub struct CliArgs {
     pub rust_spec_path: str = ""
     pub rules_path: str = ""
     pub spec_dump_rust: bool = false
+    pub spec_dump_rules: bool = false
     pub mcp_stdio: bool = false
     pub show_help: bool = false
     pub show_version: bool = false
@@ -104,7 +105,7 @@ pub fn cli_subcommand_help_text(cmd: str) -> str {
     }
     if cmd == "spec" {
         out.push_str("USAGE:\n")
-        out.push_str("  2blood spec dump [--blood | --rust] [--blood-spec FILE] [--rust-spec FILE] [--rules FILE]\n")
+        out.push_str("  2blood spec dump [--blood | --rust | --rules] [--blood-spec FILE] [--rust-spec FILE] [--rules FILE]\n")
         out.push_str("  2blood spec validate [--blood-bin PATH] [--blood-spec FILE] [--rust-spec FILE] [--rules FILE] [--json]\n")
         return out.to_str() catch { std.Malformed { .. } => "" }
     }
@@ -153,7 +154,7 @@ pub fn cli_help_text() -> str {
     out.push_str("  2blood workspace <DIR_OR_CARGO_TOML> <OUT_DIR> [FLAGS]\n")
     out.push_str("  2blood diagnose <OUT_DIR> [--blood-bin PATH] [--max-clusters N] [--json]\n")
     out.push_str("  2blood bridge <SRC> <OUT_DIR> [--batch] [--build]\n")
-    out.push_str("  2blood spec dump [--blood | --rust] [--blood-spec FILE] [--rust-spec FILE]\n")
+    out.push_str("  2blood spec dump [--blood | --rust | --rules] [--blood-spec FILE] [--rust-spec FILE]\n")
     out.push_str("  2blood spec validate [--blood-bin PATH] [--blood-spec FILE] [--rust-spec FILE] [--json]\n")
     out.push_str("  2blood mcp --stdio\n")
     out.push_str("  2blood bench <SRC> [--iters N]\n")
@@ -288,9 +289,13 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             i += 1
             parsed.rust_spec_path = args[i].clone()
         } else if a == "--rules" {
-            if i + 1 >= args.len() { parsed.error = "missing value for --rules"; return parsed }
-            i += 1
-            parsed.rules_path = args[i].clone()
+            if parsed.command == "spec" && parsed.subcommand == "dump" && (i + 1 >= args.len() || args[i + 1].starts_with("-")) {
+                parsed.spec_dump_rules = true
+            } else {
+                if i + 1 >= args.len() { parsed.error = "missing value for --rules"; return parsed }
+                i += 1
+                parsed.rules_path = args[i].clone()
+            }
         } else if a == "--max-clusters" {
             if i + 1 >= args.len() { parsed.error = "missing value for --max-clusters"; return parsed }
             i += 1
@@ -412,7 +417,15 @@ pub fn run_translate_captured(cfg: CliArgs) -> (u8, str) needs { std.sys.Host, s
             }
         }
     }
+    if cfg.no_default_features && !enabled_feats.contains("std") {
+        let _ = file_disabled.insert("std")
+    }
     ws_collect_toggled_off_features(src, enabled_feats, mut file_disabled)
+    for ef in enabled_feats.items_view() {
+        if !file_disabled.contains(ef) {
+            let _ = file_disabled.insert("__cfg_feat_on=${ef}")
+        }
+    }
     let src_pre = ws_strip_disabled_features(src, file_disabled)
     let src_exp = ws_expand_include_bytes(src_pre, cfg.src, src_dir)
     let rust_for_map = src_exp.clone()
@@ -547,6 +560,23 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Threads } {
 
     if cfg.command == "spec" {
         if cfg.subcommand == "dump" {
+            if cfg.spec_dump_rules {
+                let b = std.bytes.Bytes.with_capacity(512)
+                b.push_str("# 2blood port-rules.toml overlay template\n")
+                b.push_str("# Pass via: 2blood workspace <SRC> <OUT> --rules port-rules.toml\n\n")
+                b.push_str("[[type_map]]\nrust = \"my_mod::MyType\"\nblood = \"MyBloodType\"\narity = 0\ndrop_trailing_generics = false\nis_copy = false\nprobe_expr = \"\"\n\n")
+                b.push_str("[[method_map]]\nreceiver = \"str\"\nrust = \"my_helper\"\nblood = \"my_helper\"\ntemplate = \"")
+                b.push_byte('$')
+                b.push_str("self.trim()\"\nmut_self = false\nis_assoc = false\nprobe = \"\"\n\n")
+                b.push_str("[[const_map]]\nrust = \"MY_CONST\"\nblood = \"42\"\n\n")
+                b.push_str("[[macro_map]]\nrust = \"my_log\"\naction = \"noop\"\nbody = \"\"\n\n")
+                b.push_str("[[rename]]\nfrom = \"old_name\"\nto = \"new_name\"\n\n")
+                b.push_str("[[skip_item]]\nname = \"unused_internal\"\n\n")
+                b.push_str("[[ffi_link]]\nname = \"z\"\nkind = \"dylib\"\n")
+                let tpl = b.to_str() catch { std.Malformed { .. } => "" }
+                cli_write_out(tpl) catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            }
             let (bspec, rspec, overlay, spec_err) = ws_load_active_specs(cfg.blood_spec_path, cfg.rust_spec_path, cfg.rules_path)
             if !spec_err.is_empty() {
                 std.sys.Stdio.eprintln("error: ${spec_err}")
