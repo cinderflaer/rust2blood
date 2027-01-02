@@ -1240,6 +1240,13 @@ pub fn Parser.parse_single_pat(mut p: Parser) -> u32 {
         }
         let text: view str = span_text(p.ast.src, path)
         if text == "_" {
+            if p.eat(.At) {
+                let subpat = p.parse_single_pat()
+                return p.ast.push_pat(Pat {
+                    kind: .Ident { is_mut: false, is_ref: false, name: path, subpat }
+                    span: p.span_from(start)
+                })
+            }
             return p.ast.push_pat(Pat { kind: .Wild, span: p.span_from(start) })
         }
         // Range pattern starting with a const path: `MIN..=MAX` / `MIN...MAX`

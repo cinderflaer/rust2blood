@@ -726,6 +726,23 @@ pub fn Ast.is_negative_impl(ast: Ast, impl_id: u32) -> bool {
     false
 }
 
+/// Returns `(binder_name, subpat_id)` when `pat_id` is an `@` subpattern (`a @ Pat` or `_ @ Pat`).
+pub fn Ast.find_at_pat_binder(ast: Ast, pat_id: u32) -> Option<(Span, u32)> {
+    if pat_id == NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        return .None
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        .Ident { name, subpat, .. } => {
+            if subpat != NO_ID {
+                .Some((name, subpat))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
 pub fn Ast.push_ids(mut ast: Ast, xs: Vec<u32>) -> IdRange {
     let start = ast.id_pool.len().to_u32()
     let len = xs.len().to_u32()

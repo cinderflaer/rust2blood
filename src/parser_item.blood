@@ -771,7 +771,7 @@ pub fn Parser.parse_use_decl(mut p: Parser, start: u32, vis: Visibility) -> u32 
     let depth: u64 = 0
     while !p.is_eof() {
         let k = p.peek_kind()
-        if depth == 0 && (k is .Semi) {
+        if depth == 0 && (k is .Semi || k is .RBrace) {
             break
         }
         if k is .LBrace { depth += 1 }
@@ -886,6 +886,7 @@ pub fn Parser.parse_block(mut p: Parser, is_unsafe: bool) -> u32 {
             if it != NO_ID {
                 let sid = p.ast.push_stmt(Stmt { kind: .Item { item: it }, span: p.ast.items[it.to_u64()].span })
                 if !stmt_cfgs.is_empty() {
+                    p.ast.record_cfg_spans(0, it, stmt_cfgs.clone())
                     p.ast.record_cfg_spans(4, sid, stmt_cfgs)
                 }
                 stmts.push(sid)

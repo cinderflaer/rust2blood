@@ -1047,3 +1047,96 @@ default impl Lending for Word {}
     assert ast.async_blocks[0].is_move
     assert ast.traits.len() == 2
 }
+
+test "parse wave 2d at subpatterns in if let while let and match" {
+    let src = """
+pub fn at_pats(opt: Option<i32>, mut iter: Option<(i32, i32)>) -> i32 {
+    if let whole @ Some(v) = opt {
+        let _ = (whole, v);
+    }
+    while let cur @ Some((a, b)) = iter {
+        let _ = (cur, a, b);
+        iter = None;
+    }
+    match opt {
+        bound @ Some(1..=5) => { let _ = bound; 1 }
+        _ @ Some(x) => x,
+        _ => 0,
+    }
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    let at_count: u64 = 0
+    for pid in 0..ast.pats.len() {
+        if ast.find_at_pat_binder(pid.to_u32()) is .Some(_) {
+            at_count += 1
+        }
+    }
+    assert at_count == 4
+}
+
+test "parse wave 2d local use inside functions with alias glob group and leading colons" {
+    let src = """
+pub fn local_uses() -> i32 {
+    use std::collections::HashMap as MyMap;
+    use ::core::cmp::Ordering;
+    use super::helpers::*;
+    use crate::foo::{Alpha, Beta as B};
+    #[cfg(unix)]
+    use ::std::os::unix::ffi::OsStrExt;
+    0
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    assert ast.uses.len() == 5
+    assert span_str(ast.src, ast.uses[0].path) == "std::collections::HashMap as MyMap"
+    assert span_str(ast.src, ast.uses[1].path) == "::core::cmp::Ordering"
+    assert span_str(ast.src, ast.uses[2].path) == "super::helpers::*"
+    assert span_str(ast.src, ast.uses[3].path) == "crate::foo::{Alpha, Beta as B}"
+    assert span_str(ast.src, ast.uses[4].path) == "::std::os::unix::ffi::OsStrExt"
+    let f = ast.fns[0]
+    let blk = ast.exprs[f.body.to_u64()]
+    if blk.kind is .Block { stmts, .. } {
+        assert stmts.len == 5
+        for i in 0..5 {
+            let sid = ast.id_pool[stmts.start.to_u64() + i]
+            let st = ast.stmts[sid.to_u64()]
+            assert st.kind is .Item { .. }
+        }
+    } else {
+        assert false
+    }
+}
+
+test "parse wave 2d leading colon paths and ufcs slice calls" {
+    let src = """
+pub fn slice_ufcs<T>(xs: &[T], idx: usize) -> Option<&T> {
+    let _: Option<::other_pkg::MyType> = None;
+    let first = <[T]>::get(xs, idx);
+    let _ = <[u8]>::len(b"hi");
+    first
+}
+"""
+    let ast = parse_rust(src)
+    assert ast.parse_errors.is_empty()
+    let saw_leading_colons = false
+    for ty in ast.tys {
+        if ty.kind is .Path { path, .. } {
+            if span_str(ast.src, path) == "::other_pkg::MyType" {
+                saw_leading_colons = true
+            }
+        }
+    }
+    assert saw_leading_colons
+    assert ast.qpaths.len() == 2
+    let q0 = ast.qpaths[0]
+    assert !q0.is_type
+    assert q0.trait_ty == NO_ID
+    assert span_str(ast.src, q0.item) == "get"
+    assert ast.tys[q0.self_ty.to_u64()].kind is .Slice { .. }
+    let q1 = ast.qpaths[1]
+    assert span_str(ast.src, q1.item) == "len"
+    assert ast.tys[q1.self_ty.to_u64()].kind is .Slice { .. }
+}
