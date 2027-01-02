@@ -2194,7 +2194,8 @@ pub fn emit_struct_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, s_id: u32)
             let fid_r = ast.id_pool[fidx_r]
             if fid_r.to_u64() < ast.fields.len() {
                 let fty_r = map_rust_type(ast, sema, ast.fields[fid_r.to_u64()].ty)
-                if fty_r.contains("std.Range") || fty_r.contains("std.InclusiveRange") || strip_generic_args(fty_r) == "Range" {
+                let fty_b_r = strip_generic_args(fty_r)
+                if fty_b_r == "std.Range" || fty_b_r == "std.InclusiveRange" || fty_b_r == "Range" {
                     has_range_field = true
                     break
                 }

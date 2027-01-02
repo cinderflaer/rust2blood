@@ -8901,3 +8901,33 @@ test "emit wave 2d zone c local use at pat map retain char fn range derive block
     // blocked #[test] emitted as test block
     assert out.code.contains("test \"blocked_test_is_test_block\"")
 }
+
+test "emit regression #60 wild at pat temp trim non ascii guard and int pow last iter" {
+    let src = """
+    pub fn wild_at_if(opt: Option<i32>) -> i32 {
+        if let _ @ Some(v) = opt { v } else { 0 }
+    }
+    pub fn wild_at_while(mut opt: Option<i32>) -> i32 {
+        while let _ @ Some(v) = opt {
+            opt = None;
+            return v;
+        }
+        0
+    }
+    pub fn trim_non_ascii(s: &str) -> &str {
+        s.trim_end_matches('é')
+    }
+    pub fn trim_str_pat(s: &str) -> &str {
+        s.trim_start_matches("//")
+    }
+    pub fn pow_u8_no_ovf(b: u8, e: u32) -> u8 {
+        b.pow(e)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    assert !out.code.contains("let _ = opt; if _ is")
+    assert out.code.contains("let _at_")
+    assert out.code.contains("if _ie_") && out.code.contains(" > 1 { ")
+    assert out.blocked_count == 2
+}

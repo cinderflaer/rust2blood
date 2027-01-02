@@ -9945,6 +9945,28 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
         "trim_end_matches" | "trim_start_matches" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let pat_id = ast.id_pool[args.start.to_u64()]
+                let pu = unwrap_parens_id(ast, pat_id)
+                let is_ascii_char = false
+                if pu != NO_ID && pu.to_u64() < ast.exprs.len() {
+                    match ast.exprs[pu.to_u64()].kind {
+                        .CharLit { span: csp } => {
+                            let ctxt = span_str(ast.src, csp)
+                            // ASCII char literal is `'x'` (len 3, byte < 128) or simple escape `'\n'`/`'\t'`/`'\r'`/`'\\'`/`'\''`/`'\0'` (len 4)
+                            if (ctxt.len() == 3 && ctxt.byte(1) < 128)
+                                || (ctxt.len() == 4 && ctxt.byte(1) == '\\' && (ctxt.byte(2) == 'n' || ctxt.byte(2) == 't' || ctxt.byte(2) == 'r' || ctxt.byte(2) == '\\' || ctxt.byte(2) == '\'' || ctxt.byte(2) == '"' || ctxt.byte(2) == '0'))
+                            {
+                                is_ascii_char = true
+                            }
+                        }
+                        .ByteLit { .. } => { is_ascii_char = true }
+                        _ => {}
+                    }
+                }
+                if !is_ascii_char {
+                    ctx.mark_unsupported("${mraw} with non-ASCII char or non-char pattern requires Unicode Pattern lowering")
+                    ctx.out.push_str("assert(false)")
+                    return
+                }
                 let is_end = mraw == "trim_end_matches"
                 let ts = ctx.fresh_tmp("ts")
                 let ti = ctx.fresh_tmp("ti")
@@ -10032,13 +10054,15 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                     ctx.out.push_str(pr)
                     ctx.out.push_str(" * ")
                     ctx.out.push_str(pb)
-                    ctx.out.push_str(" }; ")
+                    ctx.out.push_str(" }; if ")
+                    ctx.out.push_str(pe)
+                    ctx.out.push_str(" > 1 { ")
                     ctx.out.push_str(pb)
                     ctx.out.push_str(" = ")
                     ctx.out.push_str(pb)
                     ctx.out.push_str(" * ")
                     ctx.out.push_str(pb)
-                    ctx.out.push_str("; ")
+                    ctx.out.push_str(" }; ")
                     ctx.out.push_str(pe)
                     ctx.out.push_str(" = ")
                     ctx.out.push_str(pe)
@@ -11174,7 +11198,9 @@ priv fn emit_if_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scru
     // Lower `if let bind @ Pat = expr { then } else { else }` so `bind` stays in scope.
     if pat != NO_ID && pat.to_u64() < ast.pats.len() {
         if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name: at_nm, subpat: at_sub } && at_sub != NO_ID {
-            let bind_s = escape_blood_ident(span_str(ast.src, at_nm))
+            let raw_at = span_str(ast.src, at_nm)
+            let is_wild_at = raw_at == "_"
+            let bind_s = if is_wild_at { ctx.fresh_tmp("at") } else { escape_blood_ident(raw_at) }
             let saved_at = clone_locals_map(ctx.locals)
             ctx.out.push_str("{ let ")
             ctx.out.push_str(bind_s)
@@ -11189,8 +11215,8 @@ priv fn emit_if_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, scru
             let sub_binds: Vec<str> = []
             collect_pat_bindings(ast, at_sub, mut sub_binds)
             insert_pat_locals(mut ctx, sub_binds)
-            if !ctx.locals.contains_str(span_str(ast.src, at_nm)) {
-                ctx.locals.insert(span_str(ast.src, at_nm), "")
+            if !is_wild_at && !ctx.locals.contains_str(raw_at) {
+                ctx.locals.insert(raw_at, "")
             }
             emit_block_contents(mut ctx, ast, sema, then_br)
             ctx.locals = saved_at
@@ -11348,7 +11374,9 @@ priv fn emit_while_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, s
     // Lower `while let bind @ Pat = expr { body }` so `bind` stays in scope.
     if pat != NO_ID && pat.to_u64() < ast.pats.len() {
         if ast.pats[pat.to_u64()].kind is .Ident { is_mut: _, is_ref: _, name: at_nm, subpat: at_sub } && at_sub != NO_ID {
-            let bind_s = escape_blood_ident(span_str(ast.src, at_nm))
+            let raw_at = span_str(ast.src, at_nm)
+            let is_wild_at = raw_at == "_"
+            let bind_s = if is_wild_at { ctx.fresh_tmp("at") } else { escape_blood_ident(raw_at) }
             let saved_at = clone_locals_map(ctx.locals)
             ctx.out.push_str("loop {\n")
             ctx.indent += 1
@@ -11367,8 +11395,8 @@ priv fn emit_while_let(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat: u32, s
             let sub_binds: Vec<str> = []
             collect_pat_bindings(ast, at_sub, mut sub_binds)
             insert_pat_locals(mut ctx, sub_binds)
-            if !ctx.locals.contains_str(span_str(ast.src, at_nm)) {
-                ctx.locals.insert(span_str(ast.src, at_nm), "")
+            if !is_wild_at && !ctx.locals.contains_str(raw_at) {
+                ctx.locals.insert(raw_at, "")
             }
             emit_block_contents(mut ctx, ast, sema, body)
             ctx.locals = saved_at
