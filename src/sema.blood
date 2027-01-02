@@ -117,23 +117,9 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                 return prim
             }
             match base {
-                "Vec" | "ThinVec" => {
+                "Vec" => {
                     if args.len >= 1 {
                         let a0 = map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
-                        return format_generic_1("Vec", a0)
-                    }
-                    return "Vec<u64>"
-                }
-                "SmallVec" => {
-                    if args.len >= 1 {
-                        let aid = pool_id(ast, args, 0)
-                        if aid != NO_ID && aid.to_u64() < ast.tys.len() {
-                            if ast.tys[aid.to_u64()].kind is .Array { elem, len_expr: _ } {
-                                let e = map_rust_type_depth(ast, sema, elem, depth + 1)
-                                return format_generic_1("Vec", e)
-                            }
-                        }
-                        let a0 = map_rust_type_depth(ast, sema, aid, depth + 1)
                         return format_generic_1("Vec", a0)
                     }
                     return "Vec<u64>"
@@ -158,7 +144,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                     }
                     return format_generic_2("Result", ok_t, err_t)
                 }
-                "HashMap" | "FxHashMap" | "FxIndexMap" | "IndexMap" => {
+                "HashMap" => {
                     let k = if args.len >= 1 {
                         map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
                     } else {
@@ -184,7 +170,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                     }
                     return format_generic_2("std.OrderedMap", k, v)
                 }
-                "HashSet" | "FxHashSet" | "FxIndexSet" | "IndexSet" => {
+                "HashSet" => {
                     if args.len >= 1 {
                         let a0 = map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
                         return format_generic_1("Set", a0)
@@ -222,7 +208,7 @@ priv fn map_rust_type_depth(ast: Ast, sema: SemaResult, ty_id: u32, depth: u32) 
                     }
                     return "()"
                 }
-                "RefCell" | "Mutex" | "RwLock" | "OnceLock" | "OnceCell"
+                "RefCell" | "Mutex" | "RwLock" | "OnceLock"
                 | "ManuallyDrop" | "MaybeUninit" | "Pin" | "NonNull" | "NonZero" => {
                     if args.len >= 1 {
                         return map_rust_type_depth(ast, sema, pool_id(ast, args, 0), depth + 1)
@@ -992,7 +978,6 @@ priv fn is_mutating_std_method(name: str) -> bool {
         "pop" => true
         "insert" => true
         "remove" => true
-        "shift_remove" => true
         "clear" => true
         "sort" => true
         "sort_by" => true

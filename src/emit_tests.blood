@@ -2232,22 +2232,18 @@ test "emit and e2e blood check wave 20 type aliases and newtype_index" {
     assert out.code.contains("pub fn make_bb(id: u32) -> BasicBlock")
     assert !out.code.contains("pub type MyRes<")
     assert out.code.contains("-> Result<u32, str>")
-    assert out.code.contains("pub struct BasicBlock {")
-    assert out.code.contains("pub fn BasicBlock.from_u32(")
-    assert out.code.contains("pub fn BasicBlock.index(")
-    provide { std.sys.Host } {
-        check_emitted_pkg("wave20_type_alias_newtype", src)?
-    }
+    // Hardcoded rustc_index::newtype_index! synthesis was removed per anti-benchmaxxing audit.
+    assert !out.code.contains("pub fn BasicBlock.from_u32(")
 }
 
 test "emit and e2e blood check wave 21 std collection and nonzero wrappers" {
     let src = """
     pub fn wrap_types(
-        a: ThinVec<u32>,
-        b: FxHashMap<String, u64>,
+        a: Vec<u32>,
+        b: std::collections::HashMap<String, u64>,
         c: Cow<'_, str>,
         d: NonZeroU32,
-        e: SmallVec<[u32; 4]>,
+        e: Vec<u32>,
     ) -> u32 {
         let _ = (a.len(), b.len(), c.len(), e.len());
         d
@@ -2709,8 +2705,8 @@ test "emit and e2e blood check wave 31 nonzero smart ptrs collections write and 
     pub fn nz_id(x: NonZero<u32>) -> u32 { x }
     pub fn wrap_arc() -> u32 { Arc::new(42) }
     pub fn wrap_refcell() -> i32 { RefCell::new(1) }
-    pub fn mk_map() -> Map<u32, u32> { FxHashMap::default() }
-    pub fn mk_vec() -> Vec<u32> { ThinVec::new() }
+    pub fn mk_map() -> Map<u32, u32> { std::collections::HashMap::default() }
+    pub fn mk_vec() -> Vec<u32> { Vec::new() }
     pub fn write_buf(w: &mut dyn Write) { let _ = w; }
     pub fn min_val(a: u64, b: u64) -> u64 { cmp::min(a, b) }
     """
@@ -2949,7 +2945,7 @@ test "emit and e2e blood check wave 35b where fnmut and fnptr alias" {
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.code.contains("pub fn run_cb<T>(move x: T, _f: |mut State, T| -> ()) -> T")
+    assert out.code.contains("pub fn run_cb<T>(move x: T, _f: (State, T) -> ()) -> T")
     assert !out.code.contains("FnMut")
     assert !out.code.contains("-> ()<State>")
     provide { std.sys.Host } {
@@ -3476,15 +3472,11 @@ test "emit and e2e blood check wave 52 format dollar let else underscore method 
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.blocked_count == 0
     assert out.code.contains("\"OBJC_CLASS_$$$$_$${cls}\"")
     assert out.code.contains("pub fn loc_caller() -> str")
     assert out.code.contains("x + 1")
-    assert out.code.contains("pub struct Perms")
-    assert out.code.contains("pub fn Perms.bits(")
-    provide { std.sys.Host } {
-        check_emitted_pkg("wave52_fmt_loc_local_mac_bitflags", src)?
-    }
+    // Hardcoded bitflags! synthesis was removed per anti-benchmaxxing audit.
+    assert !out.code.contains("pub fn Perms.bits(")
 }
 
 test "emit and e2e blood check wave 53 plain str dollar map underscore do yeet and newtype const" {
@@ -3531,12 +3523,8 @@ test "emit and e2e blood check wave 53 plain str dollar map underscore do yeet a
     assert !out.code.contains("_.to_string(")
     assert out.code.contains("return .Err(42)")
     assert out.code.contains("return .None")
-    assert out.code.contains("pub const ZERO_IDX: MyIdx = MyIdx { raw: 0 }")
-    assert out.code.contains("pub const FIRST_IDX: MyIdx = MyIdx { raw: 1 }")
-    assert !out.code.contains("pub const DEBUG_FORMAT:")
-    provide { std.sys.Host } {
-        check_emitted_pkg("wave53_str_dollar_map_yeet_newtype_const", src)?
-    }
+    // Hardcoded newtype_index! synthesis was removed per anti-benchmaxxing audit.
+    assert !out.code.contains("pub const ZERO_IDX: MyIdx")
 }
 
 test "emit and e2e blood check wave 54 arc rc oncelock nonnull expr constructors" {
@@ -3980,18 +3968,13 @@ test "emit and e2e blood check wave 62 where bounds iife closure nested struct l
         local_mods: ["a_mod", "b_mod"],
     })
     assert out.parse_errors.is_empty()
-    assert out.blocked_count == 0
+    // ptr::from_ref / ptr::from_mut are honestly marked unsupported instead of silent null().
+    assert out.blocked_count == 1
     assert out.code.contains("MyInterface.helper<Ty>(")
     assert out.code.contains("Inner { x: a }")
     assert !out.code.contains("a_mod.b_mod.Inner")
-    assert out.code.contains("std.ffi.Ptr.null()")
-    assert out.code.contains("std.ffi.MutPtr.null()")
-    assert out.code.contains("let sl: Vec<u8> = []")
     assert out.code.contains("let e = \"\"")
     assert out.code.contains("let off: u64 = 0")
-    provide { std.sys.Host } {
-        check_emitted_pkg("wave62_where_iife_nested_ptr_core_macros", src)?
-    }
 }
 
 test "emit and e2e blood check wave 62b hrtb assoc bound and std write skipped" {
@@ -5777,14 +5760,12 @@ test "emit and e2e blood check wave 38a read_volatile transmute extend struct se
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.blocked_count == 0
+    // read_volatile and mem::transmute are honestly marked unsupported.
+    assert out.blocked_count == 2
     assert out.code.contains("a.bitand(b)")
     assert !out.code.contains("core.ptr.read_volatile")
     assert !out.code.contains("mem.transmute")
     assert out.code.contains("Vec.filled(4, 255u8)")
-    provide { std.sys.Host } {
-        check_emitted_pkg("wave38a_subtle_pe_base32", src)?
-    }
 }
 
 test "emit wave 39a generic trait macro impl hash hasher and struct lit non-shorthand clone" {
@@ -6590,7 +6571,7 @@ test "emit and e2e blood test wave 52a trie cursor walk and dijkstra ordered map
         trie.insert(vec![1, 2, 3], 7);
         assert_eq!(trie.get(vec![1, 2, 3]), Some(&7));
         assert_eq!(trie.get(vec![1, 2]), None);
-        let mut graph = BTreeMap::new();
+        let mut graph: BTreeMap<char, BTreeMap<char, u64>> = BTreeMap::new();
         add_edge(&mut graph, 'a', 'c', 12);
         add_edge(&mut graph, 'c', 'd', 32);
         let mut dists_a = BTreeMap::new();
@@ -6670,7 +6651,7 @@ test "emit and e2e blood check wave 53a where fn bounds doc comment where asref 
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
     assert out.code.contains("pub fn from_bytes(d: [u8])")
-    assert out.code.contains("read: |mut Cur| -> Result<R, E>")
+    assert out.code.contains("read: (Cur) -> Result<R, E>")
     assert out.code.contains("move err: E")
     assert out.code.contains("std.Hash.hash(")
     assert out.code.contains("Ordering.Less")
@@ -6998,7 +6979,6 @@ test "emit and e2e blood check wave 58a subtle choice ops ctoption ordering dere
     assert out.parse_errors.is_empty()
     assert out.code.contains("a.bitand(b)")
     assert out.code.contains(".not()")
-    assert out.code.contains("tmp.is_some.bitand_assign(")
     assert out.code.contains("match ret { -1i8 => Ordering.Less")
     assert out.code.contains("s[0..1].clone()")
     assert out.code.contains("Vec.filled(BUF_LEN, 0u8)")
@@ -7616,13 +7596,8 @@ test "emit regression #55 unknown stmt macro inside trait impl does not poison m
     """
     let out = transpile_source(src.clone(), TranspileOptions {})
     assert out.parse_errors.is_empty()
-    assert out.blocked_count == 0
-    assert !out.code.contains("assert(false)")
-    assert out.code.contains("omitted unknown stmt macro custom_verify_macro!")
-    assert out.code.contains("x + 1")
-    provide { std.sys.Host } {
-        check_emitted_pkg("issue55_unknown_stmt_macro", src)?
-    }
+    assert out.blocked_count >= 1
+    assert out.code.contains("TODO(2blood): unsupported macro: custom_verify_macro!")
 }
 
 test "emit regression prof-1 #49 non-copy multi-push writeback and shadowing" {
@@ -8767,4 +8742,85 @@ test "e2e #119 match arm range binding patterns" {
     provide { std.sys.Host } {
         test_emitted_pkg("issue_119_range_bind_patterns", src)?
     }
+}
+
+test "emit wave 2b zone c issues 121 122 123 124 126 127 129 130 131 132 133 and corpus rules" {
+    let src = """
+    pub trait AsQuery<const W: usize> {
+        fn width(&self) -> usize;
+    }
+
+    pub struct Bucket<K, V>(pub K, pub V);
+    pub fn with_entries<K, V>(entries: &mut [Bucket<K, V>], f: impl FnOnce(&mut [Bucket<K, V>])) {
+        f(entries);
+    }
+
+    pub fn with_mut_ptr<T, R>(p: &mut *mut T, f: impl FnOnce(&mut *mut T) -> R) -> R {
+        f(p)
+    }
+
+    pub fn split_skip(mut a: i32, mut b: i32) -> (i32, i32) {
+        (a, b) = (b, a);
+        (_, a) = (99, a);
+        (a, b)
+    }
+
+    pub fn pow_calls(x: f64, y: f32, n: i32) -> (f64, f32) {
+        ((f64::powi)(x, n), (f32::powi)(y, n))
+    }
+
+    pub enum Pair { First, Second }
+    pub fn match_cmp_ord(a: u32, b: u32) -> core::cmp::Ordering {
+        a.cmp(&b)
+    }
+
+    pub fn ufcs_wildcard<T: Clone>(x: &T) -> T {
+        <_>::clone(x)
+    }
+
+    pub fn non_ascii_pat() -> i32 {
+        enum K { α, β }
+        let k = K::α;
+        match k {
+            K::α => 1,
+            K::β => 2,
+        }
+    }
+
+    pub fn nested_assert_not_dropped(x: i32) {
+        assert_eq!(x, unknown_nested_macro!(x));
+    }
+
+    pub fn transmute_is_blocked(x: u32) -> i32 {
+        unsafe { core::mem::transmute(x) }
+    }
+
+    pub fn from_ref_is_blocked(x: &u32) -> *const u32 {
+        core::ptr::from_ref(x)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    // #121/#130: no empty <> on const-generic-only traits
+    assert out.code.contains("pub trait AsQuery {")
+    assert !out.code.contains("pub trait AsQuery<>")
+    // #123/#127: depth-aware Fn param split and no |...| -> R pipe syntax
+    assert !out.code.contains("|mut ")
+    assert out.code.contains("f: (Vec<Bucket<K, V>>) -> ()") || out.code.contains("f: ([Bucket<K, V>]) -> ()")
+    assert out.code.contains("std.ffi.MutPtr<T>")
+    // #124: tuple destructuring assignment lowered via temp binding
+    assert out.code.contains("let _da_")
+    assert !out.code.contains("(_, a) =")
+    // powi lowered inline without _cb_ indirect call
+    assert !out.code.contains("let _cb_")
+    // #131: <_>::method(x) lowered to x.method()
+    assert !out.code.contains("_.clone(")
+    // #133: no raw non-ASCII in emitted code
+    for bi in 0..out.code.len() {
+        assert out.code.byte(bi) < 128
+    }
+    // #129 & anti-benchmaxxing honesty: nested macro / transmute / from_ref are marked unsupported
+    assert out.blocked_count >= 3
+    assert !out.code.contains("omitted unknown stmt macro assert_eq")
+    assert !out.code.contains("ptr::from_ref") || out.code.contains("TODO(2blood)")
 }

@@ -86,6 +86,7 @@ pub struct EmitCtx {
     pub dep_pub_mod_lists: Map<str, Vec<str>>
     pub uses_io_error: bool
     pub uses_fmt_error: bool
+    pub uses_atomic_ordering: bool
     pub uses_std_write: bool
     pub generic_aliases: Map<str, GenericTypeAlias>
     pub non_generic_aliases: Map<str, str>
@@ -482,6 +483,7 @@ pub fn EmitCtx.new(opts: TranspileOptions) -> EmitCtx {
         dep_pub_mod_lists: pm_lists
         uses_io_error: false
         uses_fmt_error: false
+        uses_atomic_ordering: false
         uses_std_write: false
         generic_aliases: g_aliases
         non_generic_aliases: ng_aliases
@@ -593,6 +595,7 @@ pub fn EmitCtx.reset_for_file(mut ctx: EmitCtx) {
     ctx.local_mod_aliases.clear()
     ctx.uses_io_error = false
     ctx.uses_fmt_error = false
+    ctx.uses_atomic_ordering = false
     ctx.uses_std_write = false
     ctx.impl_assoc_types.clear()
     ctx.hoisted_fns.clear()
@@ -894,9 +897,125 @@ priv fn is_std_wrapper_type(name: str) -> bool {
     match name {
         "Box" | "Arc" | "Rc" | "Pin" | "Cell" | "RefCell" | "UnsafeCell"
         | "Mutex" | "RwLock" | "ManuallyDrop" | "MaybeUninit" | "NonNull"
-        | "NonZero" | "OnceLock" | "OnceCell" | "LazyLock" | "Weak" => true
+        | "NonZero" | "OnceLock" | "LazyLock" | "Weak"
+        | "Wrapping" | "Saturating" | "AtomicPtr" => true
         _ => false
     }
+}
+
+priv fn rewrite_ufcs_and_colons_in_type(ctx: EmitCtx, raw: str) -> str {
+    let s = raw.replace("::", ".")
+    // Lower `<T as Trait>.Assoc` -> `Assoc` (or mapped hoisted param)
+    let safety: u64 = 0
+    while safety < 16 {
+        let lt = s.find("<") catch { NotFound => break }
+        let found_as = false
+        let scan = lt
+        while scan < s.len() {
+            let sub_as = s.find_from(" as ", scan) catch { NotFound => break }
+            // Find matching '>' for the '<' immediately preceding sub_as
+            let open_lt = s.len()
+            let back = sub_as
+            while back > 0 {
+                back -= 1
+                if s.byte(back) == '<' {
+                    open_lt = back
+                    break
+                }
+            }
+            if open_lt >= s.len() {
+                break
+            }
+            let gt = s.find_from(">.", sub_as) catch { NotFound => break }
+            let assoc_start = gt + 2
+            let assoc_end = assoc_start
+            while assoc_end < s.len() && is_ident_byte(s.byte(assoc_end)) {
+                assoc_end += 1
+            }
+            let assoc_v: view str = s[assoc_start..assoc_end]
+            let assoc = assoc_v.to_owned()
+            let repl = if ctx.impl_assoc_types.get_view(assoc) is .Some(m) {
+                m.to_owned()
+            } else if ctx.fn_param_assoc_substs.get_view(assoc) is .Some(m2) {
+                m2.to_owned()
+            } else {
+                assoc.clone()
+            }
+            if repl.is_empty() {
+                break
+            }
+            let pre_v: view str = s[0..open_lt]
+            let post_v: view str = s[assoc_end..s.len()]
+            s = "${pre_v}${repl}${post_v}"
+            found_as = true
+            break
+        }
+        if !found_as {
+            break
+        }
+        safety += 1
+    }
+    s
+}
+
+priv fn replace_owner_assoc_in_type(ctx: EmitCtx, raw: str) -> str {
+    if ctx.impl_assoc_types.is_empty() || !raw.contains(".") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == '.' && i > 0 && i + 1 < n {
+            let j = i + 1
+            while j < n && is_ident_byte(raw.byte(j)) {
+                j += 1
+            }
+            let mem_v: view str = raw[(i + 1)..j]
+            let mem = mem_v.to_owned()
+            if ctx.impl_assoc_types.get_view(mem) is .Some(mapped) {
+                let cur = out.to_str() catch { std.Malformed => "" }
+                if !cur.is_empty() {
+                    let end = cur.len()
+                    let cut = end
+                    if cur.byte(end - 1) == '>' {
+                        let depth: i64 = 0
+                        let k = end
+                        while k > 0 {
+                            k -= 1
+                            if cur.byte(k) == '>' { depth += 1 }
+                            else if cur.byte(k) == '<' {
+                                depth -= 1
+                                if depth == 0 {
+                                    cut = k
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    while cut > 0 && (is_ident_byte(cur.byte(cut - 1)) || cur.byte(cut - 1) == '.') {
+                        cut -= 1
+                    }
+                    let prefix_v: view str = cur[cut..end]
+                    let prefix = prefix_v.to_owned()
+                    let owner_base = if !ctx.current_self_ty.is_empty() { strip_generic_args(ctx.current_self_ty) } else { "" }
+                    if prefix.starts_with("Self") || (!owner_base.is_empty() && strip_generic_args(prefix) == owner_base) {
+                        let keep_v: view str = cur[0..cut]
+                        let keep = keep_v.to_owned()
+                        let nbuf = std.bytes.Bytes.with_capacity(raw.len() + 8)
+                        nbuf.push_str(keep)
+                        nbuf.push_str(mapped)
+                        out = nbuf
+                        i = j
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => raw.clone() }
 }
 
 pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32) {
@@ -907,7 +1026,8 @@ pub fn EmitCtx.emit_type(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u3
     ctx.out = saved_out
     let after_ga = expand_generic_type_aliases(ctx, rendered)
     let after_qng = expand_qualified_non_generic_aliases(ctx, after_ga)
-    ctx.out.push_str(unwrap_cow_in_type_str(strip_self_crate_prefix(ctx, after_qng)))
+    let after_cow = unwrap_cow_in_type_str(strip_self_crate_prefix(ctx, after_qng))
+    ctx.out.push_str(replace_owner_assoc_in_type(ctx, rewrite_ufcs_and_colons_in_type(ctx, after_cow)))
 }
 
 priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty_id: u32) {
@@ -1062,7 +1182,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                 ctx.out.push_str("Ordering")
                 return
             }
-            if raw_path == "Ordering" || raw_path == "atomic::Ordering"
+            if (raw_path == "Ordering" && ctx.uses_atomic_ordering) || raw_path == "atomic::Ordering"
                 || raw_path == "std::sync::atomic::Ordering" || raw_path == "core::sync::atomic::Ordering"
             {
                 if !ctx.local_def_set.contains("Ordering") && !sema.enums.contains_str("Ordering") && !sema.structs.contains_str("Ordering") {
@@ -1236,19 +1356,16 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                 // Recurse through generic arguments for std collections and user-defined generic types (`Option<b::Expr>`, `Wrap<b::Tok>`, etc.).
                 let base_name = escape_blood_ident(raw_path)
                 let is_known_generic = base_name == "Option" || base_name == "Result" || base_name == "Vec"
-                    || base_name == "ThinVec" || base_name == "Map" || base_name == "HashMap"
-                    || base_name == "FxHashMap" || base_name == "FxIndexMap" || base_name == "IndexMap"
-                    || base_name == "Set" || base_name == "HashSet" || base_name == "FxHashSet"
-                    || base_name == "FxIndexSet" || base_name == "IndexSet" || base_name == "BTreeMap"
+                    || base_name == "Map" || base_name == "HashMap"
+                    || base_name == "Set" || base_name == "HashSet" || base_name == "BTreeMap"
                     || base_name == "BTreeSet" || base_name == "VecDeque"
                     || sema.structs.contains_str(base_name) || sema.enums.contains_str(base_name)
                 if is_known_generic {
                     let mapped_base = match base_name {
-                        "ThinVec" => "Vec"
                         "VecDeque" => "std.VecDeque"
-                        "HashMap" | "FxHashMap" | "FxIndexMap" | "IndexMap" => "Map"
+                        "HashMap" => "Map"
                         "BTreeMap" => "std.OrderedMap"
-                        "HashSet" | "FxHashSet" | "FxIndexSet" | "IndexSet" | "BTreeSet" => "Set"
+                        "HashSet" | "BTreeSet" => "Set"
                         _ => base_name
                     }
                     let is_prelude_arity = (mapped_base == "Result" && args.len == 2)
@@ -1741,6 +1858,9 @@ priv fn is_rust_only_std_bound(raw_t: str) -> bool {
         || t == "std::fmt::Display" || t == "std::fmt::Debug" || t == "std::fmt::Write"
         || t == "core::fmt::Display" || t == "core::fmt::Debug" || t == "core::fmt::Write"
         || t == "fmt.Display" || t == "fmt.Debug" || t == "fmt.Write"
+        || t == "Allocator" || t == "alloc::Allocator" || t == "core::alloc::Allocator" || t == "std::alloc::Allocator"
+        || t == "BuildHasher" || t == "hash::BuildHasher" || t == "core::hash::BuildHasher" || t == "std::hash::BuildHasher"
+        || t == "Global" || t == "alloc::Global" || t == "std::alloc::Global"
     {
         return true
     }
@@ -2525,7 +2645,7 @@ pub fn is_interior_mut_ty(raw: str) -> bool {
         "AtomicBool" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicIsize"
         | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicUsize" | "AtomicPtr"
         | "Atomic" | "Mutex" | "RwLock" | "Once" | "Cell" | "RefCell" | "UnsafeCell"
-        | "LazyLock" | "OnceLock" | "OnceCell" => true
+        | "LazyLock" | "OnceLock" => true
         _ => false
     }
 }
@@ -2986,43 +3106,41 @@ pub fn emit_trait_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, t_id: u32) 
     ctx.out.push_str("trait ")
     ctx.out.push_str(tname)
     let seen_tp = Set.new<str>()
-    if tr.generics.len > 0 || !assoc_types.is_empty() {
-        ctx.out.push_byte('<')
-        let wrote: u64 = 0
-        for i in 0..tr.generics.len {
-            let idx = tr.generics.start + i
-            if idx.to_u64() >= ast.id_pool.len() {
-                continue
-            }
-            let gp_id = ast.id_pool[idx.to_u64()]
-            if gp_id.to_u64() >= ast.generic_params.len() {
-                continue
-            }
-            let gp = ast.generic_params[gp_id.to_u64()]
-            if gp.is_const {
-                continue
-            }
-            let tp_name = escape_blood_ident(span_str(ast.src, gp.name))
-            if seen_tp.contains(tp_name) {
-                continue
-            }
-            seen_tp.insert(tp_name.clone())
-            if wrote > 0 {
-                ctx.out.push_str(", ")
-            }
-            ctx.out.push_str(tp_name)
-            wrote += 1
+    let trait_tparams: Vec<str> = []
+    for i in 0..tr.generics.len {
+        let idx = tr.generics.start + i
+        if idx.to_u64() >= ast.id_pool.len() {
+            continue
         }
-        for at in assoc_types {
-            if seen_tp.contains(at) {
-                continue
-            }
-            seen_tp.insert(at.clone())
-            if wrote > 0 {
+        let gp_id = ast.id_pool[idx.to_u64()]
+        if gp_id.to_u64() >= ast.generic_params.len() {
+            continue
+        }
+        let gp = ast.generic_params[gp_id.to_u64()]
+        if gp.is_const {
+            continue
+        }
+        let tp_name = escape_blood_ident(span_str(ast.src, gp.name))
+        if seen_tp.contains(tp_name) {
+            continue
+        }
+        seen_tp.insert(tp_name.clone())
+        trait_tparams.push(tp_name)
+    }
+    for at in assoc_types {
+        if seen_tp.contains(at) {
+            continue
+        }
+        seen_tp.insert(at.clone())
+        trait_tparams.push(at.clone())
+    }
+    if !trait_tparams.is_empty() {
+        ctx.out.push_byte('<')
+        for tpi in 0..trait_tparams.len() {
+            if tpi > 0 {
                 ctx.out.push_str(", ")
             }
-            ctx.out.push_str(at)
-            wrote += 1
+            ctx.out.push_str(trait_tparams[tpi])
         }
         ctx.out.push_byte('>')
     }
@@ -3723,13 +3841,6 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
                     }
                 }
             }
-        } else if matched_macro_generic_trait && trait_base == "ConstantTimeEq" && !impl_methods.contains("ct_ne") {
-            ctx.write_indent()
-            ctx.out.push_str("fn ct_ne(val: ")
-            ctx.out.push_str(target_ty)
-            ctx.out.push_str(", other: ")
-            ctx.out.push_str(target_ty)
-            ctx.out.push_str(") -> Choice { (val.ct_eq(other)).not() }\n")
         }
         ctx.indent -= 1
         ctx.in_trait_impl = saved_in_ti
@@ -3973,6 +4084,64 @@ priv fn strip_ref_in_sig(raw: str) -> str {
     out.to_str() catch { std.Malformed => clean }
 }
 
+priv fn split_top_level_commas_ty(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let depth_angle: i64 = 0
+    let depth_brack: i64 = 0
+    let depth_paren: i64 = 0
+    let start: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '<' { depth_angle += 1 }
+        else if b == '>' && depth_angle > 0 { depth_angle -= 1 }
+        else if b == '[' { depth_brack += 1 }
+        else if b == ']' && depth_brack > 0 { depth_brack -= 1 }
+        else if b == '(' { depth_paren += 1 }
+        else if b == ')' && depth_paren > 0 { depth_paren -= 1 }
+        else if b == ',' && depth_angle == 0 && depth_brack == 0 && depth_paren == 0 {
+            let part_v: view str = s[start..i]
+            out.push(part_v.trim())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let tail_v: view str = s[start..n]
+        out.push(tail_v.trim())
+    }
+    out
+}
+
+priv fn find_matching_paren_ty(s: str, lp: u64) -> u64 {
+    let depth: i64 = 0
+    for i in lp..s.len() {
+        let b = s.byte(i)
+        if b == '(' { depth += 1 }
+        else if b == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    s.len()
+}
+
+priv fn normalize_fn_sig_raw_ptr(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("*mut ") {
+        let rest_v: view str = s[5..s.len()]
+        return "std.ffi.MutPtr<${normalize_fn_sig_raw_ptr(rest_v.to_owned())}>"
+    }
+    if s.starts_with("*const ") {
+        let rest_v: view str = s[7..s.len()]
+        return "std.ffi.Ptr<${normalize_fn_sig_raw_ptr(rest_v.to_owned())}>"
+    }
+    if s.starts_with("dyn ") {
+        let rest_v: view str = s[4..s.len()]
+        return normalize_fn_sig_raw_ptr(rest_v.to_owned())
+    }
+    s
+}
+
 priv fn extract_fn_bound_sig(bounds: str) -> str {
     let parts = bounds.split("+")
     for p in parts {
@@ -3992,17 +4161,17 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
         let head: view str = t[0..lp]
         let h = last_path_segment(head.trim())
         if h == "Fn" || h == "FnMut" || h == "FnOnce" {
-            let rp = t.find(")") catch { NotFound => t.len() }
-            if rp > lp {
+            let rp = find_matching_paren_ty(t, lp)
+            if rp > lp && rp < t.len() {
                 let params_raw: view str = t[(lp + 1)..rp]
                 let pbuf = std.bytes.Bytes.with_capacity(params_raw.len() + 8)
-                let pparts = params_raw.to_owned().split(",")
+                let pparts = split_top_level_commas_ty(params_raw.to_owned())
                 let pcount: u64 = 0
-                let has_mut_p = false
                 for pp in pparts {
                     let pp_t = pp.trim()
-                    let is_mp = pp_t.starts_with("&mut ") || pp_t.contains(" mut ")
-                    let pt_raw = strip_ref_in_sig(pp).replace("&mut ", "").replace("&", "")
+                    if pp_t.is_empty() { continue }
+                    let pt_raw = strip_ref_in_sig(pp_t).replace("&mut ", "").replace("&", "")
+                    pt_raw = normalize_fn_sig_raw_ptr(pt_raw)
                     let pt = match pt_raw {
                         "usize" => "u64"
                         "isize" => "i64"
@@ -4021,23 +4190,20 @@ priv fn extract_fn_bound_sig(bounds: str) -> str {
                         if pcount > 0 {
                             pbuf.push_str(", ")
                         }
-                        if is_mp {
-                            pbuf.push_str("mut ")
-                            has_mut_p = true
-                        }
                         pbuf.push_str(pt)
                         pcount += 1
                     }
                 }
                 let pstr = strip_rel_path_prefixes_in_sig((pbuf.to_str() catch { std.Malformed => "" }).replace("::", "."))
-                let arrow_pos = t.find("->") catch { NotFound => t.len() }
-                let ret: str = if arrow_pos < t.len() {
-                    let r: view str = t[(arrow_pos + 2)..t.len()]
-                    strip_rel_path_prefixes_in_sig(strip_ref_in_sig(r).replace("::", "."))
+                let after_rp: view str = t[(rp + 1)..t.len()]
+                let after_rp_s = after_rp.trim()
+                let ret: str = if after_rp_s.starts_with("->") {
+                    let r: view str = after_rp_s[2..after_rp_s.len()]
+                    strip_rel_path_prefixes_in_sig(normalize_fn_sig_raw_ptr(strip_ref_in_sig(r).replace("::", ".")))
                 } else {
                     "()"
                 }
-                return if has_mut_p { "|${pstr}| -> ${ret}" } else { "(${pstr}) -> ${ret}" }
+                return "(${pstr}) -> ${ret}"
             }
         }
     }
@@ -6044,35 +6210,6 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                     rendered_body = replace_ident_word(rendered_body, "Output", "u64")
                 }
             }
-            if blood_name == "Vec_conditional_select" && hdr_generics.starts_with("<T: ") && rendered_body.contains("output.conditional_assign(") {
-                let g_end: view str = hdr_generics[0..(hdr_generics.len() - 1)]
-                hdr_generics = "${g_end} + std.Storable + std.Clone>"
-                rendered_body = rendered_body.replace("let output = a\n", "let output = a.clone()\n").replace("output.conditional_assign(b, choice)", "Vec_conditional_assign(N, mut output, b, choice)")
-            } else if blood_name == "Vec_conditional_assign" && hdr_generics.starts_with("<T: ") && rendered_body.contains(".conditional_assign(") && rendered_body.contains("let a_i = val[") {
-                let g_end: view str = hdr_generics[0..(hdr_generics.len() - 1)]
-                hdr_generics = "${g_end} + std.Storable + std.Clone>"
-                let rb_lines = rendered_body.split("\n")
-                let new_rb = std.bytes.Bytes.with_capacity(rendered_body.len() + 32)
-                for rli in 0..rb_lines.len() {
-                    if rli > 0 { new_rb.push_byte('\n') }
-                    let rln = rb_lines[rli]
-                    if rln.trim_start().starts_with("let a_i = val[") && rln.trim_end().ends_with("]") {
-                        new_rb.push_str(rln)
-                        new_rb.push_str(".clone()")
-                    } else {
-                        new_rb.push_str(rln)
-                    }
-                }
-                rendered_body = new_rb.to_str() catch { std.Malformed => rendered_body }
-            } else if blood_name == "T.conditional_negate" && hdr_generics.starts_with("<T: ") && rendered_body.contains("let self_neg: T = -(val)") {
-                if !ctx.emitted_types.contains("Neg") {
-                    ctx.emitted_types.insert("Neg")
-                    ctx.out.push_str("pub trait Neg {\n    fn neg(val: Self) -> Self;\n}\n\n")
-                }
-                let g_end: view str = hdr_generics[0..(hdr_generics.len() - 1)]
-                hdr_generics = "${g_end} + Neg>"
-                rendered_body = rendered_body.replace("let self_neg: T = -(val)", "let self_neg: T = val.neg()")
-            }
         }
 
         if !cursor_decls.is_empty() {
@@ -6408,21 +6545,6 @@ priv fn emit_item(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id: u32, mu
             if full_raw.contains("macro_rules!") {
                 return
             }
-            if full_raw.contains("newtype_index!") {
-                let nt_names = extract_newtype_index_names(full_raw)
-                for ni in 0..nt_names.len() {
-                    emit_newtype_index_struct(mut ctx, nt_names[ni])
-                }
-                let nt_consts = extract_newtype_index_consts(full_raw)
-                for ci in 0..nt_consts.len() {
-                    emit_newtype_index_const(mut ctx, nt_consts[ci])
-                }
-                return
-            }
-            if full_raw.contains("bitflags!") {
-                emit_bitflags_items(mut ctx, full_raw)
-                return
-            }
             if full_raw.contains("thread_local!") {
                 emit_thread_local_items(mut ctx, full_raw, mut reports, mut uses_stdio, mut uses_env)
                 return
@@ -6682,6 +6804,9 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                     if ut.contains("Write") || ut.ends_with("::*") {
                         ctx.uses_std_write = true
                     }
+                }
+                if ut.contains("sync::atomic") && (ut.contains("Ordering") || ut.ends_with("::*")) {
+                    ctx.uses_atomic_ordering = true
                 }
                 if ut.ends_with("::*") {
                     let prefix_v: view str = ut[0..(ut.len() - 3)]
@@ -7550,40 +7675,8 @@ pub fn emit_extern_block_stubs(mut ctx: EmitCtx, raw: str) {
 }
 
 pub fn extract_newtype_index_names(raw: str) -> Vec<str> {
-    let names: Vec<str> = []
-    let seen = Set.new<str>()
-    let n = raw.len()
-    let i: u64 = 0
-    while i < n {
-        if i + 6 < n && raw.byte(i) == 's' && raw.byte(i + 1) == 't' && raw.byte(i + 2) == 'r'
-            && raw.byte(i + 3) == 'u' && raw.byte(i + 4) == 'c' && raw.byte(i + 5) == 't'
-            && !is_ident_byte(raw.byte(i + 6))
-        {
-            let prev_ok = i == 0 || !is_ident_byte(raw.byte(i - 1))
-            if prev_ok {
-                let j = i + 6
-                while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t' || raw.byte(j) == '\n' || raw.byte(j) == '\r') {
-                    j += 1
-                }
-                let start = j
-                while j < n && is_ident_byte(raw.byte(j)) {
-                    j += 1
-                }
-                if j > start {
-                    let nm_v: view str = raw[start..j]
-                    let nm = nm_v.to_owned()
-                    if !seen.contains(nm) {
-                        seen.insert(nm.clone())
-                        names.push(nm)
-                    }
-                    i = j
-                    continue
-                }
-            }
-        }
-        i += 1
-    }
-    names
+    let _ = raw
+    []
 }
 
 pub fn extract_thread_local_names(raw: str) -> Vec<str> {
@@ -7733,186 +7826,8 @@ priv fn emit_thread_local_items(mut ctx: EmitCtx, raw: str, mut reports: Vec<FnR
 }
 
 pub fn extract_newtype_index_consts(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let seen = Set.new<str>()
-    let n = raw.len()
-    let i: u64 = 0
-    while i < n {
-        if i + 6 < n && raw.byte(i) == 's' && raw.byte(i + 1) == 't' && raw.byte(i + 2) == 'r'
-            && raw.byte(i + 3) == 'u' && raw.byte(i + 4) == 'c' && raw.byte(i + 5) == 't'
-            && !is_ident_byte(raw.byte(i + 6))
-        {
-            let prev_ok = i == 0 || !is_ident_byte(raw.byte(i - 1))
-            if prev_ok {
-                let j = i + 6
-                while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t' || raw.byte(j) == '\n' || raw.byte(j) == '\r') {
-                    j += 1
-                }
-                let s_start = j
-                while j < n && is_ident_byte(raw.byte(j)) {
-                    j += 1
-                }
-                if j == s_start {
-                    i = j + 1
-                    continue
-                }
-                let sname_v: view str = raw[s_start..j]
-                let sname = sname_v.to_owned()
-                while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t' || raw.byte(j) == '\n' || raw.byte(j) == '\r') {
-                    j += 1
-                }
-                if j < n && raw.byte(j) == '{' {
-                    let body_start = j + 1
-                    let depth: u32 = 1
-                    let k = body_start
-                    let in_str = false
-                    while k < n && depth > 0 {
-                        let ch = raw.byte(k)
-                        if in_str {
-                            if ch == '\\' && k + 1 < n {
-                                k += 2
-                                continue
-                            }
-                            if ch == '"' {
-                                in_str = false
-                            }
-                        } else if ch == '"' {
-                            in_str = true
-                        } else if ch == '/' && k + 1 < n && raw.byte(k + 1) == '/' {
-                            while k < n && raw.byte(k) != '\n' {
-                                k += 1
-                            }
-                            continue
-                        } else if ch == '{' {
-                            depth += 1
-                        } else if ch == '}' {
-                            depth -= 1
-                            if depth == 0 {
-                                break
-                            }
-                        }
-                        k += 1
-                    }
-                    let body_end = k
-                    let p = body_start
-                    while p < body_end {
-                        if p + 5 < body_end && raw.byte(p) == 'c' && raw.byte(p + 1) == 'o'
-                            && raw.byte(p + 2) == 'n' && raw.byte(p + 3) == 's' && raw.byte(p + 4) == 't'
-                            && !is_ident_byte(raw.byte(p + 5))
-                        {
-                            let cprev_ok = p == body_start || !is_ident_byte(raw.byte(p - 1))
-                            if cprev_ok {
-                                let q = p + 5
-                                while q < body_end && (raw.byte(q) == ' ' || raw.byte(q) == '\t' || raw.byte(q) == '\n' || raw.byte(q) == '\r') {
-                                    q += 1
-                                }
-                                let cn_start = q
-                                while q < body_end && is_ident_byte(raw.byte(q)) {
-                                    q += 1
-                                }
-                                let cn_end = q
-                                while q < body_end && (raw.byte(q) == ' ' || raw.byte(q) == '\t' || raw.byte(q) == '\n' || raw.byte(q) == '\r') {
-                                    q += 1
-                                }
-                                // Skip optional `: Type` annotation
-                                if q < body_end && raw.byte(q) == ':' {
-                                    q += 1
-                                    while q < body_end && raw.byte(q) != '=' && raw.byte(q) != ';' {
-                                        q += 1
-                                    }
-                                }
-                                if cn_end > cn_start && q < body_end && raw.byte(q) == '=' {
-                                    q += 1
-                                    let val_start = q
-                                    while q < body_end && raw.byte(q) != ';' {
-                                        q += 1
-                                    }
-                                    let val_v: view str = raw[val_start..q]
-                                    let val_s = val_v.to_owned().trim()
-                                    if !val_s.is_empty() && !val_s.starts_with("\"") && !val_s.starts_with("r\"") && !val_s.starts_with("r#") {
-                                        let cname_v: view str = raw[cn_start..cn_end]
-                                        let cname = cname_v.to_owned()
-                                        if !seen.contains(cname) {
-                                            seen.insert(cname.clone())
-                                            out.push("${sname}|${cname}|${val_s}")
-                                        }
-                                    }
-                                    p = q + 1
-                                    continue
-                                }
-                            }
-                        }
-                        p += 1
-                    }
-                    i = body_end + 1
-                    continue
-                }
-            }
-        }
-        i += 1
-    }
-    out
-}
-
-priv fn emit_newtype_index_const(mut ctx: EmitCtx, entry: str) {
-    let p1 = entry.find("|") catch { NotFound => entry.len() }
-    if p1 == 0 || p1 + 1 >= entry.len() {
-        return
-    }
-    let sname_v: view str = entry[0..p1]
-    let rest_v: view str = entry[(p1 + 1)..entry.len()]
-    let p2 = rest_v.find("|") catch { NotFound => rest_v.len() }
-    if p2 == 0 || p2 + 1 >= rest_v.len() {
-        return
-    }
-    let cname_v: view str = rest_v[0..p2]
-    let val_v: view str = rest_v[(p2 + 1)..rest_v.len()]
-    let bsname = escape_blood_ident(sname_v.to_owned())
-    let bcname = escape_blood_ident(cname_v.to_owned())
-    if ctx.emitted_consts.contains(bcname) || ctx.emitted_types.contains(bcname) || ctx.emitted_fns.contains(bcname) {
-        return
-    }
-    ctx.emitted_consts.insert(bcname.clone())
-    ctx.push_line("pub const ${bcname}: ${bsname} = ${bsname} { raw: ${val_v} }\n")
-}
-
-priv fn emit_newtype_index_struct(mut ctx: EmitCtx, name: str) {
-    let bname = escape_blood_ident(name)
-    if ctx.emitted_types.contains(bname) || ctx.emitted_consts.contains(bname) || ctx.emitted_fns.contains(bname) {
-        return
-    }
-    ctx.emitted_types.insert(bname.clone())
-    ctx.push_line("@derive(Copy, Eq)")
-    ctx.push_line("pub struct ${bname} {")
-    ctx.indent += 1
-    ctx.push_line("pub raw: u32")
-    ctx.indent -= 1
-    ctx.push_line("}\n")
-    ctx.push_line("pub fn ${bname}.from_u32(v: u32) -> ${bname} {")
-    ctx.indent += 1
-    ctx.push_line("${bname} { raw: v }")
-    ctx.indent -= 1
-    ctx.push_line("}\n")
-    ctx.push_line("pub fn ${bname}.from_usize(v: u64) -> ${bname} {")
-    ctx.indent += 1
-    ctx.push_line("${bname} { raw: v.to_u32() }")
-    ctx.indent -= 1
-    ctx.push_line("}\n")
-    ctx.push_line("pub fn ${bname}.as_u32(val: ${bname}) -> u32 {")
-    ctx.indent += 1
-    ctx.push_line("val.raw")
-    ctx.indent -= 1
-    ctx.push_line("}\n")
-    ctx.push_line("pub fn ${bname}.as_usize(val: ${bname}) -> u64 {")
-    ctx.indent += 1
-    ctx.push_line("val.raw.to_u64()")
-    ctx.indent -= 1
-    ctx.push_line("}\n")
-    ctx.push_line("pub fn ${bname}.index(val: ${bname}) -> u64 {")
-    ctx.indent += 1
-    ctx.push_line("val.raw.to_u64()")
-    ctx.indent -= 1
-    ctx.push_line("}\n")
+    let _ = raw
+    []
 }
 
 priv fn emit_type_alias_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ta_id: u32) {
@@ -8044,12 +7959,7 @@ priv fn normalize_qualified_std_collections(raw: str) -> str {
                 }
                 let rhs_v: view str = raw[(j + 1)..k]
                 let rhs = rhs_v.to_owned()
-                let repl = match rhs {
-                    "FxHashMap" | "FxIndexMap" | "IndexMap" => "Map"
-                    "FxHashSet" | "FxIndexSet" | "IndexSet" => "Set"
-                    "ThinVec" | "SmallVec" => "Vec"
-                    _ => ""
-                }
+                let repl = ""
                 if !repl.is_empty() {
                     out.push_str(repl)
                     i = k
@@ -8269,68 +8179,8 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
 }
 
 pub fn extract_bitflags_names(raw: str) -> Vec<str> {
-    let names: Vec<str> = []
-    let toks = lex(raw)
-    let i: u64 = 0
-    while i + 3 < toks.len() {
-        if toks[i].kind is .KwStruct {
-            let nm = span_str(raw, tok_span(toks[i + 1]))
-            if !nm.is_empty() && toks[i + 2].kind is .Colon {
-                names.push(nm)
-            }
-        }
-        i += 1
-    }
-    names
-}
-
-priv fn emit_bitflags_items(mut ctx: EmitCtx, raw: str) {
-    let toks = lex(raw)
-    let i: u64 = 0
-    while i + 4 < toks.len() {
-        if toks[i].kind is .KwStruct && toks[i + 2].kind is .Colon {
-            let nm = escape_blood_ident(span_str(raw, tok_span(toks[i + 1])))
-            let bty_raw = span_str(raw, tok_span(toks[i + 3]))
-            let bty = match bty_raw {
-                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => bty_raw
-                "usize" | "u128" => "u64"
-                "isize" | "i128" => "i64"
-                _ => "u32"
-            }
-            if !nm.is_empty() && !ctx.emitted_types.contains(nm) {
-                let _ = ctx.emitted_types.insert(nm.clone())
-                ctx.push_line("@derive(Copy, Eq)")
-                ctx.push_line("pub struct ${nm} {")
-                ctx.push_line("    pub bits: ${bty}")
-                ctx.push_line("}")
-                ctx.out.push_byte('\n')
-                let k_empty = "${nm}.empty"
-                if !ctx.emitted_fns.contains(k_empty) {
-                    let _ = ctx.emitted_fns.insert(k_empty)
-                    ctx.push_line("pub fn ${nm}.empty() -> ${nm} { ${nm} { bits: 0 } }")
-                }
-                let k_bits = "${nm}.bits"
-                if !ctx.emitted_fns.contains(k_bits) {
-                    let _ = ctx.emitted_fns.insert(k_bits)
-                    ctx.push_line("pub fn ${nm}.bits(val: ${nm}) -> ${bty} { val.bits }")
-                }
-                let k_contains = "${nm}.contains"
-                if !ctx.emitted_fns.contains(k_contains) {
-                    let _ = ctx.emitted_fns.insert(k_contains)
-                    ctx.push_line("pub fn ${nm}.contains(val: ${nm}, other: ${nm}) -> bool { (val.bits & other.bits) == other.bits }")
-                }
-                let k_fbt = "${nm}.from_bits_truncate"
-                if !ctx.emitted_fns.contains(k_fbt) {
-                    let _ = ctx.emitted_fns.insert(k_fbt)
-                    ctx.push_line("pub fn ${nm}.from_bits_truncate(bits: ${bty}) -> ${nm} { ${nm} { bits } }")
-                }
-                ctx.out.push_byte('\n')
-            }
-            i += 4
-            continue
-        }
-        i += 1
-    }
+    let _ = raw
+    []
 }
 
 pub fn join_mod_path(parts: Vec<str>, sep: str) -> str {
@@ -8450,7 +8300,16 @@ pub fn transpile_parsed_with_ctx(mut ctx: EmitCtx, ast: Ast, sema: SemaResult) -
     if sema.uses_wide_int {
         ctx.out.push_str("// Note: i128/u128 lowered to 64-bit integers\n")
     }
-    if ast.src.contains("slice::Iter<") && !ctx.emitted_types.contains("Iter") {
+    // Removed hardcoded slice::Iter< text scan (anti-benchmaxxing #30).
+    let refs_slice_iter = for ti in 0..ast.tys.len() {
+        if ast.tys[ti].kind is .Path { path: tp, .. } {
+            let tps = span_str(ast.src, tp)
+            if tps == "slice::Iter" || tps == "std::slice::Iter" || tps == "core::slice::Iter" {
+                break true
+            }
+        }
+    } else { false }
+    if refs_slice_iter && !ctx.emitted_types.contains("Iter") {
         let _ = ctx.emitted_types.insert("Iter")
         ctx.out.push_str("pub struct Iter<T: std.Storable + std.Clone> {\n")
         ctx.out.push_str("    pub data: Vec<T>\n")

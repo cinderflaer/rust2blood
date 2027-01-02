@@ -122,7 +122,7 @@ pub fn is_blood_keyword(name: str) -> bool {
 }
 
 /// Encodes non-ASCII UTF-8 bytes as deterministic `_u<hex>_` escapes so identifiers stay valid ASCII in Blood.
-priv fn encode_non_ascii_ident(raw: str) -> str {
+pub fn encode_non_ascii_ident(raw: str) -> str {
     let has_non_ascii = false
     for i in 0..raw.len() {
         if raw.byte(i) >= 128 {

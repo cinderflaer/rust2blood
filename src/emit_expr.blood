@@ -1031,12 +1031,10 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     let saved_out = std.mem.replace(mut ctx.out, mbuf)
                     emit_expr(mut ctx, ast, sema, expr)
                     let rendered = std.mem.replace(mut ctx.out, saved_out).to_str() catch { std.Malformed => "" }
-                    if saved_br.is_empty() && ctx.blocked_reason.starts_with("unsupported macro: ") {
-                        let mname = span_str(ast.src, m_sp)
-                        ctx.blocked_reason = saved_br
-                        ctx.diag("omitted unknown statement macro '${mname}!'")
+                    let mname = span_str(ast.src, m_sp)
+                    if saved_br.is_empty() && ctx.blocked_reason == "unsupported macro: ${mname}!" {
                         ctx.write_indent()
-                        ctx.out.push_str("// omitted unknown stmt macro ")
+                        ctx.out.push_str("// TODO(2blood): unsupported stmt macro ")
                         ctx.out.push_str(mname)
                         ctx.out.push_str("!\n")
                         return
@@ -1200,7 +1198,8 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                     }
                 }
             }
-            ctx.push_line("// local item omitted")
+            ctx.mark_unsupported("unsupported local item inside function body")
+            ctx.push_line("// TODO(2blood): unsupported local item inside function body")
         }
     }
 }
@@ -1645,10 +1644,10 @@ priv fn emit_pat_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32
                             }
                         }
                         if !resolved_v {
-                            ctx.out.push_str(flat_p)
+                            ctx.out.push_str(encode_non_ascii_ident(flat_p))
                         }
                     } else {
-                        ctx.out.push_str(flat_p)
+                        ctx.out.push_str(encode_non_ascii_ident(flat_p))
                     }
                 }
             } else {
@@ -1762,7 +1761,7 @@ priv fn lower_pat_path(praw: str, current_self_ty: str) -> str {
                 if !seg.is_empty() && seg.byte(0) >= 'A' && seg.byte(0) <= 'Z' {
                     ".${escape_blood_ident(seg)}"
                 } else {
-                    praw.replace("::", ".")
+                    encode_non_ascii_ident(praw.replace("::", "."))
                 }
             } else {
                 escape_blood_ident(seg)
@@ -2902,7 +2901,7 @@ priv fn emit_collapsed_path_with_alias(mut ctx: EmitCtx, collapsed: str) {
             return
         }
     }
-    ctx.out.push_str(collapsed)
+    ctx.out.push_str(encode_non_ascii_ident(collapsed))
 }
 
 priv fn strip_leading_colons(raw: str) -> str {
@@ -3020,7 +3019,8 @@ priv fn emit_path(mut ctx: EmitCtx, sema: SemaResult, raw_in: str) {
         return
     }
     if raw == "mem::transmute" || raw == "core::mem::transmute" || raw == "std::mem::transmute" {
-        ctx.out.push_str("()")
+        ctx.mark_unsupported("core::mem::transmute requires explicit safe conversion")
+        ctx.out.push_str("assert(false)")
         return
     }
     if raw == "fmt::Error" || raw == "std::fmt::Error" || raw == "core::fmt::Error"
@@ -3454,8 +3454,6 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
                         let nmr = span_str(ast.src, nm)
                         if nmr.starts_with("wrapping_") || nmr.starts_with("saturating_") {
                             oty = "u64"
-                        } else if (nmr == "ct_eq" || nmr == "ct_ne" || nmr == "ct_gt" || nmr == "ct_lt") && ctx.ext_fn_ret_types.contains_str("Choice.not") {
-                            oty = "Choice"
                         }
                     }
                     _ => {}
@@ -3529,7 +3527,7 @@ priv fn emit_unary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: UnOp, opera
                         }
                         if !elem_d.is_empty() {
                             let pv = ctx.fresh_tmp("pv")
-                            ctx.diag("unsafe pointer ${pmr_d} dereference requires unsafe pointer capability; lowered to assert(false) stub")
+                            ctx.mark_unsupported("unsafe pointer ${pmr_d} dereference requires explicit safe conversion")
                             ctx.out.push_str("{ let _ = ")
                             emit_expr(mut ctx, ast, sema, pr_d)
                             for pai in 0..pa_d.len {
@@ -3718,10 +3716,54 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
     }
     // Lower `_ = expr` to `let _ = expr` (Blood rejects bare `_ = expr`)
     if op is .Assign && lhs != NO_ID && lhs.to_u64() < ast.exprs.len() {
-        if ast.exprs[lhs.to_u64()].kind is .Path { path, turbofish: _ } && span_str(ast.src, path) == "_" {
+        let lhs_un = unwrap_parens_id(ast, lhs)
+        if ast.exprs[lhs_un.to_u64()].kind is .Path { path, turbofish: _ } && span_str(ast.src, path) == "_" {
             ctx.out.push_str("let _ = ")
             emit_expr(mut ctx, ast, sema, rhs)
             return
+        }
+        // Lower tuple destructuring assignment `(_, sa) = expr` / `(a, b) = (b, a)`
+        if ast.exprs[lhs_un.to_u64()].kind is .Tuple { elems } && elems.len > 0 {
+            let da_tmp = ctx.fresh_tmp("da")
+            ctx.out.push_str("{ let ")
+            ctx.out.push_str(da_tmp)
+            ctx.out.push_str(" = ")
+            emit_expr(mut ctx, ast, sema, rhs)
+            for ei in 0..elems.len {
+                let eidx = (elems.start + ei).to_u64()
+                if eidx >= ast.id_pool.len() { continue }
+                let eid = ast.id_pool[eidx]
+                if eid == NO_ID || eid.to_u64() >= ast.exprs.len() { continue }
+                let eu = unwrap_parens_id(ast, eid)
+                if ast.exprs[eu.to_u64()].kind is .Path { path: ep, turbofish: _ } && span_str(ast.src, ep) == "_" {
+                    continue
+                }
+                ctx.out.push_str("; ")
+                emit_expr(mut ctx, ast, sema, eid)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(da_tmp)
+                ctx.out.push_byte('.')
+                ctx.out.push_str("${ei}")
+            }
+            ctx.out.push_str(" }")
+            return
+        }
+        // Guard against invalid assignment targets (e.g. stubbed `*ptr.offset(...) = val`)
+        let is_deref_lhs = ast.exprs[lhs_un.to_u64()].kind is .Unary { op: .Deref, .. }
+        if is_deref_lhs {
+            let lhs_buf = std.bytes.Bytes.with_capacity(64)
+            let saved_lhs_out = std.mem.replace(mut ctx.out, lhs_buf)
+            let saved_tc = ctx.temp_counter
+            emit_expr(mut ctx, ast, sema, lhs)
+            let lhs_rendered = std.mem.replace(mut ctx.out, saved_lhs_out).to_str() catch { std.Malformed => "" }
+            let lhs_trim = lhs_rendered.trim()
+            if lhs_trim.starts_with("{") && lhs_trim.contains("assert(false)") {
+                ctx.out.push_str("{ let _ = ")
+                emit_expr(mut ctx, ast, sema, rhs)
+                ctx.out.push_str(" }")
+                return
+            }
+            ctx.temp_counter = saved_tc
         }
     }
     if op is .BitOrAssign || op is .BitAndAssign {
@@ -3792,15 +3834,20 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
                     } else if ctx.ext_fn_ret_types.get_view(lcn_b) is .Some(lrt) {
                         lhs_ty = strip_generic_args(lrt.to_owned())
                     }
-                } else if ast.exprs[lhs.to_u64()].kind is .MethodCall { method: lm_b, .. } {
+                } else if ast.exprs[lhs.to_u64()].kind is .MethodCall { receiver: lm_r, method: lm_b, .. } {
                     let lmr_b = span_str(ast.src, lm_b)
-                    if (lmr_b == "ct_eq" || lmr_b == "ct_ne" || lmr_b == "ct_gt" || lmr_b == "ct_lt") && ctx.ext_fn_ret_types.contains_str("Choice.${bin_method}") {
-                        lhs_ty = "Choice"
+                    let lmr_ty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, lm_r))
+                    if !lmr_ty.is_empty() {
+                        if sema.method_sigs.get_view("${lmr_ty}.${lmr_b}") is .Some(lms) && !lms.ret_type.is_empty() {
+                            lhs_ty = strip_generic_args(lms.ret_type.clone())
+                        } else if ctx.ext_fn_ret_types.get_view("${lmr_ty}.${lmr_b}") is .Some(lrt_m) {
+                            lhs_ty = strip_generic_args(lrt_m.to_owned())
+                        }
                     }
                 } else if ast.exprs[lhs.to_u64()].kind is .Unary { op: .Not, operand: lu_b } {
                     let lu_t = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, lu_b))
-                    if lu_t == "Choice" || (lu_b != NO_ID && lu_b.to_u64() < ast.exprs.len() && ast.exprs[lu_b.to_u64()].kind is .MethodCall { method: lum, .. } && (span_str(ast.src, lum) == "ct_eq" || span_str(ast.src, lum) == "ct_gt" || span_str(ast.src, lum) == "ct_lt" || span_str(ast.src, lum) == "ct_ne") && ctx.ext_fn_ret_types.contains_str("Choice.${bin_method}")) {
-                        lhs_ty = "Choice"
+                    if !lu_t.is_empty() {
+                        lhs_ty = lu_t
                     }
                 }
             }
@@ -3835,6 +3882,26 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
         }
         if !op_method.is_empty() {
             let lhs_ty = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, lhs))
+            if lhs_ty.is_empty() && rhs != NO_ID && rhs.to_u64() < ast.exprs.len() {
+                let rhs_ty_c = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, rhs))
+                if rhs_ty_c.is_empty() && ast.exprs[rhs.to_u64()].kind is .Field { target: rt_f, field: rf_f } {
+                    let rt_base = strip_generic_args(infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, rt_f))
+                    let rf_name = strip_raw_ident(span_str(ast.src, rf_f))
+                    if !rt_base.is_empty() {
+                        if sema.structs.get_view(rt_base) is .Some(sinfo_r) {
+                            for sfi in 0..sinfo_r.fields.len() {
+                                if sinfo_r.fields[sfi] == rf_name && sfi < sinfo_r.field_types.len() {
+                                    rhs_ty_c = strip_generic_args(sinfo_r.field_types[sfi].clone())
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if !rhs_ty_c.is_empty() && sema.structs.contains_str(rhs_ty_c) {
+                    lhs_ty = rhs_ty_c
+                }
+            }
             if !lhs_ty.is_empty() && sema.structs.contains_str(lhs_ty) {
                 let mk = "${lhs_ty}.${op_method}"
                 if sema.method_sigs.contains_str(mk) || ctx.ext_fn_ret_types.contains_str(mk) {
@@ -3846,14 +3913,6 @@ priv fn emit_binary(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, op: BinOp, lhs
                     ctx.out.push_byte(')')
                     return
                 }
-            } else if lhs != NO_ID && lhs.to_u64() < ast.exprs.len() && ast.exprs[lhs.to_u64()].kind is .Field { field: lf_c, .. } && span_str(ast.src, lf_c) == "is_some" && ctx.ext_fn_ret_types.contains_str("Choice.${op_method}") {
-                emit_expr(mut ctx, ast, sema, lhs)
-                ctx.out.push_byte('.')
-                ctx.out.push_str(op_method)
-                ctx.out.push_byte('(')
-                emit_expr(mut ctx, ast, sema, rhs)
-                ctx.out.push_byte(')')
-                return
             }
         }
     }
@@ -4299,7 +4358,7 @@ priv fn try_emit_std_wrapper_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, 
                 _ => {}
             }
         }
-        "OnceLock" | "OnceCell" => {
+        "OnceLock" => {
             if meth == "new" && args.len == 0 {
                 ctx.out.push_str(".None")
                 return true
@@ -4431,10 +4490,96 @@ priv fn infer_cg_len_from_body(ast: Ast, body_id: u32, depth: u32) -> str {
     }
 }
 
-priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, args: IdRange) {
+priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u32, args: IdRange) {
+    let callee = raw_callee_id
     if callee != NO_ID && callee.to_u64() < ast.exprs.len() {
+        let unwrapped_c = unwrap_parens_id(ast, callee)
+        if unwrapped_c != callee && unwrapped_c != NO_ID && unwrapped_c.to_u64() < ast.exprs.len() && ast.exprs[unwrapped_c.to_u64()].kind is .Path { .. } {
+            callee = unwrapped_c
+        }
         if ast.exprs[callee.to_u64()].kind is .Path { path: lc_path, turbofish: _ } {
             let lc_name = span_str(ast.src, lc_path)
+            // Lower `<_>::method(self_arg, rest...)` -> `self_arg.method(rest...)` (#131)
+            if lc_name.starts_with("<_>::") && lc_name.len() > 5 {
+                let m_tail_v: view str = lc_name[5..lc_name.len()]
+                let m_tail = escape_reserved_method(m_tail_v.trim())
+                if args.len >= 1 && args.start.to_u64() < ast.id_pool.len() {
+                    let recv_id = ast.id_pool[args.start.to_u64()]
+                    emit_expr(mut ctx, ast, sema, recv_id)
+                    ctx.out.push_byte('.')
+                    ctx.out.push_str(m_tail)
+                    ctx.out.push_byte('(')
+                    for ai in 1..args.len {
+                        if ai > 1 { ctx.out.push_str(", ") }
+                        let aidx = (args.start + ai).to_u64()
+                        if aidx < ast.id_pool.len() {
+                            emit_expr(mut ctx, ast, sema, ast.id_pool[aidx])
+                        }
+                    }
+                    ctx.out.push_byte(')')
+                    return
+                }
+            }
+            // Lower `f32::powi(x, n)` / `f64::powi(x, n)` to inline binary-exponentiation loop
+            if (lc_name == "f32::powi" || lc_name == "f64::powi") && args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
+                let fty = if lc_name == "f32::powi" { "f32" } else { "f64" }
+                let pb = ctx.fresh_tmp("pb")
+                let pe = ctx.fresh_tmp("pe")
+                let pr = ctx.fresh_tmp("pr")
+                let pn = ctx.fresh_tmp("pn")
+                ctx.out.push_str("{ let ")
+                ctx.out.push_str(pb)
+                ctx.out.push_str(": ")
+                ctx.out.push_str(fty)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
+                ctx.out.push_str("; let ")
+                ctx.out.push_str(pe)
+                ctx.out.push_str(": i64 = (")
+                emit_expr(mut ctx, ast, sema, ast.id_pool[(args.start + 1).to_u64()])
+                ctx.out.push_str(").to_i64(); let ")
+                ctx.out.push_str(pn)
+                ctx.out.push_str(": bool = ")
+                ctx.out.push_str(pe)
+                ctx.out.push_str(" < 0; if ")
+                ctx.out.push_str(pn)
+                ctx.out.push_str(" { ")
+                ctx.out.push_str(pe)
+                ctx.out.push_str(" = -")
+                ctx.out.push_str(pe)
+                ctx.out.push_str(" }; let ")
+                ctx.out.push_str(pr)
+                ctx.out.push_str(": ")
+                ctx.out.push_str(fty)
+                ctx.out.push_str(" = 1.0; while ")
+                ctx.out.push_str(pe)
+                ctx.out.push_str(" > 0 { if (")
+                ctx.out.push_str(pe)
+                ctx.out.push_str(" & 1) != 0 { ")
+                ctx.out.push_str(pr)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(pr)
+                ctx.out.push_str(" * ")
+                ctx.out.push_str(pb)
+                ctx.out.push_str(" }; ")
+                ctx.out.push_str(pb)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(pb)
+                ctx.out.push_str(" * ")
+                ctx.out.push_str(pb)
+                ctx.out.push_str("; ")
+                ctx.out.push_str(pe)
+                ctx.out.push_str(" = ")
+                ctx.out.push_str(pe)
+                ctx.out.push_str(" >> 1 }; if ")
+                ctx.out.push_str(pn)
+                ctx.out.push_str(" { 1.0 / ")
+                ctx.out.push_str(pr)
+                ctx.out.push_str(" } else { ")
+                ctx.out.push_str(pr)
+                ctx.out.push_str(" } }")
+                return
+            }
             if lc_name.ends_with("::new") {
                 let owner_v: view str = lc_name[0..(lc_name.len() - 5)]
                 let owner_b = escape_blood_ident(last_path_segment(owner_v.to_owned()))
@@ -4713,27 +4858,14 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
     }
     let norm_callee = strip_turbofish_segments(raw_callee)
     if norm_callee == "mem::transmute" || norm_callee == "core::mem::transmute" || norm_callee == "std::mem::transmute" {
+        ctx.mark_unsupported("core::mem::transmute requires explicit safe conversion")
         if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
             let a0 = ast.id_pool[args.start.to_u64()]
-            if ctx.current_fn_ret.starts_with("std.ffi.MutPtr<") {
-                ctx.diag("core::mem::transmute lowered to std.ffi.MutPtr.null() stub")
-                ctx.out.push_str("{ let _ = ")
-                emit_expr(mut ctx, ast, sema, a0)
-                ctx.out.push_str("; std.ffi.MutPtr.null() }")
-            } else if ctx.current_fn_ret.starts_with("std.ffi.Ptr<") {
-                ctx.diag("core::mem::transmute lowered to std.ffi.Ptr.null() stub")
-                ctx.out.push_str("{ let _ = ")
-                emit_expr(mut ctx, ast, sema, a0)
-                ctx.out.push_str("; std.ffi.Ptr.null() }")
-            } else {
-                ctx.diag("core::mem::transmute lowered to assert(false) stub")
-                ctx.out.push_str("{ let _ = ")
-                emit_expr(mut ctx, ast, sema, a0)
-                ctx.out.push_str("; assert(false) }")
-            }
+            ctx.out.push_str("{ let _ = ")
+            emit_expr(mut ctx, ast, sema, a0)
+            ctx.out.push_str("; assert(false) }")
             return
         }
-        ctx.diag("core::mem::transmute lowered to assert(false) stub")
         ctx.out.push_str("assert(false)")
         return
     }
@@ -4742,7 +4874,8 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         || norm_callee == "Display::fmt" || norm_callee == "fmt::Display::fmt"
         || norm_callee == "core::fmt::Display::fmt" || norm_callee == "std::fmt::Display::fmt"
     {
-        ctx.out.push_str("Result.Ok<(), str>(())")
+        ctx.mark_unsupported("${norm_callee} requires explicit Show lowering")
+        ctx.out.push_str("assert(false)")
         return
     }
     if norm_callee == "BTreeMap::new" || norm_callee == "BTreeMap::default"
@@ -5051,13 +5184,13 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_byte(')')
             return
         }
-        "HashMap::with_capacity" | "std::collections::HashMap::with_capacity" | "FxHashMap::with_capacity" => {
+        "HashMap::with_capacity" | "std::collections::HashMap::with_capacity" => {
             ctx.out.push_str("Map.with_capacity(")
             emit_arg_list(mut ctx, ast, sema, args, "")
             ctx.out.push_byte(')')
             return
         }
-        "HashSet::with_capacity" | "std::collections::HashSet::with_capacity" | "FxHashSet::with_capacity" => {
+        "HashSet::with_capacity" | "std::collections::HashSet::with_capacity" => {
             ctx.out.push_str("Set.with_capacity(")
             emit_arg_list(mut ctx, ast, sema, args, "")
             ctx.out.push_byte(')')
@@ -5073,9 +5206,7 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_byte(')')
             return
         }
-        "HashMap::new" | "HashMap::default" | "std::collections::HashMap::new" | "std::collections::HashMap::default"
-        | "FxHashMap::new" | "FxHashMap::default" | "FxIndexMap::new" | "FxIndexMap::default"
-        | "IndexMap::new" | "IndexMap::default" => {
+        "HashMap::new" | "HashMap::default" | "std::collections::HashMap::new" | "std::collections::HashMap::default" => {
             ctx.out.push_str("Map.new()")
             return
         }
@@ -5084,13 +5215,8 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             return
         }
         "HashSet::new" | "HashSet::default" | "std::collections::HashSet::new" | "std::collections::HashSet::default"
-        | "FxHashSet::new" | "FxHashSet::default" | "FxIndexSet::new" | "FxIndexSet::default"
-        | "IndexSet::new" | "IndexSet::default" | "BTreeSet::new" | "BTreeSet::default" => {
+        | "BTreeSet::new" | "BTreeSet::default" => {
             ctx.out.push_str("Set.new()")
-            return
-        }
-        "ThinVec::new" | "ThinVec::default" | "SmallVec::new" | "SmallVec::default" => {
-            ctx.out.push_str("[]")
             return
         }
         "cmp::min" | "std::cmp::min" | "core::cmp::min" => {
@@ -5134,53 +5260,19 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_str("()")
             return
         }
-        "ptr::null" | "std::ptr::null" | "core::ptr::null"
-        | "ptr::from_ref" | "std::ptr::from_ref" | "core::ptr::from_ref" => {
+        "ptr::null" | "std::ptr::null" | "core::ptr::null" => {
             ctx.out.push_str("std.ffi.Ptr.null()")
             return
         }
-        "ptr::null_mut" | "std::ptr::null_mut" | "core::ptr::null_mut"
-        | "ptr::from_mut" | "std::ptr::from_mut" | "core::ptr::from_mut" => {
+        "ptr::null_mut" | "std::ptr::null_mut" | "core::ptr::null_mut" => {
             ctx.out.push_str("std.ffi.MutPtr.null()")
             return
         }
-        "slice_copy" | "crate::fastcpy::slice_copy" | "fastcpy::slice_copy" => {
-            if args.len == 2 && (args.start + 1).to_u64() < ast.id_pool.len() {
-                let src_a = ast.id_pool[args.start.to_u64()]
-                let dst_a = ast.id_pool[(args.start + 1).to_u64()]
-                let dst_un = unwrap_parens_id(ast, dst_a)
-                if dst_un != NO_ID && dst_un.to_u64() < ast.exprs.len() {
-                    let (dst_base, dst_off) = extract_slice_base_offset(ast, dst_un)
-                    if dst_base != NO_ID {
-                        let cs = ctx.fresh_tmp("cs")
-                        let ci = ctx.fresh_tmp("ci")
-                        ctx.out.push_str("{ let ")
-                        ctx.out.push_str(cs)
-                        ctx.out.push_str(" = ")
-                        emit_expr(mut ctx, ast, sema, src_a)
-                        ctx.out.push_str("; for ")
-                        ctx.out.push_str(ci)
-                        ctx.out.push_str(" in 0..")
-                        ctx.out.push_str(cs)
-                        ctx.out.push_str(".len() { ")
-                        emit_expr(mut ctx, ast, sema, dst_base)
-                        ctx.out.push_str("[(")
-                        if dst_off != NO_ID {
-                            emit_expr(mut ctx, ast, sema, dst_off)
-                        } else {
-                            ctx.out.push_byte('0')
-                        }
-                        ctx.out.push_str(") + ")
-                        ctx.out.push_str(ci)
-                        ctx.out.push_str("] = ")
-                        ctx.out.push_str(cs)
-                        ctx.out.push_byte('[')
-                        ctx.out.push_str(ci)
-                        ctx.out.push_str("] } }")
-                        return
-                    }
-                }
-            }
+        "ptr::from_ref" | "std::ptr::from_ref" | "core::ptr::from_ref"
+        | "ptr::from_mut" | "std::ptr::from_mut" | "core::ptr::from_mut" => {
+            ctx.mark_unsupported("${raw_callee} requires raw pointer address semantics")
+            ctx.out.push_str("assert(false)")
+            return
         }
         "slice::from_raw_parts" | "std::slice::from_raw_parts" | "core::slice::from_raw_parts"
         | "slice::from_raw_parts_mut" | "std::slice::from_raw_parts_mut" | "core::slice::from_raw_parts_mut" => {
@@ -5233,37 +5325,21 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
         "ptr::drop_in_place" | "std::ptr::drop_in_place" | "core::ptr::drop_in_place"
         | "ptr::write" | "std::ptr::write" | "core::ptr::write"
         | "ptr::copy_nonoverlapping" | "std::ptr::copy_nonoverlapping" | "core::ptr::copy_nonoverlapping"
-        | "ptr::copy" | "std::ptr::copy" | "core::ptr::copy" => {
-            ctx.out.push_str("()")
-            return
-        }
-        "ptr::read" | "std::ptr::read" | "core::ptr::read"
-        | "ptr::read_unaligned" | "std::ptr::read_unaligned" | "core::ptr::read_unaligned" => {
-            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
-                ctx.out.push_byte('(')
-                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-                ctx.out.push_byte(')')
-                return
-            }
-            ctx.out.push_str("()")
-            return
-        }
-        "ptr::read_volatile" | "std::ptr::read_volatile" | "core::ptr::read_volatile" => {
-            if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
-                emit_expr(mut ctx, ast, sema, ast.id_pool[args.start.to_u64()])
-                return
-            }
-        }
-        "MaybeUninit::uninit" | "std::mem::MaybeUninit::uninit" | "core::mem::MaybeUninit::uninit"
+        | "ptr::copy" | "std::ptr::copy" | "core::ptr::copy"
+        | "ptr::read" | "std::ptr::read" | "core::ptr::read"
+        | "ptr::read_unaligned" | "std::ptr::read_unaligned" | "core::ptr::read_unaligned"
+        | "ptr::read_volatile" | "std::ptr::read_volatile" | "core::ptr::read_volatile"
+        | "MaybeUninit::uninit" | "std::mem::MaybeUninit::uninit" | "core::mem::MaybeUninit::uninit"
         | "mem::MaybeUninit::uninit" => {
-            ctx.out.push_str("0u8")
+            ctx.mark_unsupported("${raw_callee} requires unsafe raw memory semantics")
+            ctx.out.push_str("assert(false)")
             return
         }
         "str::from_utf8_unchecked" | "std::str::from_utf8_unchecked" | "core::str::from_utf8_unchecked"
         | "String::from_utf8_unchecked" | "std::string::String::from_utf8_unchecked" | "alloc::string::String::from_utf8_unchecked" => {
             ctx.out.push_str("(std.text.from_utf8_slice(")
             emit_arg_list(mut ctx, ast, sema, args, "")
-            ctx.out.push_str(") catch { std.Malformed { .. } => \"\" })")
+            ctx.out.push_str(") catch { std.Malformed { .. } => assert(false) })")
             return
         }
         "hint::unreachable_unchecked" | "std::hint::unreachable_unchecked" | "core::hint::unreachable_unchecked" => {
@@ -5550,7 +5626,7 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, callee: u32, arg
             ctx.out.push_byte(')')
             return
         }
-        "LazyLock::new" | "std::sync::LazyLock::new" | "Lazy::new" => {
+        "LazyLock::new" | "std::sync::LazyLock::new" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let aid = ast.id_pool[args.start.to_u64()]
                 if aid != NO_ID && aid.to_u64() < ast.exprs.len() {
@@ -7936,12 +8012,6 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 if rty.is_empty() {
                     rty = numeric_expr_known_type(ast, sema, ctx.locals, ctx.current_self_ty, receiver, 0)
                 }
-    if rty == "PercentDecode" && ctx.emitted_types.contains("Iter") {
-                    ctx.out.push_str("Vec_from(")
-                    emit_expr(mut ctx, ast, sema, receiver)
-                    ctx.out.push_byte(')')
-                    return
-                }
                 if (rty == "str" || rty.is_empty()) && (ctx.current_fn_ret == "str" || ctx.current_fn_ret.is_empty() || ctx.current_fn_ret.starts_with("Result<str,")) {
                     emit_expr(mut ctx, ast, sema, receiver)
                     ctx.out.push_str(".clone()")
@@ -9658,7 +9728,7 @@ priv fn emit_method_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, expr_id: 
                 let pty_o = infer_expr_type_in(ast, sema, ctx.locals, ctx.current_self_ty, receiver)
                 if pty_o.starts_with("std.ffi.Ptr<") || pty_o.starts_with("std.ffi.MutPtr<") {
                     let pv = ctx.fresh_tmp("po")
-                    ctx.diag("unsafe pointer ${mraw} requires unsafe pointer capability; lowered to assert(false) stub")
+                    ctx.mark_unsupported("unsafe pointer ${mraw} requires explicit safe conversion")
                     ctx.out.push_str("{ let _ = ")
                     emit_expr(mut ctx, ast, sema, receiver)
                     ctx.out.push_str("; let _ = ")
@@ -13006,7 +13076,7 @@ priv fn expr_calls_clear_or_mut(ast: Ast, expr_id: u32, var_name: str, depth: u3
     match ast.exprs[expr_id.to_u64()].kind {
         .MethodCall { receiver, method, .. } => {
             let mr = span_str(ast.src, method)
-            if (mr == "clear" || mr == "put_at" || mr == "push" || mr == "pop" || mr == "truncate") && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
+            if (mr == "clear" || mr == "push" || mr == "pop" || mr == "truncate") && receiver != NO_ID && receiver.to_u64() < ast.exprs.len() && ast.exprs[receiver.to_u64()].kind is .Path { path: rp, .. } && span_str(ast.src, rp) == var_name {
                 return true
             }
             expr_calls_clear_or_mut(ast, receiver, var_name, depth + 1)
@@ -14766,39 +14836,6 @@ priv fn scan_map_var_usage(ast: Ast, sema: SemaResult, locals: Map<str, str>, ex
                     let v1 = infer_map_lit_ty(ast, sema, locals, ast.id_pool[(args.start + 1).to_u64()])
                     if kt.is_empty() && !k1.is_empty() { kt = k1 }
                     if vt.is_empty() && !v1.is_empty() { vt = v1 }
-                }
-            }
-        }
-        .Call { callee, args, .. } => {
-            // e.g. add_edge(&mut graph, v1, v2, c) -> Graph<V, E> = OrderedMap<V, OrderedMap<V, E>>
-            if callee != NO_ID && callee.to_u64() < ast.exprs.len() && ast.exprs[callee.to_u64()].kind is .Path { path: cp, .. } {
-                let cpr = span_str(ast.src, cp)
-                if cpr == "add_edge" && args.len == 4 && (args.start + 3).to_u64() < ast.id_pool.len() {
-                    let a0 = unwrap_ref_and_parens(ast, ast.id_pool[args.start.to_u64()])
-                    if a0 != NO_ID && a0.to_u64() < ast.exprs.len() && ast.exprs[a0.to_u64()].kind is .Path { path: ap0, .. } && span_str(ast.src, ap0) == var_name {
-                        let tk = infer_map_lit_ty(ast, sema, locals, ast.id_pool[(args.start + 1).to_u64()])
-                        let tw = infer_map_lit_ty(ast, sema, locals, ast.id_pool[(args.start + 3).to_u64()])
-                        if !tk.is_empty() && !tw.is_empty() {
-                            return (tk.clone(), "std.OrderedMap<${tk}, ${tw}>")
-                        }
-                    }
-                }
-            }
-        }
-        .MacroCall { name, .. } => {
-            let mnr = span_str(ast.src, name)
-            if mnr == "assert_eq" {
-                let sp = ast.exprs[expr_id.to_u64()].span
-                let txt = span_str(ast.src, sp)
-                if txt.contains("dijkstra(") && txt.contains(var_name) {
-                    // Find `graph` type in locals if already inferred in this test
-                    if locals.get_view("graph") is .Some(gty) {
-                        if extract_two_generic_args(gty, "std.OrderedMap<") is .Some((gv, ginner)) {
-                            if extract_two_generic_args(ginner, "std.OrderedMap<") is .Some((_, ge)) {
-                                return (gv.clone(), "Option<(${gv}, ${ge})>")
-                            }
-                        }
-                    }
                 }
             }
         }
