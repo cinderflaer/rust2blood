@@ -155,3 +155,27 @@ test "find_top_level_comma handles lifetimes without confusing quotes" {
     let left: view str = s[0..pos]
     assert left.trim() == "Foo::<'a, 'static>(1, 2)"
 }
+
+test "format and write rename {self} and {self.field} to method self_ident" {
+    let src = "struct Point { x: i32, y: i32 }\nimpl Point {\n    pub fn fmt_self(&self) -> String {\n        format!(\"{self}\")\n    }\n    pub fn fmt_field(&self) -> String {\n        let mut out = String::new();\n        write!(out, \"{self.x},{self.y}\");\n        out\n    }\n    pub fn fmt_mixed(&self, z: i32) -> String {\n        format!(\"{self}:{z}\")\n    }\n    pub fn fmt_val_collision(&self, val: i32) -> String {\n        format!(\"{self.x}+{val}\")\n    }\n}\n"
+    let out = transpile_source(src, default_opts())
+    assert out.code.contains(r#""${val}""#)
+    assert out.code.contains(r#""${val.x},${val.y}""#)
+    assert out.code.contains(r#""${val}:${z}""#)
+    assert out.code.contains(r#""${this.x}+${val}""#)
+    assert !out.code.contains(r#""${self}"#)
+}
+
+test "include_str and include_bytes emit accurate missing-file diagnostics" {
+    let out1 = transpile_source("pub fn s() -> &'static str { include_str!(\"missing_doc.txt\") }\n", default_opts())
+    assert out1.blocked_count > 0
+    assert out1.diagnostics.len() > 0
+    assert out1.diagnostics[0].contains("missing_doc.txt")
+    assert !out1.diagnostics[0].contains("use workspace or CLI mode")
+
+    let out2 = transpile_source("pub fn b() -> &'static [u8] { include_bytes!(\"missing.bin\") }\n", default_opts())
+    assert out2.blocked_count > 0
+    assert out2.diagnostics.len() > 0
+    assert out2.diagnostics[0].contains("missing.bin")
+    assert !out2.diagnostics[0].contains("use workspace or CLI mode")
+}

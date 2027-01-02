@@ -151,7 +151,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         "include_str" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
-            let msg = "include_str!(${inner_raw}) requires a readable source-relative path (use workspace or CLI mode)"
+            let msg = "include_str!(${inner_raw}) requires a readable source-relative path (file missing or unreadable)"
             ctx.diag(msg)
             ctx.mark_unsupported(msg)
             ctx.out.push_str("\"\"")
@@ -159,7 +159,7 @@ pub fn emit_macro_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, name: str, 
         }
         "include_bytes" => {
             let inner_raw = span_str(ast.src, Span { start: body_start, end: body_end }).trim()
-            let msg = "include_bytes!(${inner_raw}) requires a readable source-relative path (use workspace or CLI mode)"
+            let msg = "include_bytes!(${inner_raw}) requires a readable source-relative path (file missing or unreadable)"
             ctx.diag(msg)
             ctx.mark_unsupported(msg)
             ctx.out.push_str("Vec.new<u8>()")
@@ -1865,6 +1865,59 @@ priv fn is_fmt_ident(s: str) -> bool {
     true
 }
 
+priv fn is_fmt_ident_or_field(s: str) -> bool {
+    if s.is_empty() { return false }
+    let parts = s.split(".")
+    if parts.is_empty() { return false }
+    for p in parts {
+        if !is_fmt_ident(p) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rewrite_fmt_self_target(target: str, self_ident: str) -> str {
+    if self_ident.is_empty() {
+        return target.clone()
+    }
+    if target == "self" {
+        return self_ident.clone()
+    }
+    if target.starts_with("self.") {
+        let tail_v: view str = target[4..target.len()]
+        return "${self_ident}${tail_v}"
+    }
+    target.clone()
+}
+
+priv fn lookup_fmt_target_type(sema: SemaResult, locals: Map<str, str>, self_ty: str, self_ident: str, target: str) -> str {
+    if !self_ident.is_empty() && target == "self" {
+        if locals.get_view(self_ident) is .Some(tv) {
+            return tv.to_owned()
+        }
+        return self_ty.clone()
+    }
+    if !self_ident.is_empty() && target.starts_with("self.") {
+        let tail_v: view str = target[5..target.len()]
+        if !tail_v.contains(".") && !self_ty.is_empty() {
+            let sbase = strip_generic_args(self_ty)
+            if sema.structs.get_view(sbase) is .Some(si) {
+                for fi in 0..si.fields.len() {
+                    if si.fields[fi] == tail_v && fi < si.field_types.len() {
+                        return si.field_types[fi].clone()
+                    }
+                }
+            }
+        }
+        return ""
+    }
+    if locals.get_view(target) is .Some(tv) {
+        return tv.to_owned()
+    }
+    ""
+}
+
 priv fn is_fmt_digits(s: str) -> bool {
     if s.is_empty() { return false }
     for j in 0..s.len() {
@@ -1936,7 +1989,7 @@ priv fn build_fmt_from_segments(segs: Vec<(bool, str)>) -> str {
     out.to_str() catch { std.Malformed => "\"\"" }
 }
 
-priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<str, str>, fmt_raw: str) -> str {
+priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<str, str>, self_ty: str, self_ident: str, fmt_raw: str) -> str {
     if !fmt_raw.contains("{") {
         return fmt_raw.clone()
     }
@@ -1994,9 +2047,10 @@ priv fn format_named_captures_to_blood(ast: Ast, sema: SemaResult, locals: Map<s
             if close < n {
                 let inner_v: view str = fmt_raw[(i + 1)..close]
                 let (target, spec) = split_fmt_target_spec(inner_v.to_owned())
-                if is_fmt_ident(target) {
-                    let t_ty = if locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
-                    let rendered = format_with_rust_spec(ast, sema, target, t_ty, spec)
+                if is_fmt_ident_or_field(target) {
+                    let rewritten = rewrite_fmt_self_target(target, self_ident)
+                    let t_ty = lookup_fmt_target_type(sema, locals, self_ty, self_ident, target)
+                    let rendered = format_with_rust_spec(ast, sema, rewritten, t_ty, spec)
                     if is_quoted && is_complex_fmt_expr(rendered) {
                         needs_builder = true
                     }
@@ -2768,12 +2822,13 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
         ctx.out.push_str("\"\"")
         return
     }
+    let active_self = if !ctx.current_self_ty.is_empty() { ctx.self_ident.clone() } else { "" }
     if ids.len() == 1 {
         let fmt_id = ids[0]
         if fmt_id.to_u64() < ast.exprs.len() && ast.exprs[fmt_id.to_u64()].kind is .StrLit { span, is_raw } {
             if !is_raw {
                 let raw = strip_str_continuations(span_str(ast.src, span))
-                ctx.out.push_str(format_named_captures_to_blood(ast, sema, ctx.locals, raw))
+                ctx.out.push_str(format_named_captures_to_blood(ast, sema, ctx.locals, ctx.current_self_ty, active_self, raw))
                 return
             }
         }
@@ -2861,7 +2916,7 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                         target = t_s
                         spec = sp_s
                     }
-                    if is_fmt_ident(target) {
+                    if is_fmt_ident_or_field(target) {
                         let rendered_arg = if named_args.get_view(target) is .Some(n_id) {
                             let arg_ty = infer_expr_type(ast, sema, ctx.locals, n_id)
                             let tmp_buf = std.bytes.Bytes.with_capacity(32)
@@ -2871,8 +2926,9 @@ priv fn emit_format_ids(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ids: Vec<u
                             ctx.out = saved
                             format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, arg_str, arg_ty, spec)
                         } else {
-                            let t_ty = if ctx.locals.get_view(target) is .Some(tv) { tv.to_owned() } else { "" }
-                            format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, target, t_ty, spec)
+                            let rewritten = rewrite_fmt_self_target(target, active_self)
+                            let t_ty = lookup_fmt_target_type(sema, ctx.locals, ctx.current_self_ty, active_self, target)
+                            format_with_dyn_rust_spec(mut ctx, ast, sema, named_args, pos_ids, rewritten, t_ty, spec)
                         }
                         if is_quoted && is_complex_fmt_expr(rendered_arg) {
                             needs_builder = true
