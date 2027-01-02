@@ -140,6 +140,14 @@ is_copy = false
 probe_expr = "let _x: str = \"\""
 
 [[type_map]]
+rust = "Path"
+blood = "str"
+arity = 0
+drop_trailing_generics = false
+is_copy = false
+probe_expr = "let _x: str = \"\""
+
+[[type_map]]
 rust = "PathBuf"
 blood = "str"
 arity = 0

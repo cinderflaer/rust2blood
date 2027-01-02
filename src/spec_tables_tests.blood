@@ -161,3 +161,35 @@ test "spec_tables Wave 5 template placeholders, wildcard receiver, trait_map ove
     let .Some(cd) = lookup_method_map(rs, "char", "default") else { assert false; return }
     assert cd.template == "0u32"
 }
+
+test "spec_tables Wave 6 Path, multiline TOML strings, method arity, 2-seg assoc, and skip_files" {
+    let rs = default_rust_spec()
+    let .Some(path_tm) = lookup_type_map(rs, "Path") else { assert false; return }
+    assert path_tm.blood == "str"
+
+    // 2-segment is_assoc lookup handles both `std::io::Error` and `io::Error` (dot or ::)
+    let .Some(a1) = lookup_method_map(rs, "io::Error", "new") else { assert false; return }
+    assert a1.is_assoc
+    let .Some(a2) = lookup_method_map(rs, "std.io.Error", "new") else { assert false; return }
+    assert a2.is_assoc
+    let .Some(a3) = lookup_method_map(rs, "std::io::Error", "new") else { assert false; return }
+    assert a3.arity == -1
+
+    let tmpl = dump_overlay_rules_template_toml()
+    assert tmpl.contains("arity =")
+    assert tmpl.contains("files =")
+    assert tmpl.contains("\"\"\"")
+    assert load_overlay_rules_toml(tmpl).is_ok()
+
+    let ov_toml = "[skip]\nitems = [\"OldStruct\"]\nfiles = [\"os/windows/*\", \"specialized/pclmulqdq.rs\"]\n\n[[method_map]]\nreceiver = \"io::Error\"\nrust = \"other\"\nblood = \"std.sys.IoError\"\narity = 1\ntemplate = \"\"\"\nstd.sys.IoError {\n    kind: std.sys.IoKind.Other { code: 0 },\n    path: ({0})\n}\"\"\"\nmut_self = false\nis_assoc = true\nprobe = \"\"\n\n[[macro_map]]\nrust = \"emit_item!\"\naction = \"emit\"\nbody = \"\"\"\npub fn helper() -> u64 {\n    42\n}\n\"\"\"\n"
+    let .Ok(ov) = load_overlay_rules_toml(ov_toml) else { assert false; return }
+    assert is_overlay_file_skipped(ov, "src/os/windows/mod.rs")
+    assert is_overlay_file_skipped(ov, "os/windows/util.rs")
+    assert is_overlay_file_skipped(ov, "src/specialized/pclmulqdq.rs")
+    assert !is_overlay_file_skipped(ov, "src/os/unix.rs")
+    let .Some(em) = lookup_overlay_macro(ov, "emit_item!") else { assert false; return }
+    assert em.action == "emit" && em.body.contains("pub fn helper() -> u64")
+    let merged = merge_overlay_rules(rs, ov)
+    let .Some(mo) = lookup_method_map(merged, "std::io::Error", "other") else { assert false; return }
+    assert mo.arity == 1 && mo.template.contains("IoKind.Other")
+}

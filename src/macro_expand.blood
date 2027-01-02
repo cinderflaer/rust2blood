@@ -2128,3 +2128,15 @@ pub fn expand_macro_call_items(defs: Map<str, MacroRuleDef>, name: str, args_src
     }
     .Some(trimmed)
 }
+
+/// Evaluates Rust 1.85 `cfg_select! { pred => { ... } _ => { ... } }` body against `cfg`,
+/// returning the winning branch's inner Rust items (or `""` if no arm matches).
+pub fn eval_cfg_select_body_items(body: str, cfg: CfgContext) -> str {
+    eval_cfg_select_body_with_cfg(body, cfg)
+}
+
+/// Evaluates `cfg_if! { if #[cfg(...)] { ... } else { ... } }` body against `cfg`,
+/// returning the winning branch's inner Rust items (or `""` if no arm matches).
+pub fn eval_cfg_if_body_items(body: str, cfg: CfgContext) -> str {
+    eval_cfg_if_body_with_cfg(body, cfg)
+}

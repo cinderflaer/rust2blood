@@ -51,6 +51,7 @@ pub struct MethodMapEntry {
     pub mut_self: bool
     pub is_assoc: bool
     pub probe: str
+    pub arity: i64 = -1
 }
 
 pub struct ConstMapEntry {
@@ -88,6 +89,7 @@ pub struct PortOverlayRules {
     pub unsupported: Vec<UnsupportedEntry>
     pub renames: Vec<RenameRule>
     pub skip_items: Vec<str>
+    pub skip_files: Vec<str>
     pub ffi_links: Vec<FfiLinkRule>
 }
 
@@ -101,6 +103,7 @@ pub fn empty_overlay_rules() -> PortOverlayRules {
         unsupported: [],
         renames: [],
         skip_items: [],
+        skip_files: [],
         ffi_links: [],
     }
 }
@@ -190,6 +193,7 @@ pub fn clone_rust_spec(spec: RustMappingSpec) -> RustMappingSpec {
             mut_self: e.mut_self,
             is_assoc: e.is_assoc,
             probe: e.probe.clone(),
+            arity: e.arity,
         })
     }
     let cm: Vec<ConstMapEntry> = []
@@ -291,6 +295,7 @@ pub fn default_rust_spec() -> RustMappingSpec {
             tm0("char", "u32", true, "let _x: u32 = 'a'"),
             tm0("str", "str", false, "let _x: str = \"\""),
             tm0("String", "str", false, "let _x: str = \"\""),
+            tm0("Path", "str", false, "let _x: str = \"\""),
             tm0("PathBuf", "str", false, "let _x: str = \"\""),
             tm0("OsString", "str", false, "let _x: str = \"\""),
             tm0("OsStr", "str", false, "let _x: str = \"\""),
@@ -559,35 +564,51 @@ pub fn lookup_trait_map(spec: RustMappingSpec, rust_name: str) -> Option<TraitMa
     .None
 }
 
+priv fn st_norm_assoc_recv(s: str) -> str {
+    s.trim().replace(".", "::")
+}
+
+priv fn st_clone_method_entry(e: MethodMapEntry) -> MethodMapEntry {
+    MethodMapEntry {
+        receiver: e.receiver.clone(),
+        rust: e.rust.clone(),
+        blood: e.blood.clone(),
+        template: e.template.clone(),
+        mut_self: e.mut_self,
+        is_assoc: e.is_assoc,
+        probe: e.probe.clone(),
+        arity: e.arity,
+    }
+}
+
 pub fn lookup_method_map(spec: RustMappingSpec, receiver: str, method: str) -> Option<MethodMapEntry> {
     let r = receiver.trim()
+    let r_norm = st_norm_assoc_recv(r)
     let m = method.trim()
     for i in 0..spec.method_map.len() {
         let e = spec.method_map[i]
         if e.receiver == r && e.rust == m {
-            return .Some(MethodMapEntry {
-                receiver: e.receiver.clone(),
-                rust: e.rust.clone(),
-                blood: e.blood.clone(),
-                template: e.template.clone(),
-                mut_self: e.mut_self,
-                is_assoc: e.is_assoc,
-                probe: e.probe.clone(),
-            })
+            return .Some(st_clone_method_entry(e))
+        }
+    }
+    for i in 0..spec.method_map.len() {
+        let e = spec.method_map[i]
+        if e.rust != m || e.receiver == "*" { continue }
+        let e_norm = st_norm_assoc_recv(e.receiver)
+        if e_norm == r_norm {
+            return .Some(st_clone_method_entry(e))
+        }
+        if e_norm.contains("::") && r_norm.ends_with("::${e_norm}") {
+            return .Some(st_clone_method_entry(e))
+        }
+        if r_norm.contains("::") && e_norm.ends_with("::${r_norm}") {
+            return .Some(st_clone_method_entry(e))
         }
     }
     for i in 0..spec.method_map.len() {
         let e = spec.method_map[i]
         if e.receiver == "*" && e.rust == m {
-            return .Some(MethodMapEntry {
-                receiver: e.receiver.clone(),
-                rust: e.rust.clone(),
-                blood: e.blood.clone(),
-                template: e.template.clone(),
-                mut_self: e.mut_self,
-                is_assoc: e.is_assoc,
-                probe: e.probe.clone(),
-            })
+            return .Some(st_clone_method_entry(e))
         }
     }
     .None
@@ -640,24 +661,34 @@ priv fn st_strip_comment(line: str) -> str {
     line.trim()
 }
 
-priv fn st_unescape_toml_str(s: str) -> Result<str, str> {
-    let t = s.trim()
-    if t.len() < 2 || t.byte(0) != '"' || t.byte(t.len() - 1) != '"' {
-        return .Err("expected quoted TOML string, got '${t}'")
-    }
-    let out = std.bytes.Bytes.with_capacity(t.len())
-    let i: u64 = 1
-    let end = t.len() - 1
+priv fn st_unescape_toml_body(s: str) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let end = s.len()
     while i < end {
-        let b = t.byte(i)
+        let b = s.byte(i)
         if b == '\\' && i + 1 < end {
-            let nx = t.byte(i + 1)
+            let nx = s.byte(i + 1)
             match nx {
                 '"' => out.push_byte('"')
                 '\\' => out.push_byte('\\')
                 'n' => out.push_byte('\n')
                 'r' => out.push_byte('\r')
                 't' => out.push_byte('\t')
+                '\n' => {
+                    i += 2
+                    while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+                        i += 1
+                    }
+                    continue
+                }
+                '\r' => {
+                    i += 2
+                    while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+                        i += 1
+                    }
+                    continue
+                }
                 _ => {
                     out.push_byte('\\')
                     out.push_byte(nx)
@@ -671,6 +702,93 @@ priv fn st_unescape_toml_str(s: str) -> Result<str, str> {
     }
     let res = out.to_str() catch { std.Malformed => return .Err("invalid UTF-8 in TOML string") }
     .Ok(res)
+}
+
+priv fn st_unescape_toml_str(s: str) -> Result<str, str> {
+    let t = s.trim()
+    if t.starts_with("\"\"\"") && t.len() >= 6 && t.ends_with("\"\"\"") {
+        let iv: view str = t[3..(t.len() - 3)]
+        let body = if iv.starts_with("\r\n") {
+            let sv: view str = iv[2..iv.len()]
+            sv.to_owned()
+        } else if iv.starts_with("\n") {
+            let sv: view str = iv[1..iv.len()]
+            sv.to_owned()
+        } else {
+            iv.to_owned()
+        }
+        return st_unescape_toml_body(body)
+    }
+    if t.len() < 2 || t.byte(0) != '"' || t.byte(t.len() - 1) != '"' {
+        return .Err("expected quoted TOML string, got '${t}'")
+    }
+    let iv: view str = t[1..(t.len() - 1)]
+    st_unescape_toml_body(iv.to_owned())
+}
+
+priv fn st_find_closing_triple_quote(s: str, start: u64) -> u64 {
+    let i = start
+    let n = s.len()
+    while i + 2 < n {
+        if s.byte(i) == '\\' {
+            i += 2
+            continue
+        }
+        if s.byte(i) == '"' && s.byte(i + 1) == '"' && s.byte(i + 2) == '"' {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn st_read_toml_value(raw_line: str, raw_v: str, lines: Vec<str>, mut idx: u64) -> Result<str, str> {
+    if raw_v.starts_with("\"\"\"") {
+        let eq_pos = raw_line.find("=") catch { NotFound => return .Err("malformed multiline TOML string") }
+        let after_eq: view str = raw_line[(eq_pos + 1)..raw_line.len()]
+        let open_pos = after_eq.find("\"\"\"") catch { NotFound => return .Err("malformed multiline TOML string") }
+        let first_rest_v: view str = after_eq[(open_pos + 3)..after_eq.len()]
+        let first_rest = first_rest_v.to_owned()
+        let close_in_first = st_find_closing_triple_quote(first_rest, 0)
+        if close_in_first < first_rest.len() {
+            let inner_v: view str = first_rest[0..close_in_first]
+            return .Ok("\"\"\"${inner_v}\"\"\"")
+        }
+        let acc = std.bytes.Bytes.with_capacity(first_rest.len() + 64)
+        acc.push_str("\"\"\"")
+        acc.push_str(first_rest)
+        acc.push_byte('\n')
+        while idx < lines.len() {
+            let nxt_raw = lines[idx]
+            idx += 1
+            let close_pos = st_find_closing_triple_quote(nxt_raw, 0)
+            if close_pos < nxt_raw.len() {
+                let head_v: view str = nxt_raw[0..close_pos]
+                acc.push_str(head_v)
+                acc.push_str("\"\"\"")
+                let res = acc.to_str() catch { std.Malformed => return .Err("invalid UTF-8 in multiline TOML string") }
+                return .Ok(res)
+            }
+            acc.push_str(nxt_raw)
+            acc.push_byte('\n')
+        }
+        return .Err("unterminated multiline \"\"\" TOML string")
+    }
+    if raw_v.starts_with("[") && !raw_v.ends_with("]") {
+        let acc = std.bytes.Bytes.with_capacity(raw_v.len() + 64)
+        acc.push_str(raw_v)
+        while idx < lines.len() {
+            let nxt = st_strip_comment(lines[idx])
+            idx += 1
+            if nxt.is_empty() { continue }
+            acc.push_byte(' ')
+            acc.push_str(nxt)
+            if nxt.ends_with("]") { break }
+        }
+        let res = acc.to_str() catch { std.Malformed => raw_v.clone() }
+        return .Ok(res)
+    }
+    .Ok(raw_v.clone())
 }
 
 priv fn st_escape_toml_str(mut out: std.bytes.Bytes, s: str) {
@@ -700,6 +818,12 @@ priv fn st_parse_toml_u32(v: str) -> Result<u32, str> {
     let t = v.trim()
     let n = std.num.parse_u64(t) catch { _ => return .Err("expected TOML integer, got '${t}'") }
     .Ok(n.to_u32())
+}
+
+priv fn st_parse_toml_i64(v: str) -> Result<i64, str> {
+    let t = v.trim()
+    let n = std.num.parse_i64(t) catch { _ => return .Err("expected TOML signed integer, got '${t}'") }
+    .Ok(n)
 }
 
 priv fn st_parse_toml_str_array(raw: str) -> Result<Vec<str>, str> {
@@ -789,21 +913,7 @@ pub fn load_blood_spec_toml(src: str) -> Result<BloodTargetSpec, str> {
             continue
         }
         let (k, raw_v) = st_split_kv(line)?
-        let v = if raw_v.starts_with("[") && !raw_v.ends_with("]") {
-            let acc = std.bytes.Bytes.with_capacity(raw_v.len() + 64)
-            acc.push_str(raw_v)
-            while i < lines.len() {
-                let nxt = st_strip_comment(lines[i])
-                i += 1
-                if nxt.is_empty() { continue }
-                acc.push_byte(' ')
-                acc.push_str(nxt)
-                if nxt.ends_with("]") { break }
-            }
-            acc.to_str() catch { std.Malformed => raw_v.clone() }
-        } else {
-            raw_v
-        }
+        let v = st_read_toml_value(lines[i - 1], raw_v, lines, mut i)?
         match section {
             "target" => match k {
                 "version" => { spec.version = st_unescape_toml_str(v)? }
@@ -900,21 +1010,7 @@ pub fn load_rust_spec_toml(src: str) -> Result<RustMappingSpec, str> {
             continue
         }
         let (k, raw_v) = st_split_kv(line)?
-        let v = if raw_v.starts_with("[") && !raw_v.ends_with("]") {
-            let acc = std.bytes.Bytes.with_capacity(raw_v.len() + 64)
-            acc.push_str(raw_v)
-            while i < lines.len() {
-                let nxt = st_strip_comment(lines[i])
-                i += 1
-                if nxt.is_empty() { continue }
-                acc.push_byte(' ')
-                acc.push_str(nxt)
-                if nxt.ends_with("]") { break }
-            }
-            acc.to_str() catch { std.Malformed => raw_v.clone() }
-        } else {
-            raw_v
-        }
+        let v = st_read_toml_value(lines[i - 1], raw_v, lines, mut i)?
         match section {
             "rust" => match k {
                 "version" => { spec.version = st_unescape_toml_str(v)? }
@@ -945,6 +1041,7 @@ pub fn load_rust_spec_toml(src: str) -> Result<RustMappingSpec, str> {
                 "mut_self" => { cur_m.mut_self = st_parse_toml_bool(v)? }
                 "is_assoc" => { cur_m.is_assoc = st_parse_toml_bool(v)? }
                 "probe" => { cur_m.probe = st_unescape_toml_str(v)? }
+                "arity" => { cur_m.arity = st_parse_toml_i64(v)? }
                 _ => return .Err("unknown [[method_map]] key '${k}'")
             }
             "const_map" => match k {
@@ -1054,6 +1151,9 @@ pub fn dump_rust_spec_toml(spec: RustMappingSpec) -> str {
         st_escape_toml_str(mut out, e.template)
         out.push_str("\nmut_self = ${st_bool_str(e.mut_self)}\nis_assoc = ${st_bool_str(e.is_assoc)}\nprobe = ")
         st_escape_toml_str(mut out, e.probe)
+        if e.arity >= 0 {
+            out.push_str("\narity = ${e.arity}")
+        }
         out.push_byte('\n')
     }
     for i in 0..spec.const_map.len() {
@@ -1122,6 +1222,41 @@ pub fn is_overlay_skipped(rules: PortOverlayRules, symbol: str) -> bool {
     false
 }
 
+priv fn st_norm_rel_path(p: str) -> str {
+    let t = p.trim().replace("\\", "/")
+    while t.starts_with("./") {
+        let rv: view str = t[2..t.len()]
+        t = rv.to_owned()
+    }
+    while t.starts_with("/") {
+        let rv: view str = t[1..t.len()]
+        t = rv.to_owned()
+    }
+    t
+}
+
+pub fn is_overlay_file_skipped(rules: PortOverlayRules, rel_path: str) -> bool {
+    let rp = st_norm_rel_path(rel_path)
+    if rp.is_empty() {
+        return false
+    }
+    for i in 0..rules.skip_files.len() {
+        let pat = st_norm_rel_path(rules.skip_files[i])
+        if pat.is_empty() { continue }
+        if pat.ends_with("*") {
+            let pv: view str = pat[0..(pat.len() - 1)]
+            let pref = pv.to_owned()
+            if pref.is_empty() { return true }
+            if rp.starts_with(pref) || rp.contains("/${pref}") {
+                return true
+            }
+        } else if rp == pat || rp.ends_with("/${pat}") {
+            return true
+        }
+    }
+    false
+}
+
 pub fn lookup_overlay_rename(rules: PortOverlayRules, symbol: str) -> Option<str> {
     let s = symbol.trim()
     for i in 0..rules.renames.len() {
@@ -1181,11 +1316,12 @@ pub fn dump_overlay_rules_template_toml() -> str {
 # Uncomment and edit only the sections you need.
 
 # Scoped skip entries:
-#   "StructName"   -> skips struct/enum AND cascades to all of its impl blocks
-#   "TraitName"    -> skips trait definition
-#   "Type::method" -> skips only that method on Type (not free fn `method`)
+#   items: "StructName" cascades to its impls; "TraitName" skips trait;
+#          "Type::method" skips only that method on Type (not free fn `method`).
+#   files: exact path, suffix, or trailing `*` prefix glob (e.g. "os/windows/*").
 # [skip]
 # items = ["legacy_helper", "LegacyStruct", "MyType::unused_method"]
+# files = ["os/windows/*", "specialized/arch_simd.rs"]
 
 # [[rename]]
 # from = "old_name"
@@ -1209,12 +1345,15 @@ pub fn dump_overlay_rules_template_toml() -> str {
 #   {recv}        -> receiver expression (method calls)
 #   {0}, {1}, ... -> positional call arguments
 #   {args}        -> full comma-separated argument list
+#   arity = N     -> optional arg-count guard (-1 = match any arity)
 #   receiver = "*" matches any receiver type as a wildcard fallback
 #   is_assoc = true matches associated/qualified calls (e.g. `io::Error::new`)
+#   Multiline TOML """...""" strings are supported for multi-line templates/bodies.
 # [[method_map]]
 # receiver = "MyType"     # or "*" for wildcard receiver
 # rust = "to_text"
 # blood = "to_str"
+# arity = -1
 # template = "{recv}.to_str({args})"
 # mut_self = false
 # is_assoc = false
@@ -1224,7 +1363,9 @@ pub fn dump_overlay_rules_template_toml() -> str {
 # receiver = "std::io::Error"
 # rust = "new"
 # blood = "std.sys.IoError"
-# template = "std.sys.IoError { kind: ({0}), path: ({1}) }"
+# arity = 2
+# template = """
+# std.sys.IoError { kind: ({0}), path: ({1}) }"""
 # mut_self = false
 # is_assoc = true
 # probe = ""
@@ -1233,7 +1374,7 @@ pub fn dump_overlay_rules_template_toml() -> str {
 # rust = "MY_LIMIT"
 # blood = "1024u64"
 
-# [[macro_map]]
+# [[macro_map]]  # works in both expr and item positions (action = "emit" for raw Blood items)
 # rust = "debug!"
 # action = "noop"         # "noop" -> {} | "emit" -> body
 # body = ""
@@ -1313,6 +1454,7 @@ pub fn merge_overlay_rules(base: RustMappingSpec, overlay: PortOverlayRules) -> 
                     mut_self: e.mut_self,
                     is_assoc: e.is_assoc,
                     probe: e.probe.clone(),
+                    arity: e.arity,
                 }
                 replaced = true
                 break
@@ -1327,6 +1469,7 @@ pub fn merge_overlay_rules(base: RustMappingSpec, overlay: PortOverlayRules) -> 
                 mut_self: e.mut_self,
                 is_assoc: e.is_assoc,
                 probe: e.probe.clone(),
+                arity: e.arity,
             })
         }
     }
@@ -1436,24 +1579,11 @@ pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
             continue
         }
         let (k, raw_v) = st_split_kv(line)?
-        let v = if raw_v.starts_with("[") && !raw_v.ends_with("]") {
-            let acc = std.bytes.Bytes.with_capacity(raw_v.len() + 64)
-            acc.push_str(raw_v)
-            while i < lines.len() {
-                let nxt = st_strip_comment(lines[i])
-                i += 1
-                if nxt.is_empty() { continue }
-                acc.push_byte(' ')
-                acc.push_str(nxt)
-                if nxt.ends_with("]") { break }
-            }
-            acc.to_str() catch { std.Malformed => raw_v.clone() }
-        } else {
-            raw_v
-        }
+        let v = st_read_toml_value(lines[i - 1], raw_v, lines, mut i)?
         match section {
             "skip" => match k {
                 "items" => { rules.skip_items = st_parse_toml_str_array(v)? }
+                "files" => { rules.skip_files = st_parse_toml_str_array(v)? }
                 _ => return .Err("unknown [skip] key '${k}' in overlay rules")
             }
             "type_map" => match k {
@@ -1479,6 +1609,7 @@ pub fn load_overlay_rules_toml(src: str) -> Result<PortOverlayRules, str> {
                 "mut_self" => { cur_m.mut_self = st_parse_toml_bool(v)? }
                 "is_assoc" => { cur_m.is_assoc = st_parse_toml_bool(v)? }
                 "probe" => { cur_m.probe = st_unescape_toml_str(v)? }
+                "arity" => { cur_m.arity = st_parse_toml_i64(v)? }
                 _ => return .Err("unknown [[method_map]] key '${k}'")
             }
             "const_map" => match k {

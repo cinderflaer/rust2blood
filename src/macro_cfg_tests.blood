@@ -352,3 +352,40 @@ test "expand_macro_call_items expands define_keywords enum const and impl macro"
         assert s.contains("stringify")
     }
 }
+
+test "eval_cfg_select_body_items and eval_cfg_if_body_items handle Rust 1.85 items and non-matches" {
+    let cfg_linux = default_cfg_context()
+    let cfg_win = default_cfg_context()
+    cfg_context_set_target(mut cfg_win, "windows", "x86_64")
+
+    let sel_no_default = r#"
+        /* block comment with { brace } */
+        windows => { mod windows; }
+        target_os = "macos" => { mod macos; }
+    "#
+    // On Linux with no matching arm and no `_`, MUST return empty (never first non-matching arm!)
+    assert eval_cfg_select_body_items(sel_no_default, cfg_linux).is_empty()
+    assert eval_cfg_select_body_items(sel_no_default, cfg_win).contains("mod windows;")
+
+    let sel_with_default = r#"
+        all(target_os = "linux", feature = "simd") => { mod simd; }
+        any(unix, target_env = "gnu") => { mod unix; }
+        _ => { mod fallback; }
+    "#
+    assert eval_cfg_select_body_items(sel_with_default, cfg_linux).contains("mod unix;")
+    cfg_context_with_flag(mut cfg_linux, "feature=simd")
+    assert eval_cfg_select_body_items(sel_with_default, cfg_linux).contains("mod simd;")
+    assert eval_cfg_select_body_items(sel_with_default, cfg_win).contains("mod fallback;")
+
+    let ci = r#"
+        if #[cfg(windows)] {
+            pub mod os_win;
+        } else if #[cfg(all(unix, not(feature = "no_std")))] {
+            pub mod os_unix;
+        } else {
+            pub mod os_other;
+        }
+    "#
+    assert eval_cfg_if_body_items(ci, default_cfg_context()).contains("pub mod os_unix;")
+    assert eval_cfg_if_body_items(ci, cfg_win).contains("pub mod os_win;")
+}
