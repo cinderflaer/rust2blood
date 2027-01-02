@@ -9255,3 +9255,102 @@ test "emit wave 2f whole ident crate flatten local use enum or pat stdlib and is
     assert out.code.contains("_u5d1__u5d7__u5d2_")
     assert !out.code.contains("Self.בחג") && !out.code.contains("Keviyah.בחג")
 }
+
+test "emit wave 2f corpus fixes utf8 cfg boundary sibling double ended iter and match comma" {
+    let pad = ""
+    for _ in 0..102 {
+        pad.push("// עברית ")
+    }
+    let src = """
+    ${pad}
+    pub struct Buf {}
+    impl Buf {
+        #[cfg(unix)]
+        pub fn os_id(&self) -> i32 { 1 }
+        #[cfg(windows)]
+        pub fn os_id(&self) -> i32 { 2 }
+    }
+
+    pub enum MyEither<L, R> { Left(L), Right(R) }
+    pub trait MyIter {
+        type Item;
+        fn next(&mut self) -> Option<Self::Item>;
+    }
+    pub trait MyDoubleEnded: MyIter {
+        fn rfold<Acc, G>(self, init: Acc, f: G) -> Acc
+        where
+            G: FnMut(Acc, Self::Item) -> Acc;
+        fn rfind<P>(&mut self, predicate: P) -> Option<Self::Item>
+        where
+            P: FnMut(&Self::Item) -> bool;
+    }
+    impl<L, R> MyIter for MyEither<L, R>
+    where
+        L: MyIter,
+        R: MyIter<Item = L::Item>,
+    {
+        type Item = L::Item;
+        fn next(&mut self) -> Option<Self::Item> { None }
+    }
+    impl<L, R> MyDoubleEnded for MyEither<L, R>
+    where
+        L: MyDoubleEnded,
+        R: MyDoubleEnded<Item = L::Item>,
+    {
+        fn rfold<Acc, G>(self, init: Acc, f: G) -> Acc
+        where
+            G: FnMut(Acc, Self::Item) -> Acc,
+        {
+            match self {
+                MyEither::Left(l) => l.rfold(init, f),
+                MyEither::Right(r) => r.rfold(init, f),
+            }
+        }
+        fn rfind<P>(&mut self, predicate: P) -> Option<Self::Item>
+        where
+            P: FnMut(&Self::Item) -> bool,
+        {
+            match self {
+                MyEither::Left(l) => l.rfind(predicate),
+                MyEither::Right(r) => r.rfind(predicate),
+            }
+        }
+    }
+
+    pub enum Keviyah { בחג, בשז }
+    #[repr(u8)]
+    pub enum KeviyahRepr { בחג = 0, בשז = 1 }
+    pub fn k_num(k: Keviyah) -> i32 {
+        match k {
+            Keviyah::בחג => 1,
+            Keviyah::בשז => 2,
+        }
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    // 1. No UTF-8 boundary trap; cfg(windows) dropped cleanly
+    assert out.code.contains("pub fn Buf.os_id(")
+    // 2. Sibling impl DoubleEndedIterator lifts Item so rfold/rfind never emit MyEither<L, R>.Item
+    assert !out.code.contains("MyEither<L, R>.Item")
+    assert out.code.contains("f: (Acc, Item) -> Acc")
+    assert out.code.contains("predicate: (Item) -> bool")
+    // 3. Match arms + to_discriminant end with commas (fixes Blood 0.0.30 parse error on `0\n._u5d1_`)
+    assert out.code.contains("Keviyah._u5d1__u5d7__u5d2_ => 1,")
+    assert out.code.contains("Keviyah._u5d1__u5e9__u5d6_ => 2,")
+    assert out.code.contains("._u5d1__u5d7__u5d2_ => 0,")
+    assert out.code.contains("._u5d1__u5e9__u5d6_ => 1,")
+    provide { std.sys.Host } {
+        check_emitted_pkg("w2f_hebrew_keviyah_comma", """
+        #[repr(u8)]
+        pub enum KeviyahRepr { בחג = 0, בשז = 1 }
+        pub enum Keviyah { בחג, בשז }
+        pub fn k_num(k: Keviyah) -> i32 {
+            match k {
+                Keviyah::בחג => 1,
+                Keviyah::בשז => 2,
+            }
+        }
+        """)?
+    }
+}

@@ -13165,7 +13165,7 @@ priv fn emit_match(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, scrutinee: u32,
                 emit_expr(mut ctx, ast, sema, arm.body)
             }
             if pbinds.len() > 0 { ctx.locals = saved_locals }
-            ctx.out.push_byte('\n')
+            ctx.out.push_str(",\n")
         }
     }
     ctx.indent -= 1

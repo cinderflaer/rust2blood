@@ -1490,10 +1490,26 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
     }
 }
 
-priv fn subst_impl_assoc_types(ctx: EmitCtx, raw: str) -> str {
-    if ctx.impl_assoc_types.is_empty() || raw.is_empty() {
+priv fn subst_extra_generics_self(ctx: EmitCtx, raw: str) -> str {
+    if ctx.impl_extra_generics.is_empty() || !raw.contains("Self") {
         return raw.clone()
     }
+    let cur = raw.clone()
+    for ei in 0..ctx.impl_extra_generics.len() {
+        let enm = ctx.impl_extra_generics[ei]
+        if enm != "Output" || !ctx.impl_assoc_types.contains_str("Output") {
+            cur = cur.replace("Self::${enm}", enm).replace("Self.${enm}", enm)
+        }
+    }
+    cur
+}
+
+priv fn subst_impl_assoc_types(ctx: EmitCtx, raw: str) -> str {
+    let base = subst_extra_generics_self(ctx, raw)
+    if ctx.impl_assoc_types.is_empty() || base.is_empty() {
+        return base
+    }
+    let raw = base
     let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
     let n = raw.len()
     let i: u64 = 0
@@ -2541,7 +2557,7 @@ priv fn emit_enum_discriminant_helpers(mut ctx: EmitCtx, ast: Ast, sema: SemaRes
         ctx.out.push_str(names[i])
         ctx.out.push_str(" => ")
         ctx.out.push_i64(vals[i])
-        ctx.out.push_byte('\n')
+        ctx.out.push_str(",\n")
     }
     ctx.indent -= 1
     ctx.push_line("}")
@@ -3617,6 +3633,9 @@ priv fn extract_item_cfg_pred(src: str, span_start: u32) -> str {
         return ""
     }
     let look_start = if pos > 1024 { pos - 1024 } else { 0 }
+    while look_start < pos && (src.byte(look_start) & 0xC0) == 0x80 {
+        look_start += 1
+    }
     let prefix_v: view str = src[look_start..pos]
     let p = prefix_v.trim_end()
     let preds: Vec<str> = []
@@ -3854,6 +3873,26 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         let lifted = extra_g_names[ei]
         if !lifted.is_empty() && !imp_gnames.contains(lifted) {
             ctx.impl_extra_generics.push(lifted.clone())
+        }
+    }
+    // Also lift sibling-impl associated types pointing at generic param assoc types (e.g. `impl DoubleEndedIterator for Either<L, R>` inheriting `Item = L.Item`).
+    if ctx.impl_extra_generics.is_empty() && !imp_gnames.is_empty() {
+        for (ak, av) in ctx.impl_assoc_types.entries() {
+            if ak == "Output" || imp_gnames.contains(ak) { continue }
+            if av == ak {
+                ctx.impl_extra_generics.push(ak.clone())
+                continue
+            }
+            let dot_p = av.find(".") catch { NotFound => av.len() }
+            if dot_p > 0 && dot_p + 1 < av.len() {
+                let ghead_v: view str = av[0..dot_p]
+                let atail_v: view str = av[(dot_p + 1)..av.len()]
+                let ghead = ghead_v.trim()
+                let atail = atail_v.trim()
+                if imp_gnames.contains(ghead) && !atail.contains(".") && !atail.contains("<") && !atail.is_empty() && atail.byte(0) >= 'A' && atail.byte(0) <= 'Z' && !sema.structs.contains_str(atail) && !sema.enums.contains_str(atail) && !ctx.local_def_set.contains(atail) {
+                    ctx.impl_extra_generics.push(ak.clone())
+                }
+            }
         }
     }
     let trait_base = strip_self_prefix(strip_generic_args(trait_raw))
@@ -6125,12 +6164,6 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                         let fsig = extract_fn_bound_sig(braw)
                         if !fsig.is_empty() {
                             let fsig_sub = subst_impl_assoc_types(ctx, fsig)
-                            for ei_s in 0..ctx.impl_extra_generics.len() {
-                                let enm_s = ctx.impl_extra_generics[ei_s]
-                                if enm_s != "Output" || !ctx.impl_assoc_types.contains_str("Output") {
-                                    fsig_sub = fsig_sub.replace("Self::${enm_s}", enm_s).replace("Self.${enm_s}", enm_s)
-                                }
-                            }
                             let qsig = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(fsig_sub, owner_ty)))))
                             ctx.fn_bound_substs.insert(gnm_fb, qsig)
                         } else {
@@ -7072,7 +7105,7 @@ priv fn collect_ctx_items(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, item_id:
                                         let rendered = ctx.out.to_str() catch { std.Malformed => "" }
                                         ctx.out = saved_out
                                         let arhs = replace_self_ty(strip_lifetimes_in_bound(rendered), tty)
-                                        if !anm.is_empty() && !arhs.is_empty() && arhs != anm {
+                                        if !anm.is_empty() && !arhs.is_empty() && (arhs != anm || anm != "Output") {
                                             let existing_m = if ctx.struct_impl_assocs.get_view(tty) is .Some(em) {
                                                 let nm = Map.new<str, str>()
                                                 for (ek, ev) in em.entries() { nm.insert(ek.clone(), ev.clone()) }
