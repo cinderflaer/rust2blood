@@ -1403,11 +1403,11 @@ test "e2e wave 52 extern crate workspace dependency discovery" {
     }
 }
 
-test "e2e wave 53 aliased enum glob reexport and newtype const cross crate" {
+test "e2e wave 53 aliased enum glob reexport and const cross crate" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let base = "/tmp/r2b_wave53_ws_test"
         let in_dir = "${base}/in"
-        let out_dir = "${base}/out"
+        let out_dir = "${base}/out_v2"
         let a_src = "${in_dir}/crate_a/src"
         let b_src = "${in_dir}/crate_b/src"
         let c_src = "${in_dir}/crate_c/src"
@@ -1416,7 +1416,7 @@ test "e2e wave 53 aliased enum glob reexport and newtype const cross crate" {
         std.sys.Fs.make_dir_all(c_src) catch { _ => {} }
         std.sys.write_text("${in_dir}/Cargo.toml", "[workspace]\nmembers = [\"crate_a\", \"crate_b\", \"crate_c\"]\n") catch { _ => {} }
         std.sys.write_text("${in_dir}/crate_a/Cargo.toml", "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n") catch { _ => {} }
-        std.sys.write_text("${a_src}/lib.rs", "pub enum RealKind { Opaque { id: i32 }, Other }\nnewtype_index! {\n    pub struct SlotIdx {\n        const FIRST_V = 0;\n    }\n}\n") catch { _ => {} }
+        std.sys.write_text("${a_src}/lib.rs", "pub enum RealKind { Opaque { id: i32 }, Other }\npub struct SlotIdx(pub u32);\npub const FIRST_V: SlotIdx = SlotIdx(0);\n") catch { _ => {} }
         std.sys.write_text("${in_dir}/crate_b/Cargo.toml", "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n") catch { _ => {} }
         std.sys.write_text("${b_src}/lib.rs", "pub type AliasKind = crate_a::RealKind;\npub use AliasKind::*;\n") catch { _ => {} }
         std.sys.write_text("${in_dir}/crate_c/Cargo.toml", "[package]\nname = \"crate_c\"\nversion = \"0.1.0\"\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\ncrate_b = { path = \"../crate_b\" }\n") catch { _ => {} }

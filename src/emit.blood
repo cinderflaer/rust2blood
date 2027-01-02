@@ -7677,11 +7677,6 @@ pub fn emit_extern_block_stubs(mut ctx: EmitCtx, raw: str) {
     }
 }
 
-pub fn extract_newtype_index_names(raw: str) -> Vec<str> {
-    let _ = raw
-    []
-}
-
 pub fn extract_thread_local_names(raw: str) -> Vec<str> {
     let names: Vec<str> = []
     let seen = Set.new<str>()
@@ -7826,11 +7821,6 @@ priv fn emit_thread_local_items(mut ctx: EmitCtx, raw: str, mut reports: Vec<FnR
             emit_item(mut ctx, sub_ast, sub_sema, sub_ast.root_items[si], mut reports, mut uses_stdio, mut uses_env)
         }
     }
-}
-
-pub fn extract_newtype_index_consts(raw: str) -> Vec<str> {
-    let _ = raw
-    []
 }
 
 priv fn emit_type_alias_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ta_id: u32) {
@@ -8179,11 +8169,6 @@ priv fn expand_generic_type_aliases(ctx: EmitCtx, raw: str) -> str {
         }
     }
     cur
-}
-
-pub fn extract_bitflags_names(raw: str) -> Vec<str> {
-    let _ = raw
-    []
 }
 
 pub fn join_mod_path(parts: Vec<str>, sep: str) -> str {
