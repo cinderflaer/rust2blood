@@ -414,7 +414,12 @@ priv fn mcp_exec_tool(id_raw: str, name: str, args: Vec<JsonKV>) -> str needs { 
             std.sys.IoError { .. } => return mcp_tool_text_result(id_raw, "{\"error\":\"workspace io error\"}", true)
             std.Malformed { .. } => return mcp_tool_text_result(id_raw, "{\"error\":\"invalid UTF-8 in workspace\"}", true)
         }
-        let is_err = (ws_opts.check && !rep.check_ok) || (ws_opts.run_tests && !rep.test_ok)
+        let total_parse_errors: u64 = 0
+        for fi in 0..rep.files.len() {
+            total_parse_errors += rep.files[fi].parse_error_count
+        }
+        let strict_fail = ws_opts.strict && (rep.total_blocked > 0 || total_parse_errors > 0)
+        let is_err = strict_fail || (ws_opts.check && !rep.check_ok) || (ws_opts.run_tests && !rep.test_ok)
         return mcp_tool_text_result(id_raw, format_workspace_report_json(rep), is_err)
     }
     if name == "2blood_translate" {
@@ -452,7 +457,11 @@ priv fn mcp_exec_tool(id_raw: str, name: str, args: Vec<JsonKV>) -> str needs { 
         if json_arg_bool(args, "build", false) { cli_args.push("--build") }
         let rc = run_cli(cli_args)
         let ok = rc == 0
-        let msg = if ok { "{\"ok\":true,\"out_dir\":\"${out_dir}\"}" } else { "{\"ok\":false,\"exit_code\":${rc}}" }
+        let msg = if ok {
+            mcp_format_ok_out_dir_json(out_dir)
+        } else {
+            "{\"ok\":false,\"exit_code\":${rc}}"
+        }
         return mcp_tool_text_result(id_raw, msg, !ok)
     }
     if name == "2blood_verify" {
@@ -539,44 +548,85 @@ pub fn mcp_handle_message(raw_json: str) -> str needs { std.sys.Host, std.sys.Th
     mcp_wrap_error(id_raw, -32601, "method not found: ${method}")
 }
 
+pub fn mcp_pop_line_bytes(mut pending: std.bytes.Bytes) -> Option<Result<str, str>> {
+    let pv = pending.view_of()
+    let nl: u64 = pv.len()
+    for i in 0..pv.len() {
+        if pv[i] == '\n' {
+            nl = i
+            break
+        }
+    }
+    if nl == pv.len() {
+        return .None
+    }
+    let line_b = std.bytes.Bytes.with_capacity(nl)
+    for i in 0..nl {
+        line_b.push_byte(pv[i])
+    }
+    let rest_b = std.bytes.Bytes.with_capacity(pv.len() - nl - 1)
+    for i in (nl + 1)..pv.len() {
+        rest_b.push_byte(pv[i])
+    }
+    pending = move rest_b
+    let line_res = line_b.to_str() catch {
+        std.Malformed { .. } => return .Some(.Err("invalid UTF-8 on stdin"))
+    }
+    .Some(.Ok(line_res))
+}
+
+pub fn mcp_format_ok_out_dir_json(out_dir: str) -> str {
+    let mo = std.bytes.Bytes.with_capacity(out_dir.len() + 32)
+    mo.push_str("{\"ok\":true,\"out_dir\":")
+    ws_escape_json_into(mut mo, out_dir)
+    mo.push_str("}")
+    mo.to_str() catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
 pub fn run_mcp_stdio() -> u8 needs { std.sys.Host, std.sys.Threads } {
     let buf = std.bytes.Bytes.with_capacity(4096)
-    let pending = ""
+    let pending = std.bytes.Bytes.with_capacity(4096)
     loop {
         buf.clear()
         let n = std.sys.Stdio.read_in(mut buf) catch {
             std.sys.IoError { .. } => return 1
         }
         if n == 0 {
-            if !pending.trim().is_empty() {
-                let reply = mcp_handle_message(pending)
-                if !reply.is_empty() {
-                    std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of()) catch {
-                        std.sys.IoError { .. } => return 1
+            if !pending.is_empty() {
+                let tail_str = pending.to_str() catch {
+                    std.Malformed { .. } => {
+                        let err_reply = mcp_wrap_error("null", -32700, "invalid UTF-8 on stdin")
+                        std.sys.Stdio.write_out(std.bytes.of_str(err_reply).view_of()) catch { _ => return 1 }
+                        return 0
+                    }
+                }
+                if !tail_str.trim().is_empty() {
+                    let reply = mcp_handle_message(tail_str)
+                    if !reply.is_empty() {
+                        std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of()) catch {
+                            std.sys.IoError { .. } => return 1
+                        }
                     }
                 }
             }
             return 0
         }
-        let chunk = buf.to_str() catch {
-            std.Malformed { .. } => {
-                let err_reply = mcp_wrap_error("null", -32700, "invalid UTF-8 on stdin")
-                std.sys.Stdio.write_out(std.bytes.of_str(err_reply).view_of()) catch { _ => return 1 }
-                continue
-            }
-        }
-        pending.push(chunk)
+        pending.push_bytes(buf.view_of())
         loop {
-            let nl = pending.find("\n") catch { NotFound { .. } => break }
-            let line_v: view str = pending[0..nl]
-            let line = line_v.to_owned()
-            let rest_v: view str = pending[(nl + 1)..pending.len()]
-            pending = rest_v.to_owned()
-            let reply = mcp_handle_message(line)
-            if !reply.is_empty() {
-                std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of()) catch {
-                    std.sys.IoError { .. } => return 1
-                }
+            match mcp_pop_line_bytes(mut pending) {
+                .None => break,
+                .Some(.Err(msg)) => {
+                    let err_reply = mcp_wrap_error("null", -32700, msg)
+                    std.sys.Stdio.write_out(std.bytes.of_str(err_reply).view_of()) catch { _ => return 1 }
+                },
+                .Some(.Ok(line)) => {
+                    let reply = mcp_handle_message(line)
+                    if !reply.is_empty() {
+                        std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of()) catch {
+                            std.sys.IoError { .. } => return 1
+                        }
+                    }
+                },
             }
         }
     }

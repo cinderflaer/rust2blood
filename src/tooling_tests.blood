@@ -6290,6 +6290,25 @@ test "w3d_mcp_jsonrpc_framing" {
     }
 }
 
+test "w3d_mcp_escape_and_chunked_utf8" {
+    let esc = mcp_format_ok_out_dir_json("/tmp/a\"b\\c")
+    assert esc == "{\"ok\":true,\"out_dir\":\"/tmp/a\\\"b\\\\c\"}"
+    // Split UTF-8 'é' (0xC3 0xA9) across two raw byte chunks before '\n'.
+    let p = std.bytes.Bytes.with_capacity(16)
+    p.push_byte('a')
+    p.push_byte(0xC3)
+    assert mcp_pop_line_bytes(mut p) is .None
+    p.push_byte(0xA9)
+    p.push_byte('z')
+    p.push_byte('\n')
+    let got = mcp_pop_line_bytes(mut p)
+    match got {
+        .Some(.Ok(line)) => assert line == "aéz",
+        _ => assert false,
+    }
+    assert p.is_empty()
+}
+
 test "w2f_toml_section_check_and_default_feature_activation" {
     let fake_ws = "[package]\nname = \"solo\"\n# mentions [workspace] in comment\ndescription = \"not a [workspace]\"\n"
     assert ws_has_toml_section(fake_ws, "[package]")
