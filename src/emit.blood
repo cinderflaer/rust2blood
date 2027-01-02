@@ -882,6 +882,33 @@ priv fn is_const_generic_arg(ctx: EmitCtx, ast: Ast, ty_id: u32) -> bool {
     false
 }
 
+pub fn replace_whole_ident(src: str, needle: str, repl: str) -> str {
+    if needle.is_empty() || !src.contains(needle) || needle == repl {
+        return src.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 8)
+    let n = src.len()
+    let pn = needle.len()
+    let i: u64 = 0
+    while i < n {
+        if i + pn <= n {
+            let prev_ok = i == 0 || !is_ident_byte(src.byte(i - 1))
+            let next_ok = i + pn == n || !is_ident_byte(src.byte(i + pn))
+            if prev_ok && next_ok {
+                let win: view str = src[i..(i + pn)]
+                if win == needle {
+                    out.push_str(repl)
+                    i += pn
+                    continue
+                }
+            }
+        }
+        out.push_byte(src.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => src.clone() }
+}
+
 priv fn is_any_trait_bound(raw: str) -> bool {
     let parts = raw.split("+")
     for p in parts {
@@ -1165,7 +1192,7 @@ priv fn EmitCtx.emit_type_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, ty
                         return
                     }
                     let norm_item = strip_lifetimes_in_bound(item_raw.replace("&mut ", "").replace("&", "").replace("::", "."))
-                    let flat_item = flatten_bound_paths(ctx, norm_item).replace("String", "str").replace("u128", "u64").replace("i128", "i64")
+                    let flat_item = replace_whole_ident(replace_whole_ident(replace_whole_ident(flatten_bound_paths(ctx, norm_item), "String", "str"), "u128", "u64"), "i128", "i64")
                     let qual_item = qualify_dep_ident(ctx, flat_item)
                     ctx.out.push_str("Vec<")
                     ctx.out.push_str(qual_item)
@@ -3584,6 +3611,106 @@ priv fn has_sibling_ref_impl(ast: Ast, sema: SemaResult, imp: ImplDecl, trait_ba
     false
 }
 
+priv fn extract_item_cfg_pred(src: str, span_start: u32) -> str {
+    let pos = span_start.to_u64()
+    if pos == 0 || pos > src.len() {
+        return ""
+    }
+    let look_start = if pos > 1024 { pos - 1024 } else { 0 }
+    let prefix_v: view str = src[look_start..pos]
+    let p = prefix_v.trim_end()
+    let preds: Vec<str> = []
+    while p.ends_with("]") {
+        let depth: i64 = 0
+        let open_pos = p.len()
+        let i = p.len()
+        while i > 0 {
+            i -= 1
+            let b = p.byte(i)
+            if b == ']' { depth += 1 }
+            else if b == '[' {
+                depth -= 1
+                if depth == 0 {
+                    open_pos = i
+                    break
+                }
+            }
+        }
+        if open_pos == 0 || open_pos >= p.len() || p.byte(open_pos - 1) != '#' {
+            break
+        }
+        let inner_v: view str = p[(open_pos + 1)..(p.len() - 1)]
+        let inner = inner_v.trim()
+        if inner.starts_with("cfg(") && inner.ends_with(")") {
+            let pred_v: view str = inner[4..(inner.len() - 1)]
+            let pred = pred_v.trim()
+            if !pred.is_empty() {
+                preds.push(pred)
+            }
+        }
+        let before_v: view str = p[0..(open_pos - 1)]
+        p = before_v.trim_end()
+    }
+    if preds.is_empty() {
+        return ""
+    }
+    if preds.len() == 1 {
+        return preds[0].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("all(")
+    for pi in 0..preds.len() {
+        if pi > 0 { out.push_str(", ") }
+        out.push_str(preds[preds.len() - 1 - pi])
+    }
+    out.push_byte(')')
+    out.to_str() catch { std.Malformed => preds[0].clone() }
+}
+
+priv fn compute_cfg_skipped_impl_fns(ast: Ast, items: IdRange) -> Set<u32> {
+    let skipped = Set.new<u32>()
+    let cfg = default_cfg_context()
+    let seen_names: Map<str, Vec<(u32, str)>> = Map.new<str, Vec<(u32, str)>>()
+    for i in 0..items.len {
+        let idx = (items.start + i).to_u64()
+        if idx >= ast.id_pool.len() { continue }
+        let item_id = ast.id_pool[idx]
+        if item_id.to_u64() >= ast.items.len() { continue }
+        if ast.items[item_id.to_u64()].kind is .Fn(fid) && fid.to_u64() < ast.fns.len() {
+            let fd = ast.fns[fid.to_u64()]
+            let nm = span_str(ast.src, fd.name)
+            let pred = extract_item_cfg_pred(ast.src, fd.span.start)
+            if pred.is_empty() { continue }
+            if seen_names.get_view(nm) is .Some(prev_list) {
+                let updated: Vec<(u32, str)> = []
+                let drop_cur = false
+                for pi in 0..prev_list.len() {
+                    let (pfid, ppred) = prev_list[pi]
+                    updated.push((pfid, ppred.clone()))
+                    if skipped.contains(pfid) { continue }
+                    let winner = cfg_item_select_winner(ppred, pred, cfg)
+                    if winner == 1 {
+                        drop_cur = true
+                    } else if winner == 2 {
+                        let _ = skipped.insert(pfid)
+                    }
+                }
+                if drop_cur {
+                    let _ = skipped.insert(fid)
+                } else {
+                    updated.push((fid, pred))
+                }
+                seen_names.insert(nm, updated)
+            } else {
+                let v: Vec<(u32, str)> = []
+                v.push((fid, pred))
+                seen_names.insert(nm, v)
+            }
+        }
+    }
+    skipped
+}
+
 pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32, mut reports: Vec<FnReport>, mut uses_stdio: bool, mut uses_env: bool) {
     if impl_id.to_u64() >= ast.impls.len() {
         return
@@ -3877,12 +4004,14 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
         let saved_in_ti = ctx.in_trait_impl
         ctx.in_trait_impl = true
         ctx.indent += 1
+        let cfg_skip_fns = compute_cfg_skipped_impl_fns(ast, imp.items)
         for i in 0..imp.items.len {
             let idx = (imp.items.start + i).to_u64()
             if idx >= ast.id_pool.len() { continue }
             let item_id = ast.id_pool[idx]
             if item_id.to_u64() >= ast.items.len() { continue }
             if ast.items[item_id.to_u64()].kind is .Fn(fid) {
+                if cfg_skip_fns.contains(fid) { continue }
                 let rep = emit_fn_decl(mut ctx, ast, sema, fid, target_ty, trait_raw, imp.generics)
                 if rep.translated {
                     if ctx.current_fn_uses_stdio { uses_stdio = true }
@@ -4009,6 +4138,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             }
         }
     } else {
+        let cfg_skip_fns_inh = compute_cfg_skipped_impl_fns(ast, imp.items)
         for i in 0..imp.items.len {
             let idx = imp.items.start + i
             if idx.to_u64() >= ast.id_pool.len() {
@@ -4021,6 +4151,7 @@ pub fn emit_impl_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, impl_id: u32
             let it = ast.items[item_id.to_u64()]
             match it.kind {
                 .Fn(fid) => {
+                    if cfg_skip_fns_inh.contains(fid) { continue }
                     let rep = emit_fn_decl(mut ctx, ast, sema, fid, target_ty, trait_raw, imp.generics)
                     if rep.translated {
                         if ctx.current_fn_uses_stdio {
@@ -5993,17 +6124,26 @@ pub fn emit_fn_decl(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, f_id: u32, own
                     if !braw.is_empty() {
                         let fsig = extract_fn_bound_sig(braw)
                         if !fsig.is_empty() {
-                            let qsig = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(fsig, owner_ty)))))
+                            let fsig_sub = subst_impl_assoc_types(ctx, fsig)
+                            for ei_s in 0..ctx.impl_extra_generics.len() {
+                                let enm_s = ctx.impl_extra_generics[ei_s]
+                                if enm_s != "Output" || !ctx.impl_assoc_types.contains_str("Output") {
+                                    fsig_sub = fsig_sub.replace("Self::${enm_s}", enm_s).replace("Self.${enm_s}", enm_s)
+                                }
+                            }
+                            let qsig = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(fsig_sub, owner_ty)))))
                             ctx.fn_bound_substs.insert(gnm_fb, qsig)
                         } else {
                             let sconv = extract_str_conv_bound(braw)
                             if !sconv.is_empty() {
-                                let qsconv = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(sconv, owner_ty)))))
+                                let sconv_sub = subst_impl_assoc_types(ctx, sconv)
+                                let qsconv = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(sconv_sub, owner_ty)))))
                                 ctx.fn_bound_substs.insert(gnm_fb, qsconv)
                             } else {
                                 let ity = extract_iter_bound_ty(braw)
                                 if !ity.is_empty() {
-                                    let qity = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(ity, owner_ty)))))
+                                    let ity_sub = subst_impl_assoc_types(ctx, ity)
+                                    let qity = strip_self_crate_prefix(ctx, expand_qualified_non_generic_aliases(ctx, expand_generic_type_aliases(ctx, qualify_dep_ident(ctx, replace_self_ty(ity_sub, owner_ty)))))
                                     ctx.fn_bound_substs.insert(gnm_fb, qity)
                                 }
                             }

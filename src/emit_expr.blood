@@ -1243,6 +1243,72 @@ pub fn emit_stmt(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, stmt_id: u32) {
                                     ctx.dep_imports.insert(dst_nm.clone(), src_nm)
                                 }
                             }
+                        } else if up.ends_with("::*") {
+                            let base_v: view str = up[0..(up.len() - 3)]
+                            let base_u = base_v.trim()
+                            let owner_u = if base_u == "Ordering" || base_u == "cmp::Ordering" || base_u == "std::cmp::Ordering" || base_u == "core::cmp::Ordering" {
+                                if ctx.uses_atomic_ordering { "std.sync.Ordering" } else { "Ordering" }
+                            } else if base_u == "atomic::Ordering" || base_u == "std::sync::atomic::Ordering" || base_u == "core::sync::atomic::Ordering" {
+                                "std.sync.Ordering"
+                            } else {
+                                last_path_segment(base_u)
+                            }
+                            if owner_u == "Ordering" || owner_u == "std.sync.Ordering" {
+                                ctx.wildcard_enum_variants.insert("Less", "${owner_u}.Less")
+                                ctx.wildcard_enum_variants.insert("Equal", "${owner_u}.Equal")
+                                ctx.wildcard_enum_variants.insert("Greater", "${owner_u}.Greater")
+                            } else if ctx.enum_variants_map.get_view(owner_u) is .Some(vs) {
+                                for vi in 0..vs.len() {
+                                    let vn = vs[vi].clone()
+                                    ctx.wildcard_enum_variants.insert(vn.clone(), "${escape_blood_ident(owner_u)}.${escape_blood_ident(vn)}")
+                                }
+                            } else if sema.enums.get_view(owner_u) is .Some(einfo) {
+                                for vn in einfo.variants {
+                                    let vno = vn.clone()
+                                    ctx.wildcard_enum_variants.insert(vno.clone(), "${escape_blood_ident(owner_u)}.${escape_blood_ident(vno)}")
+                                }
+                            }
+                        } else if up.contains("{") && up.ends_with("}") {
+                            let bpos = up.find("{") catch { NotFound => up.len() }
+                            if bpos > 2 && bpos < up.len() {
+                                let pfx_v: view str = up[0..bpos]
+                                let pfx = pfx_v.trim()
+                                while pfx.ends_with("::") && pfx.len() >= 2 {
+                                    let pv: view str = pfx[0..(pfx.len() - 2)]
+                                    pfx = pv.trim()
+                                }
+                                let owner_b = if pfx == "Ordering" || pfx == "cmp::Ordering" || pfx == "std::cmp::Ordering" || pfx == "core::cmp::Ordering" {
+                                    if ctx.uses_atomic_ordering { "std.sync.Ordering" } else { "Ordering" }
+                                } else if pfx == "atomic::Ordering" || pfx == "std::sync::atomic::Ordering" || pfx == "core::sync::atomic::Ordering" {
+                                    "std.sync.Ordering"
+                                } else {
+                                    pfx.replace("::", ".")
+                                }
+                                let inner_v: view str = up[(bpos + 1)..(up.len() - 1)]
+                                for raw_it in inner_v.to_owned().split(",") {
+                                    let it_s = raw_it.trim()
+                                    if it_s.is_empty() || it_s == "self" { continue }
+                                    let src_nm = it_s.clone()
+                                    let dst_nm = it_s.clone()
+                                    if it_s.contains(" as ") {
+                                        let ap = it_s.find(" as ") catch { NotFound => it_s.len() }
+                                        if ap < it_s.len() {
+                                            let sv: view str = it_s[0..ap]
+                                            let dv: view str = it_s[(ap + 4)..it_s.len()]
+                                            src_nm = sv.trim()
+                                            dst_nm = dv.trim()
+                                        }
+                                    }
+                                    if !src_nm.is_empty() && !dst_nm.is_empty() && dst_nm != "_" && !ctx.locals.contains_str(dst_nm) {
+                                        let full_q = if owner_b.is_empty() { src_nm.clone() } else { "${owner_b}.${src_nm}" }
+                                        ctx.dep_imports.insert(dst_nm.clone(), full_q.clone())
+                                        let owner_leaf = last_path_segment(pfx)
+                                        if owner_b == "Ordering" || owner_b == "std.sync.Ordering" || sema.enums.contains_str(owner_leaf) || ctx.enum_variants_map.contains_str(owner_leaf) {
+                                            ctx.wildcard_enum_variants.insert(dst_nm, full_q)
+                                        }
+                                    }
+                                }
+                            }
                         } else if !up.contains("{") && !up.ends_with("::*") {
                             let leaf = last_path_segment(up)
                             let norm_u = up.replace("::", ".")
@@ -1650,24 +1716,24 @@ priv fn emit_pat_inner(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, pat_id: u32
                         let enum_key = "${fparts[0]}.${fparts[1]}"
                         let resolved_enum = resolve_alias_base(ctx, enum_key)
                         if !resolved_enum.is_empty() {
-                            ctx.out.push_str("${strip_generic_args(resolved_enum)}.${fparts[2]}")
+                            ctx.out.push_str(encode_non_ascii_ident("${strip_generic_args(resolved_enum)}.${fparts[2]}"))
                         } else if ctx.reexport_map.get_view(enum_key) is .Some(re_v) {
-                            ctx.out.push_str("${strip_generic_args(re_v.to_owned())}.${fparts[2]}")
+                            ctx.out.push_str(encode_non_ascii_ident("${strip_generic_args(re_v.to_owned())}.${fparts[2]}"))
                         } else {
-                            ctx.out.push_str(flat_p)
+                            ctx.out.push_str(encode_non_ascii_ident(flat_p))
                         }
                     } else if fparts.len() == 2 && ctx.dep_imports.get_view(fparts[0]) is .Some(qimp) {
                         let qimp_s = qimp.to_owned()
                         let resolved_enum = resolve_alias_base(ctx, qimp_s)
                         if !resolved_enum.is_empty() {
-                            ctx.out.push_str("${strip_generic_args(resolved_enum)}.${fparts[1]}")
+                            ctx.out.push_str(encode_non_ascii_ident("${strip_generic_args(resolved_enum)}.${fparts[1]}"))
                         } else if ctx.reexport_map.get_view(qimp_s) is .Some(re_v) {
-                            ctx.out.push_str("${strip_generic_args(re_v.to_owned())}.${fparts[1]}")
+                            ctx.out.push_str(encode_non_ascii_ident("${strip_generic_args(re_v.to_owned())}.${fparts[1]}"))
                         } else {
-                            ctx.out.push_str("${strip_generic_args(qimp_s)}.${fparts[1]}")
+                            ctx.out.push_str(encode_non_ascii_ident("${strip_generic_args(qimp_s)}.${fparts[1]}"))
                         }
                     } else if fparts.len() == 2 && ctx.dep_crates.contains(fparts[0]) && ctx.reexport_map.get_view(flat_p) is .Some(re_flat) {
-                        ctx.out.push_str(strip_generic_args(re_flat.to_owned()))
+                        ctx.out.push_str(encode_non_ascii_ident(strip_generic_args(re_flat.to_owned())))
                     } else if fparts.len() == 2 && (ctx.dep_mod_aliases.contains_str(parts[0]) || ctx.local_mod_set.contains(parts[0])) && !sema.structs.contains_str(flat_p) {
                         let resolved_v = false
                         let is_dcrate_exported = false
@@ -1812,7 +1878,7 @@ priv fn lower_pat_path(praw: str, current_self_ty: str) -> str {
     }
     if praw.starts_with("Self::") && !self_base.is_empty() {
         let tail: view str = praw[6..praw.len()]
-        return "${self_base}.${tail.to_owned().replace("::", ".")}"
+        return "${self_base}.${encode_non_ascii_ident(tail.to_owned().replace("::", "."))}"
     }
     let seg = strip_self_prefix(praw)
     match seg {
@@ -1825,7 +1891,12 @@ priv fn lower_pat_path(praw: str, current_self_ty: str) -> str {
                 if !seg.is_empty() && seg.byte(0) >= 'A' && seg.byte(0) <= 'Z' {
                     ".${escape_blood_ident(seg)}"
                 } else {
-                    encode_non_ascii_ident(praw.replace("::", "."))
+                    let norm_p = praw.replace("::", ".")
+                    if norm_p.starts_with("crate.") {
+                        let pv: view str = norm_p[6..norm_p.len()]
+                        norm_p = pv.to_owned()
+                    }
+                    encode_non_ascii_ident(norm_p)
                 }
             } else {
                 escape_blood_ident(seg)
@@ -2949,7 +3020,7 @@ priv fn clean_turbofish_str(s: str) -> str {
         return "${head}${tail}"
     }
     // Replace standalone `!` (never type) inside turbofish args with `()`.
-    let cleaned = atrim.replace("&mut ", "").replace("&", "").replace("String", "str")
+    let cleaned = replace_whole_ident(atrim.replace("&mut ", "").replace("&", ""), "String", "str")
     if cleaned == "!" {
         cleaned = "()"
     } else if cleaned.contains("!") {
@@ -3093,7 +3164,7 @@ priv fn map_turbofish_elem_ty(ctx: EmitCtx, sema: SemaResult, raw_t: str) -> str
         }
     }
     if t.starts_with("fn(") {
-        let mapped_fn = t.replace("usize", "u64").replace("isize", "i64").replace("String", "str").replace("&str", "str")
+        let mapped_fn = replace_whole_ident(replace_whole_ident(replace_whole_ident(t.replace("&str", "str"), "usize", "u64"), "isize", "i64"), "String", "str")
         return mapped_fn
     }
     let m = map_primitive_or_path(t)
@@ -5503,6 +5574,64 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
                 return
             }
         }
+        "char::from_digit" | "std::char::from_digit" | "core::char::from_digit" => {
+            if args.len == 2 && args.start.to_u64() + 1 < ast.id_pool.len() {
+                let cd_d = ast.id_pool[args.start.to_u64()]
+                let cd_r = ast.id_pool[args.start.to_u64() + 1]
+                let tv_d = ctx.fresh_tmp("cd")
+                let tv_r = ctx.fresh_tmp("cr")
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(tv_d)
+                ctx.out.push_str(": u32 = (")
+                emit_expr(mut ctx, ast, sema, cd_d)
+                ctx.out.push_str(").to_u32(); let ")
+                ctx.out.push_str(tv_r)
+                ctx.out.push_str(": u32 = (")
+                emit_expr(mut ctx, ast, sema, cd_r)
+                ctx.out.push_str(").to_u32(); if ")
+                ctx.out.push_str(tv_r)
+                ctx.out.push_str(" >= 2u32 && ")
+                ctx.out.push_str(tv_r)
+                ctx.out.push_str(" <= 36u32 && ")
+                ctx.out.push_str(tv_d)
+                ctx.out.push_str(" < ")
+                ctx.out.push_str(tv_r)
+                ctx.out.push_str(" { Option.Some<u32>(if ")
+                ctx.out.push_str(tv_d)
+                ctx.out.push_str(" < 10u32 { 48u32 + ")
+                ctx.out.push_str(tv_d)
+                ctx.out.push_str(" } else { 87u32 + ")
+                ctx.out.push_str(tv_d)
+                ctx.out.push_str(" }) } else { Option.None<u32> } })")
+                return
+            }
+        }
+        "PartialOrd::partial_cmp" | "core::cmp::PartialOrd::partial_cmp" | "std::cmp::PartialOrd::partial_cmp" => {
+            if args.len == 2 && args.start.to_u64() + 1 < ast.id_pool.len() {
+                let pc_a = ast.id_pool[args.start.to_u64()]
+                let pc_b = ast.id_pool[args.start.to_u64() + 1]
+                let tv_a = ctx.fresh_tmp("pa")
+                let tv_b = ctx.fresh_tmp("pb")
+                ctx.out.push_str("({ let ")
+                ctx.out.push_str(tv_a)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, pc_a)
+                ctx.out.push_str("; let ")
+                ctx.out.push_str(tv_b)
+                ctx.out.push_str(" = ")
+                emit_expr(mut ctx, ast, sema, pc_b)
+                ctx.out.push_str("; if ")
+                ctx.out.push_str(tv_a)
+                ctx.out.push_str(" < ")
+                ctx.out.push_str(tv_b)
+                ctx.out.push_str(" { Option.Some(Ordering.Less) } else if ")
+                ctx.out.push_str(tv_a)
+                ctx.out.push_str(" > ")
+                ctx.out.push_str(tv_b)
+                ctx.out.push_str(" { Option.Some(Ordering.Greater) } else { Option.Some(Ordering.Equal) } })")
+                return
+            }
+        }
         "char::from_u32_unchecked" | "std::char::from_u32_unchecked" | "core::char::from_u32_unchecked" => {
             if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
                 let a0 = ast.id_pool[args.start.to_u64()]
@@ -5935,9 +6064,14 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
     if raw_callee.ends_with("::from_str") && args.len == 1 {
         let head_fs_v: view str = raw_callee[0..(raw_callee.len() - 10)]
         let head_fs = last_path_segment(head_fs_v.to_owned())
+        if head_fs == "u128" || head_fs == "i128" {
+            ctx.mark_unsupported("${raw_callee} (128-bit) requires explicit safe conversion")
+            ctx.out.push_str("assert(false)")
+            return
+        }
         let parse_fn = match head_fs {
-            "u8" | "u16" | "u32" | "u64" | "usize" | "u128" => "std.num.parse_u64"
-            "i8" | "i16" | "i32" | "i64" | "isize" | "i128" => "std.num.parse_i64"
+            "u8" | "u16" | "u32" | "u64" | "usize" => "std.num.parse_u64"
+            "i8" | "i16" | "i32" | "i64" | "isize" => "std.num.parse_i64"
             "f32" | "f64" => "std.num.parse_f64"
             _ => ""
         }
@@ -13279,23 +13413,25 @@ priv fn resolve_const_pat(ctx: EmitCtx, sema: SemaResult, raw: str) -> str {
     }
     if raw.contains("::") {
         let parts = raw.split("::")
-        if parts.len() == 2 {
-            let owner_raw = if parts[0] == "Self" && !ctx.current_self_ty.is_empty() {
+        if parts.len() >= 2 {
+            let last_idx = parts.len() - 1
+            let owner_raw = if parts[last_idx - 1] == "Self" && !ctx.current_self_ty.is_empty() {
                 ctx.current_self_ty.clone()
             } else {
-                map_primitive_or_path(parts[0])
+                map_primitive_or_path(parts[last_idx - 1])
             }
             let owner = strip_generic_args(owner_raw)
-            let assoc_key = "${owner}.${parts[1]}"
-            if ctx.assoc_consts.contains(assoc_key) {
-                return "${owner}_${parts[1]}"
+            let variant = parts[last_idx]
+            let assoc_key = "${owner}.${variant}"
+            if parts.len() == 2 && ctx.assoc_consts.contains(assoc_key) {
+                return "${owner}_${variant}"
             }
             let is_known_enum = sema.enums.contains_str(owner) || ctx.enum_variants_map.contains_str(owner)
             if !is_known_enum {
                 for (ek, evs) in ctx.enum_variants_map.entries() {
                     if last_path_segment(ek.replace(".", "::")) == owner {
                         for ev in evs {
-                            if ev == parts[1] {
+                            if ev == variant {
                                 is_known_enum = true
                                 break
                             }
@@ -13304,8 +13440,8 @@ priv fn resolve_const_pat(ctx: EmitCtx, sema: SemaResult, raw: str) -> str {
                     }
                 }
             }
-            if !is_known_enum && is_screaming_snake_const(parts[1]) {
-                return "${owner}_${parts[1]}"
+            if parts.len() == 2 && !is_known_enum && is_screaming_snake_const(variant) {
+                return "${owner}_${variant}"
             }
         }
         let stripped = strip_rel_mod_prefix(raw)

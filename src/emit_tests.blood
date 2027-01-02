@@ -9136,3 +9136,122 @@ test "emit wave 2e zone c batch 2 map_err iife allcaps enum subslice if let ctor
     // 128-bit from_be_bytes honestly marked unsupported
     assert out.blocked_count == 1
 }
+
+test "emit wave 2f whole ident crate flatten local use enum or pat stdlib and issues 122 128 133" {
+    let src = """
+    pub struct BString { pub bytes: Vec<u8> }
+    pub enum ByteKind { CR, LF, OTHER }
+
+    pub fn take_bstr(s: BString, f: fn(BString) -> usize) -> usize {
+        f(s)
+    }
+
+    pub fn use_local_ord(a: i32, b: i32) -> i32 {
+        use std::cmp::Ordering::{Less, Equal, Greater};
+        match PartialOrd::partial_cmp(&a, &b) {
+            Some(Less) => -1,
+            Some(Equal) => 0,
+            Some(Greater) => 1,
+            None => 0,
+        }
+    }
+
+    pub fn match_or_allcaps(k: ByteKind) -> bool {
+        match k {
+            ByteKind::CR | ByteKind::LF => true,
+            ByteKind::OTHER => false,
+        }
+    }
+
+    pub fn crate_path_call() -> u8 {
+        crate::submod::helper_byte()
+    }
+
+    pub fn helper_byte() -> u8 { 7 }
+
+    pub fn hex_digit(d: u32) -> Option<char> {
+        char::from_digit(d, 16)
+    }
+
+    pub fn parse_u128_blocked(s: &str) -> Result<u128, str> {
+        u128::from_str(s)
+    }
+
+    // Issue #122: Self::Item inside callback param
+    pub enum MyEither<L, R> { Left(L), Right(R) }
+    pub trait MyIter {
+        type Item;
+        fn fold<Acc, F>(self, init: Acc, f: F) -> Acc
+        where
+            F: FnMut(Acc, Self::Item) -> Acc;
+    }
+    impl<L, R> MyIter for MyEither<L, R>
+    where
+        L: MyIter,
+        R: MyIter<Item = L::Item>,
+    {
+        type Item = L::Item;
+        fn fold<Acc, F>(self, init: Acc, f: F) -> Acc
+        where
+            F: FnMut(Acc, Self::Item) -> Acc,
+        {
+            match self {
+                MyEither::Left(l) => l.fold(init, f),
+                MyEither::Right(r) => r.fold(init, f),
+            }
+        }
+    }
+
+    // Issue #128: mutually exclusive #[cfg] impl methods
+    pub struct CfgNum(pub i32);
+    impl CfgNum {
+        #[cfg(unix)]
+        pub fn pick_os(&self) -> i32 { 1 }
+        #[cfg(windows)]
+        pub fn pick_os(&self) -> i32 { 2 }
+    }
+
+    // Issue #133: non-ASCII Hebrew enum variants including Self:: and matches!
+    pub enum Keviyah { בחג, בשז }
+    impl Keviyah {
+        pub fn is_bhg(self) -> bool {
+            match self {
+                Self::בחג => true,
+                _ => false,
+            }
+        }
+    }
+    pub fn is_deficient(k: Keviyah) -> bool {
+        matches!(k, Keviyah::בחג)
+    }
+    """
+    let out = transpile_source(src.clone(), TranspileOptions {})
+    assert out.parse_errors.is_empty()
+    // 1. BString NEVER mangled to Bstr
+    assert !out.code.contains("Bstr")
+    assert out.code.contains("BString")
+    // 2. crate::submod::helper_byte flattened to helper_byte
+    assert !out.code.contains("crate.submod.")
+    assert out.code.contains("helper_byte()")
+    // 3. local use Ordering::{Less, Equal, Greater} resolved
+    assert out.code.contains("Ordering.Less")
+    assert out.code.contains("Ordering.Equal")
+    assert out.code.contains("Ordering.Greater")
+    // 4. ALL-CAPS enum variants in OR pattern never turned into consts
+    assert !out.code.contains("ByteKind_CR") && !out.code.contains("ByteKind_LF")
+    // 5. PartialOrd::partial_cmp + char::from_digit lowered; u128::from_str blocked
+    assert out.code.contains("Option.Some(Ordering.Less)")
+    assert out.code.contains("48u32 + ") && out.code.contains("87u32 + ")
+    assert out.blocked_count == 1
+    // Issue #122: callback param substitutes Self::Item -> Item (not MyEither<L, R>.Item)
+    assert !out.code.contains("MyEither<L, R>.Item")
+    // Issue #128: cfg(windows) skipped, only one pick_os emitted
+    assert out.code.contains("pub fn CfgNum.pick_os(")
+    assert !out.code.contains("pick_os_dup")
+    let first_os = out.code.find("fn CfgNum.pick_os(") catch { NotFound => out.code.len() }
+    let last_os = out.code.rfind("fn CfgNum.pick_os(") catch { NotFound => out.code.len() }
+    assert first_os == last_os
+    // Issue #133: zero non-ASCII bytes in emitted code (outside comments/strings)
+    assert out.code.contains("_u5d1__u5d7__u5d2_")
+    assert !out.code.contains("Self.בחג") && !out.code.contains("Keviyah.בחג")
+}
