@@ -136,9 +136,9 @@ test "emit graceful partial stub for async fn" {
     }
     """
     let out = transpile_source(src, default_opts())
-    assert(out.translated_count == 1)
-    assert(out.blocked_count == 1)
-    assert(out.code.contains("TODO(2blood): async fn is not yet supported"))
+    assert(out.translated_count == 2)
+    assert(out.blocked_count == 0)
+    assert(out.code.contains("needs { std.tasks.Tasks }"))
     assert(out.code.contains("pub fn sync_ok() -> i32"))
 }
 
@@ -9133,8 +9133,10 @@ test "emit wave 2e zone c batch 2 map_err iife allcaps enum subslice if let ctor
     assert !out.code.contains("r#from_from")
     assert !out.code.contains(".from_from")
     assert out.code.contains("B.r#from") && out.code.contains("B.from_trait")
-    // 128-bit from_be_bytes honestly marked unsupported
-    assert out.blocked_count == 1
+    // u128::from_be_bytes lowers to pure-Blood U128 helper (Wave 3B)
+    assert out.code.contains("pub struct U128")
+    assert out.code.contains("U128.from_be_bytes(b)")
+    assert out.blocked_count == 0
 }
 
 test "emit wave 2f whole ident crate flatten local use enum or pat stdlib and issues 122 128 133" {
@@ -9371,6 +9373,90 @@ test "emit wave 2f corpus fixes utf8 cfg boundary sibling double ended iter and 
                 Keviyah::בחג => 1,
                 Keviyah::בשז => 2,
             }
+        }
+        """)?
+    }
+}
+
+test "emit wave 3b zone c spec tables source map overlay display show u128 async nan cmp and cfg_ctx" {
+    let src = """
+    pub struct Label { pub n: i32 }
+    impl std::fmt::Display for Label {
+        fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            Ok(())
+        }
+    }
+
+    pub fn skip_me() -> i32 { 0 }
+    pub fn rename_me() -> i32 { 42 }
+
+    pub fn cmp_floats(a: f64, b: f64) -> Option<std::cmp::Ordering> {
+        PartialOrd::partial_cmp(&a, &b)
+    }
+
+    pub fn u128_be(b: [u8; 16]) -> u128 {
+        u128::from_be_bytes(b)
+    }
+
+    pub async fn fetch_val(x: i32) -> i32 {
+        x + 1
+    }
+
+    pub struct OsTag {}
+    impl OsTag {
+        #[cfg(unix)]
+        pub fn code(&self) -> i32 { 1 }
+        #[cfg(windows)]
+        pub fn code(&self) -> i32 { 2 }
+    }
+    """
+    let overlay = """
+[skip]
+items = ["skip_me"]
+[[rename]]
+from = "rename_me"
+to = "renamed_fn"
+"""
+    let out = transpile_source(src.clone(), TranspileOptions {
+        overlay_rules_toml: overlay,
+        cfg_target_os: "windows",
+    })
+    assert out.parse_errors.is_empty()
+    // 1. Source map populated with real Rust + adjusted Blood lines
+    assert out.source_map.len() >= 5
+    let saw_label_sm = false
+    let saw_skip_sm = false
+    for sme in out.source_map {
+        if sme.rust_symbol == "Label" && sme.kind == "struct" && sme.rust_line >= 1 && sme.blood_line >= 1 {
+            saw_label_sm = true
+        }
+        if sme.rust_symbol == "skip_me" && sme.status == "skipped_overlay" {
+            saw_skip_sm = true
+        }
+    }
+    assert saw_label_sm && saw_skip_sm
+    // 2. Overlay skip & rename applied
+    assert !out.code.contains("pub fn skip_me(")
+    assert out.code.contains("pub fn renamed_fn(")
+    // 3. Display -> std.Show wired without duplicate impl
+    assert out.code.contains("std.Show")
+    // 4. NaN-safe PartialOrd::partial_cmp
+    assert out.code.contains("Option.Some(Ordering.Equal)") && out.code.contains("else { Option.None }")
+    // 5. Pure-Blood U128 helper emitted when used
+    assert out.code.contains("pub struct U128 { pub lo: u64, pub hi: u64 }")
+    assert out.code.contains("U128.from_be_bytes(b)")
+    // 6. Direct-style async fn emits needs { std.tasks.Tasks }
+    assert out.code.contains("needs { std.tasks.Tasks }")
+    // 7. cfg_target_os = "windows" overrides default_cfg_context() in compute_cfg_skipped_impl_fns
+    assert out.code.contains("2\n") && !out.code.contains("pub fn OsTag.code(val: OsTag) -> i32 {\n    1\n")
+    // 8. Live Blood 0.0.30 check on emitted U128 helper + NaN-safe partial_cmp
+    provide { std.sys.Host } {
+        check_emitted_pkg("w3b_u128_and_partial_cmp", """
+        pub fn u128_be(b: [u8; 16]) -> u128 {
+            u128::from_be_bytes(b)
+        }
+        pub fn cmp_floats(a: f64, b: f64) -> Option<std::cmp::Ordering> {
+            PartialOrd::partial_cmp(&a, &b)
         }
         """)?
     }

@@ -85,40 +85,9 @@ pub fn strip_raw_ident(raw: str) -> str {
     raw.clone()
 }
 
-/// Returns true if `name` is a reserved keyword in Blood v0.0.30.
+/// Returns true if `name` is a reserved keyword in the active Blood target spec.
 pub fn is_blood_keyword(name: str) -> bool {
-    match name {
-        "region" => true
-        "recur" => true
-        "from" => true
-        "needs" => true
-        "fails" => true
-        "provide" => true
-        "layer" => true
-        "service" => true
-        "bundle" => true
-        "linear" => true
-        "view" => true
-        "namespace" => true
-        "test" => true
-        "try" => true
-        "catch" => true
-        "fail" => true
-        "defer" => true
-        "errdefer" => true
-        "is" => true
-        "ensures" => true
-        "requires" => true
-        "scope" => true
-        "fork" => true
-        "race" => true
-        "all" => true
-        "import" => true
-        "export" => true
-        "self" => true
-        "if" => true
-        _ => false
-    }
+    is_blood_keyword_spec(default_blood_spec(), name)
 }
 
 /// Encodes non-ASCII UTF-8 bytes as deterministic `_u<hex>_` escapes so identifiers stay valid ASCII in Blood.

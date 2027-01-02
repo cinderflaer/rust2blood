@@ -3277,6 +3277,10 @@ priv fn emit_path(mut ctx: EmitCtx, sema: SemaResult, raw_in: str) {
         "_::default" | "<_>::default" => { ctx.out.push_str("Default.default"); return }
         _ => {}
     }
+    if lookup_const_map(ctx.rust_spec, raw) is .Some(mapped_c) {
+        ctx.out.push_str(mapped_c)
+        return
+    }
     if raw.starts_with("Ordering::") || raw.starts_with("atomic::Ordering::")
         || raw.starts_with("std::sync::atomic::Ordering::") || raw.starts_with("core::sync::atomic::Ordering::")
         || raw.starts_with("cmp::Ordering::") || raw.starts_with("std::cmp::Ordering::") || raw.starts_with("core::cmp::Ordering::")
@@ -5628,7 +5632,11 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
                 ctx.out.push_str(tv_a)
                 ctx.out.push_str(" > ")
                 ctx.out.push_str(tv_b)
-                ctx.out.push_str(" { Option.Some(Ordering.Greater) } else { Option.Some(Ordering.Equal) } })")
+                ctx.out.push_str(" { Option.Some(Ordering.Greater) } else if ")
+                ctx.out.push_str(tv_a)
+                ctx.out.push_str(" == ")
+                ctx.out.push_str(tv_b)
+                ctx.out.push_str(" { Option.Some(Ordering.Equal) } else { Option.None } })")
                 return
             }
         }
@@ -6060,6 +6068,12 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
             return
         }
     }
+    // Declarative unsupported-symbol policy from `rust_spec` (`specs/rust-to-blood.toml` + `--rules` overlay).
+    if lookup_unsupported(ctx.rust_spec, raw_callee) is .Some(us_reason) {
+        ctx.mark_unsupported(us_reason)
+        ctx.out.push_str("assert(false)")
+        return
+    }
     // Lower `Prim::from_str(s)` -> `std.num.parse_u64(s)` / `parse_i64(s)` (never nonexistent `std.u64.from_str`).
     if raw_callee.ends_with("::from_str") && args.len == 1 {
         let head_fs_v: view str = raw_callee[0..(raw_callee.len() - 10)]
@@ -6096,8 +6110,24 @@ priv fn emit_call(mut ctx: EmitCtx, ast: Ast, sema: SemaResult, raw_callee_id: u
         let sfx_len: u64 = 15
         let head_v: view str = raw_callee[0..(raw_callee.len() - sfx_len)]
         let pty = last_path_segment(head_v.to_owned())
-        if pty == "u128" || pty == "i128" {
-            ctx.mark_unsupported("${raw_callee} (128-bit) requires explicit safe conversion")
+        if pty == "u128" && !ctx.blood_spec.has_native_u128 {
+            ctx.uses_u128_helper = true
+            let arg_id_128 = if args.len == 1 && args.start.to_u64() < ast.id_pool.len() {
+                unwrap_slice_try_into(ast, ast.id_pool[args.start.to_u64()])
+            } else {
+                NO_ID
+            }
+            ctx.out.push_str(if is_be { "U128.from_be_bytes(" } else { "U128.from_le_bytes(" })
+            if arg_id_128 != NO_ID {
+                emit_expr(mut ctx, ast, sema, arg_id_128)
+            } else {
+                emit_arg_list(mut ctx, ast, sema, args, "")
+            }
+            ctx.out.push_byte(')')
+            return
+        }
+        if pty == "i128" {
+            ctx.mark_unsupported("${raw_callee} (128-bit signed) requires explicit safe conversion")
             ctx.out.push_str("assert(false)")
             return
         }
